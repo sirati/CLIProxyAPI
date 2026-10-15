@@ -895,6 +895,12 @@ type RoutingConfig struct {
 	// Matching ignores case and thinking suffixes (e.g. "claude-fable-5-2(high)" matches
 	// "claude-fable-5-2"). Empty by default. Ignored when SessionAffinity is false.
 	SessionAffinityRebindOnModels []string `yaml:"session-affinity-rebind-on-models,omitempty" json:"session-affinity-rebind-on-models,omitempty"`
+
+	// ClaudeWeeklyResetFirst sends Claude requests to the credential whose weekly quota
+	// window resets soonest, within the highest available priority tier. Credentials
+	// without a running weekly window, and non-Claude credentials, use Strategy.
+	// With session affinity, it decides where new sessions bind.
+	ClaudeWeeklyResetFirst bool `yaml:"claude-weekly-reset-first,omitempty" json:"claude-weekly-reset-first,omitempty"`
 }
 
 // OAuthModelAlias defines a model ID alias for a specific channel.
