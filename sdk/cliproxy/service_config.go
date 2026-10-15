@@ -63,6 +63,7 @@ type routingRuntimeState struct {
 	sessionAffinitySubagents      bool
 	sessionAffinityRebindOn       string
 	sessionAffinityRebindOnModels []string
+	claudeWeeklyResetFirst        bool
 }
 
 func (s routingRuntimeState) sameSelectorConfigExceptRebindOnModels(other routingRuntimeState) bool {
@@ -70,7 +71,8 @@ func (s routingRuntimeState) sameSelectorConfigExceptRebindOnModels(other routin
 		s.sessionAffinity == other.sessionAffinity &&
 		s.sessionAffinityTTL == other.sessionAffinityTTL &&
 		s.sessionAffinitySubagents == other.sessionAffinitySubagents &&
-		s.sessionAffinityRebindOn == other.sessionAffinityRebindOn
+		s.sessionAffinityRebindOn == other.sessionAffinityRebindOn &&
+		s.claudeWeeklyResetFirst == other.claudeWeeklyResetFirst
 }
 
 func (s routingRuntimeState) equal(other routingRuntimeState) bool {
@@ -95,6 +97,7 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 	case "fill-first", "fillfirst", "ff":
 		state.strategy = "fill-first"
 	}
+	state.claudeWeeklyResetFirst = cfg.Routing.ClaudeWeeklyResetFirst
 	state.sessionAffinity = cfg.Routing.SessionAffinity
 	if ttl := strings.TrimSpace(cfg.Routing.SessionAffinityTTL); ttl != "" {
 		if parsed, errParse := time.ParseDuration(ttl); errParse == nil && parsed > 0 {
@@ -136,6 +139,9 @@ func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth
 		selector = &coreauth.FillFirstSelector{}
 	default:
 		selector = &coreauth.RoundRobinSelector{}
+	}
+	if state.claudeWeeklyResetFirst {
+		selector = coreauth.NewClaudeWeeklyResetFirstSelector(selector)
 	}
 	if state.sessionAffinity {
 		subagents := state.sessionAffinitySubagents
