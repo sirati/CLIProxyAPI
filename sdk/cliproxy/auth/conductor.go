@@ -278,6 +278,9 @@ type Manager struct {
 	autoRefreshInFlight int
 	autoRefreshIdleCh   chan struct{}
 
+	// usageGuard polls Claude usage for credentials with use_once or min_remaining set.
+	usageGuard *usageGuard
+
 	// refreshLocks serializes credential refresh and request-auth preparation
 	// per auth ID so concurrent refreshes, 401 recoveries, and preparations do
 	// not race the same credential.
