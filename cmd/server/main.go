@@ -224,8 +224,10 @@ func run() (exitStatus int) {
 		}
 	}
 
+	registerHandoffFlags()
 	// Parse the command-line flags.
 	flag.Parse()
+	applyHandoffFlags()
 
 	if checkConfig {
 		return cmd.DoCheckConfig(configPath)

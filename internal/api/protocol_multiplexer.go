@@ -191,7 +191,7 @@ func (s *Server) routeMuxConnection(conn net.Conn, httpListener *muxListener) {
 	}
 
 	_ = conn.SetReadDeadline(time.Time{})
-	if errPut := httpListener.putWithTimeout(&bufferedConn{Conn: conn, reader: reader}, muxSniffDeadline); errPut != nil {
+	if errPut := httpListener.putWithTimeout(s.wrapHandoffConn(conn, reader), muxSniffDeadline); errPut != nil {
 		if errClose := conn.Close(); errClose != nil {
 			log.Errorf("failed to close connection after HTTP routing failure: %v", errClose)
 		}
