@@ -565,7 +565,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		return
 	}
 	writer := newResponsesWebsocketWriter(conn)
-	passthroughSessionID := uuid.NewString()
+	passthroughSessionID := responsesWebsocketSessionID(c, uuid.NewString())
 	// After the upgrade, error-only HTTP logs cannot consume deferred bodies.
 	// Apply the policy before routing so plugin callbacks inherit it as well.
 	socketCtx, cancelSocket := context.WithCancelCause(logging.WithDeferredAPIRequestCaptureDisabled(c.Request.Context()))
@@ -844,12 +844,20 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		}
 		pinnedAuthID = ""
 	}
+	input, parkHandoff := h.bindResponsesWebsocketHandoff(c, input, duplexInput != nil, &responsesWebsocketHandoffVars{
+		SessionID: &passthroughSessionID, SessionKey: &downstreamSessionKey, LastRequest: &lastRequest,
+		LastResponseOutput: &lastResponseOutput, ObservedCompaction: &observedCompaction, LastResponseID: &lastResponseID,
+		PendingPrewarmID: &pendingPrewarmID, LastResponsePendingToolCallIDs: &lastResponsePendingToolCallIDs,
+		PinnedAuthID: &pinnedAuthID, PinnedAuthByProvider: pinnedAuthByProvider, PassthroughModelName: &passthroughModelName,
+		UpstreamMode: &upstreamMode, UpstreamWebsocketAuthID: &upstreamWebsocketAuthID,
+	})
 
 	for {
 		var msgType int
 		var payload []byte
 		var msgEpoch uint64
 		var errReadMessage error
+		parkHandoff()
 		select {
 		case message, ok := <-input:
 			if !ok {
