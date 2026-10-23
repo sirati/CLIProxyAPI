@@ -645,6 +645,9 @@ func hasResponseBody(err error) bool {
 }
 
 func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.ErrorMessage) {
+	if h.writeLimitResponse(c, msg) {
+		return
+	}
 	rawStatus := http.StatusInternalServerError
 	var errCause error
 	if msg != nil {

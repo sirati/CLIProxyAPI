@@ -125,7 +125,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), errMsg, websocket.ErrCloseSent
 		}
 
-		errorPayload, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, wsTimelineLog, errMsg, nil)
+		errorPayload, wrote, errTerminate := h.writeResponsesWebsocketTerminalError(writer, wsTimelineLog, errMsg, nil)
 		if wrote {
 			log.Infof(
 				"responses websocket: downstream_out id=%s type=%d event=%s payload=%s",
@@ -450,7 +450,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 						}
 						return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), payloadErrMsg, websocket.ErrCloseSent
 					}
-					errorPayload, wrote, errTerminate := writeResponsesWebsocketTerminalErrorWithSeqShift(writer, wsTimelineLog, payloadErrMsg, payloads[i], droppedSeq)
+					errorPayload, wrote, errTerminate := h.writeResponsesWebsocketTerminalErrorWithSeqShift(writer, wsTimelineLog, payloadErrMsg, payloads[i], droppedSeq)
 					if wrote {
 						log.Infof(
 							"responses websocket: downstream_out id=%s type=%d event=%s payload=%s",
