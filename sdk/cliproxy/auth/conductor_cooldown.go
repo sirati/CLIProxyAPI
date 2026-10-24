@@ -5086,6 +5086,9 @@ func isImageGenerationDisabledError(err error) bool {
 }
 
 func shouldSkipCredentialCooldown(err *Error) bool {
+	if isCodexPacedResult(err) {
+		return true
+	}
 	if err != nil {
 		switch err.Code {
 		case ErrorCodeForceCooldown:
