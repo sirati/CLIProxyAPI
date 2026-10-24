@@ -1739,7 +1739,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			var resp cliproxyexecutor.Response
 			errExec := errIntercept
 			if errExec == nil {
-				resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
+				resp, errExec = paced(m, execCtx, auth, execOpts, func(ctx context.Context) (cliproxyexecutor.Response, error) {
+					return executor.Execute(ctx, auth, execReq, execOpts)
+				})
 			}
 			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
@@ -1763,7 +1765,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
-					resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
+					resp, errExec = paced(m, execCtx, auth, execOpts, func(ctx context.Context) (cliproxyexecutor.Response, error) {
+						return executor.Execute(ctx, auth, execReq, execOpts)
+					})
 					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 					errExec = markAttemptProvider(errExec, provider)
