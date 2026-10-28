@@ -2325,6 +2325,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	scheduleUnauthorizedRefresh := false
 	recheckRefresh := false
 	terminalAntigravityGrant := false
+	codexUsageResetObserved := false
 	releasedCredentialQuota := false
 	appliedVerification := false
 	wasTOSSkippedBefore := false
@@ -2387,6 +2388,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		scheduleUnauthorizedRefresh, terminalAntigravityGrant = effect.scheduleUnauthorizedRefresh, effect.terminalAntigravityGrant
 		releasedCredentialQuota, appliedVerification = effect.releasedCredentialQuota, effect.appliedVerification
 		recheckRefresh = effect.recheckRefresh
+		codexUsageResetObserved = effect.codexUsageResetObserved
 		result.CredentialScope = effect.credentialScope
 		if terminalAntigravityGrant {
 			m.notifyAuthChangeLocked(auth.ID)
@@ -2400,6 +2402,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	}
 	m.mu.Unlock()
 	releaseMutation()
+	if codexUsageResetObserved {
+		m.wakeCodexUsagePeers(result.AuthID)
+	}
 	if m.scheduler != nil && authSnapshot != nil {
 		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant
 		var targetModels []string
@@ -2448,6 +2453,7 @@ type credentialResultEffect struct {
 	releasedCredentialQuota     bool
 	appliedVerification         bool
 	credentialScope             bool
+	codexUsageResetObserved     bool
 }
 
 func rejectsAccessToken(result Result) bool {
@@ -3215,8 +3221,16 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 	auth.Generation++
 	auth.UpdatedAt = now
 
+	if claudeSubscriptionBlocked(auth) {
+		if auth.Metadata == nil {
+			auth.Metadata = make(map[string]any)
+		}
+		auth.Metadata[metadataUsagePollingBlocked] = claudeOrganizationOAuthBlocked
+	}
 	if !result.SkipQuotaObservation {
+		previousSignals := auth.Quota.Signals
 		auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
+		effect.codexUsageResetObserved = result.Provider == "codex" && codexUsageReset(previousSignals, auth.Quota.Signals)
 		if modelState != nil {
 			modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
 		}
