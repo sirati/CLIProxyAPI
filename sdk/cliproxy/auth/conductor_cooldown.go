@@ -1709,6 +1709,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	cooldownStateChanged := false
 	scheduleUnauthorizedRefresh := false
 	terminalAntigravityGrant := false
+	codexUsageResetObserved := false
 	releasedCredentialQuota := false
 	appliedVerification := false
 	wasTOSSkippedBefore := false
@@ -2467,8 +2468,16 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		auth.Generation++
 		auth.UpdatedAt = now
 
+		if claudeSubscriptionBlocked(auth) {
+			if auth.Metadata == nil {
+				auth.Metadata = make(map[string]any)
+			}
+			auth.Metadata[metadataUsagePollingBlocked] = claudeOrganizationOAuthBlocked
+		}
 		if !result.SkipQuotaObservation {
+			previousSignals := auth.Quota.Signals
 			auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
+			codexUsageResetObserved = result.Provider == "codex" && codexUsageReset(previousSignals, auth.Quota.Signals)
 			if modelState != nil {
 				modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
 			}
@@ -2483,6 +2492,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	}
 	m.mu.Unlock()
 	releaseMutation()
+	if codexUsageResetObserved {
+		m.wakeCodexUsagePeers(result.AuthID)
+	}
 	if m.scheduler != nil && authSnapshot != nil {
 		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant
 		var targetModels []string
