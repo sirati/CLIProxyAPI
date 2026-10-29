@@ -348,9 +348,9 @@ func (m *Manager) clientModelProjectionForAuth(auth *Auth, routeModel string, no
 	authDisabled := auth.Disabled || auth.Status == StatusDisabled
 	stateDisabled := state != nil && state.Status == StatusDisabled
 	terminalUnauthorized := hasUnauthorizedAuthFailure(auth)
-	// A routing stop (parked use-once) keeps the credential enabled but out of
-	// scheduling until it is explicitly lifted.
-	routingStopped := UseOnceStopped(auth)
+	// A routing stop (parked use-once, lapsed subscription) keeps the credential
+	// enabled but out of scheduling until it is explicitly lifted.
+	routingStopped := RoutingStopped(auth)
 	openEnded := authDisabled || stateDisabled || terminalUnauthorized || routingStopped
 	isSuspended := openEnded
 
