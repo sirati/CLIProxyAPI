@@ -2326,6 +2326,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	recheckRefresh := false
 	terminalAntigravityGrant := false
 	codexUsageResetObserved := false
+	subscriptionLapseChanged := false
 	releasedCredentialQuota := false
 	appliedVerification := false
 	wasTOSSkippedBefore := false
@@ -2389,6 +2390,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		releasedCredentialQuota, appliedVerification = effect.releasedCredentialQuota, effect.appliedVerification
 		recheckRefresh = effect.recheckRefresh
 		codexUsageResetObserved = effect.codexUsageResetObserved
+		subscriptionLapseChanged = effect.subscriptionLapseChanged
 		result.CredentialScope = effect.credentialScope
 		if terminalAntigravityGrant {
 			m.notifyAuthChangeLocked(auth.ID)
@@ -2406,7 +2408,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		m.wakeCodexUsagePeers(result.AuthID)
 	}
 	if m.scheduler != nil && authSnapshot != nil {
-		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant
+		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || subscriptionLapseChanged || releasedCredentialQuota || terminalAntigravityGrant
 		var targetModels []string
 		if !credentialScopedResult && modelKey != "" {
 			targetModels = append(targetModels, modelKey)
@@ -2454,6 +2456,7 @@ type credentialResultEffect struct {
 	appliedVerification         bool
 	credentialScope             bool
 	codexUsageResetObserved     bool
+	subscriptionLapseChanged    bool
 }
 
 func rejectsAccessToken(result Result) bool {
@@ -3221,11 +3224,13 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 	auth.Generation++
 	auth.UpdatedAt = now
 
-	if claudeSubscriptionBlocked(auth) {
-		if auth.Metadata == nil {
-			auth.Metadata = make(map[string]any)
-		}
-		auth.Metadata[metadataUsagePollingBlocked] = claudeOrganizationOAuthBlocked
+	// A lapsed subscription stops routing on every model, so the scheduler
+	// must re-evaluate the whole credential when it starts or ends.
+	if !result.Success && isClaudeSubscriptionLapseError(auth.Provider, result.Error) {
+		effect.subscriptionLapseChanged = !ClaudeSubscriptionLapsed(auth)
+		markClaudeSubscriptionLapsed(auth, now)
+	} else if result.Success {
+		effect.subscriptionLapseChanged = clearClaudeSubscriptionLapse(auth, now)
 	}
 	if !result.SkipQuotaObservation {
 		previousSignals := auth.Quota.Signals

@@ -934,7 +934,15 @@ func getAvailableAuthsWithPriorityModeForRequest(ctx context.Context, auths []*A
 
 	availableByPriority, cooldownCount, earliest := collectAvailableByPriorityForRequest(ctx, auths, model, now, clientHeaders...)
 	if len(availableByPriority) == 0 {
-		if cooldownCount == len(auths) && !earliest.IsZero() {
+		// Routing-stopped credentials have no recovery time; the rest decide
+		// whether this is a cooldown.
+		routable := len(auths)
+		for _, candidate := range auths {
+			if RoutingStopped(candidate) {
+				routable--
+			}
+		}
+		if cooldownCount == routable && !earliest.IsZero() {
 			providerForError := provider
 			if providerForError == "mixed" {
 				providerForError = ""
@@ -1220,7 +1228,7 @@ func isAuthBlockedForModelWithOptions(ctx context.Context, auth *Auth, model str
 	if UsesPublishedCredentialModels(auth.Provider) {
 		model = resolveAuthModelKeys(auth, model, auth.ModelStates, identityModelState).Current
 	}
-	if auth.Disabled || auth.Status == StatusDisabled || UseOnceStopped(auth) {
+	if auth.Disabled || auth.Status == StatusDisabled || RoutingStopped(auth) {
 		return true, blockReasonDisabled, time.Time{}
 	}
 	if codexRefreshMissingAccessForRequest(ctx, auth, clientHeaders...) {
@@ -1584,7 +1592,7 @@ type SessionCredentialAvailability struct {
 
 // SessionBindingForRequest separates temporary unavailability from a reason to reassign a binding.
 func SessionBindingForRequest(ctx context.Context, auth *Auth, model string, now time.Time, host SessionCredentialAvailability, clientHeaders ...http.Header) SessionBindingDecision {
-	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || UseOnceStopped(auth) || (!host.ExpiresAt.IsZero() && !host.ExpiresAt.After(now)) {
+	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || RoutingStopped(auth) || (!host.ExpiresAt.IsZero() && !host.ExpiresAt.After(now)) {
 		return SessionAllowRebind
 	}
 	if host.RefreshBlocked && shouldRebindSessionAffinityOnError(auth.LastError) {
