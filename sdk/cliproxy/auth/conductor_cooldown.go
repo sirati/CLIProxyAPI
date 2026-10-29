@@ -1707,6 +1707,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	cooldownStateChanged := false
 	scheduleUnauthorizedRefresh := false
 	codexUsageResetObserved := false
+	subscriptionLapseChanged := false
 	releasedCredentialQuota := false
 	appliedVerification := false
 	wasTOSSkippedBefore := false
@@ -2450,11 +2451,13 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		auth.Generation++
 		auth.UpdatedAt = now
 
-		if claudeSubscriptionBlocked(auth) {
-			if auth.Metadata == nil {
-				auth.Metadata = make(map[string]any)
-			}
-			auth.Metadata[metadataUsagePollingBlocked] = claudeOrganizationOAuthBlocked
+		// A lapsed subscription stops routing on every model, so the scheduler
+		// must re-evaluate the whole credential when it starts or ends.
+		if !result.Success && isClaudeSubscriptionLapseError(auth.Provider, result.Error) {
+			subscriptionLapseChanged = !ClaudeSubscriptionLapsed(auth)
+			markClaudeSubscriptionLapsed(auth, now)
+		} else if result.Success {
+			subscriptionLapseChanged = clearClaudeSubscriptionLapse(auth, now)
 		}
 		if !result.SkipQuotaObservation {
 			previousSignals := auth.Quota.Signals
@@ -2478,7 +2481,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		m.wakeCodexUsagePeers(result.AuthID)
 	}
 	if m.scheduler != nil && authSnapshot != nil {
-		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota
+		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || subscriptionLapseChanged || releasedCredentialQuota
 		var targetModels []string
 		if !credentialScopedResult && modelKey != "" {
 			targetModels = append(targetModels, modelKey)
