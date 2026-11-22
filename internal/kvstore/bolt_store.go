@@ -198,6 +198,12 @@ type BoltStore struct {
 // OpenBoltStore resolves path, creates parent directories, opens the bbolt file,
 // ensures the KV bucket exists, and starts background maintenance goroutines.
 func OpenBoltStore(path string, opts ...BoltStoreOption) (*BoltStore, error) {
+	return openBoltStore(path, defaultBoltOpenTimeout, opts...)
+}
+
+// openBoltStore waits at most lockTimeout for another process to release the
+// database file; bbolt then returns an error wrapping bbolt.ErrTimeout.
+func openBoltStore(path string, lockTimeout time.Duration, opts ...BoltStoreOption) (*BoltStore, error) {
 	resolvedPath, errResolve := ResolvePath(path)
 	if errResolve != nil {
 		return nil, errResolve
@@ -205,7 +211,6 @@ func OpenBoltStore(path string, opts ...BoltStoreOption) (*BoltStore, error) {
 	if errMkdir := os.MkdirAll(filepath.Dir(resolvedPath), 0o755); errMkdir != nil {
 		return nil, fmt.Errorf("kvstore: create parent directory: %w", errMkdir)
 	}
-
 	store := &BoltStore{
 		path:           resolvedPath,
 		nowFunc:        time.Now,
@@ -237,7 +242,7 @@ func OpenBoltStore(path string, opts ...BoltStoreOption) (*BoltStore, error) {
 	}
 
 	boltOpts := &bbolt.Options{
-		Timeout:        defaultBoltOpenTimeout,
+		Timeout:        lockTimeout,
 		NoSync:         store.noSync,
 		NoFreelistSync: store.noSync,
 	}
