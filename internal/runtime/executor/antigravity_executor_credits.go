@@ -24,6 +24,7 @@ import (
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/riskguard"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
@@ -1493,6 +1494,7 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 		}
 	})
 	now := time.Now()
+	err.riskClass = helps.ClassifyAntigravityError(statusCode, headers, body)
 	if statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable {
 		if ceilingDelay := antigravityCeilingRetryAfter(headers, body, now); ceilingDelay != nil {
 			err.retryAfter = ceilingDelay
@@ -1523,10 +1525,16 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 			err.requestStop = true
 			err.tosAppealURL = violation.AppealURL
 			err.tosAppealURLText = violation.AppealURLText
+			err.riskClass = riskguard.ClassTOSViolation
+			annotateAntigravityTerminalError(&err, headers, body)
 			return err
 		} else if cliproxyauth.IsAntigravityValidationRequiredError(err) {
 			err.validationRequired = true
 			err.credentialScoped = true
+			err.validationURL = helps.AntigravityErrorInfoMetadata(body, "VALIDATION_REQUIRED", "validation_url")
+			err.validationURLText = helps.AntigravityErrorInfoMetadata(body, "VALIDATION_REQUIRED", "validation_url_text")
+			err.riskClass = riskguard.ClassValidationRequired
+			annotateAntigravityTerminalError(&err, headers, body)
 		}
 		if helps.IsAntigravityBackendPermissionDenied(statusCode, body) {
 			err.requestStop = true
@@ -1554,7 +1562,42 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 			}
 		}
 	}
+	if err.riskClass.Terminal() && !err.tosViolation && !err.validationRequired {
+		// The strict 403 checks above did not confirm a terminal account
+		// state, so neither the logs nor the breaker may treat it as one.
+		err.riskClass = riskguard.ClassNone
+	}
+	if err.riskClass == riskguard.ClassNetworkLocation {
+		// A proxy exit-IP location rejection says nothing about the account:
+		// never cool or disable the credential for it (issue #7668).
+		err.credentialScoped = false
+		err.transientTransport = true
+	}
 	return err
+}
+
+// annotateAntigravityTerminalError records the upstream trace and error domain
+// of a terminal account error so operators can quote them in an appeal.
+func annotateAntigravityTerminalError(err *statusErr, headers http.Header, body []byte) {
+	unwrapped := helps.UnwrapGoogleRPCErrorObjectBytes(body)
+	err.terminalTraceID = antigravityErrorTraceID(headers, unwrapped)
+	err.terminalErrorDomain = strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(unwrapped, "error.details.0.domain").String()))
+}
+
+// antigravityErrorTraceID extracts an upstream trace identifier for terminal
+// account errors so operators can quote it in an appeal.
+func antigravityErrorTraceID(headers http.Header, body []byte) string {
+	for _, path := range []string{"traceId", "error.traceId", "response.traceId"} {
+		if v := strings.TrimSpace(ojson.GetBytesNoCopy(body, path).String()); v != "" {
+			return strings.Clone(v)
+		}
+	}
+	for _, name := range []string{"X-Cloudaicompanion-Trace-Id", "X-Cloud-Trace-Context", "X-Goog-Request-Id"} {
+		if v := strings.TrimSpace(headers.Get(name)); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // applyAntigravity429State performs the executor-side bookkeeping for an
@@ -1772,7 +1815,7 @@ func (e *AntigravityExecutor) applyAntigravityUpstreamError(
 			closeAntigravityAuthIdleTransports(auth)
 		}
 	}
-	return newAntigravityStatusErrWithHeaders(statusCode, headers, body)
+	return e.applyAntigravityRiskGuards(ctx, auth, newAntigravityStatusErrWithHeaders(statusCode, headers, body))
 }
 
 func (e *AntigravityExecutor) applyAntigravityUpstreamStopError(

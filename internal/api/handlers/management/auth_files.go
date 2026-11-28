@@ -21,6 +21,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/riskguard"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -731,6 +732,16 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		if appealText, ok := auth.Metadata["tos_appeal_url_text"].(string); ok && strings.TrimSpace(appealText) != "" {
 			entry["tos_appeal_url_text"] = strings.TrimSpace(appealText)
 		}
+		// Terminal account state persisted by the conductor (TOS_VIOLATION or
+		// VALIDATION_REQUIRED) with its validation link and upstream trace.
+		for _, key := range []string{coreauth.TerminalReasonMetadataKey, "terminal_at", "terminal_trace_id", "terminal_request_id", "validation_url", "validation_url_text", riskguard.MetadataFirstSeenAt} {
+			if value, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(value) != "" {
+				entry[key] = strings.TrimSpace(value)
+			}
+		}
+	}
+	if quota.v8 && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		h.addAntigravityRiskEntryFields(entry, auth)
 	}
 	// Declarative quota_probe is only executed by the v0 quota/fetch route.
 	if !quota.v8 && auth.Metadata != nil {
@@ -1173,4 +1184,29 @@ func isUnsafeAuthFileName(name string) bool {
 		return true
 	}
 	return false
+}
+
+// addAntigravityRiskEntryFields surfaces the credential's risk guard state on
+// the v8 credential listing: its credential and network identity hashes, the
+// credential-scoped risk event counters, and an open network quarantine.
+func (h *Handler) addAntigravityRiskEntryFields(entry gin.H, auth *coreauth.Auth) {
+	if entry == nil || auth == nil {
+		return
+	}
+	proxyURL := strings.TrimSpace(auth.ProxyURL)
+	if proxyURL == "" && h.cfg != nil {
+		proxyURL = strings.TrimSpace(h.cfg.ProxyURL)
+	}
+	networkHash := riskguard.NetworkHash(proxyURL)
+	risk := gin.H{
+		"credential_hash": riskguard.CredentialHash(auth.ID),
+		"network_hash":    networkHash,
+	}
+	if events := riskguard.DefaultEvents().Snapshot(auth.ID); len(events) > 0 {
+		risk["events"] = events
+	}
+	if quarantine, ok := riskguard.DefaultBreaker().Quarantined(networkHash); ok {
+		risk["network_quarantine"] = quarantine
+	}
+	entry["risk"] = risk
 }
