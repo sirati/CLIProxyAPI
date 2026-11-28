@@ -272,7 +272,7 @@ func TestWriteClaudeErrorResponse_ModelCooldownCarriesReset(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
-	handler := &ClaudeCodeAPIHandler{}
+	handler := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(nil, coreauth.NewManager(nil, nil, nil)))
 
 	msg := &interfaces.ErrorMessage{
 		StatusCode: http.StatusTooManyRequests,

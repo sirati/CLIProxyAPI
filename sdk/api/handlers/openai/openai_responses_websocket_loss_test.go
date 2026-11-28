@@ -1086,10 +1086,10 @@ func TestResponsesWebsocketTerminal429WhenAllCredentialsExhaustedOrCooling(t *te
 	if got := int(ojson.GetBytesNoCopy(frame3, "status").Int()); got != http.StatusTooManyRequests {
 		t.Fatalf("frame3 status = %d, want %d: %s", got, http.StatusTooManyRequests, frame3)
 	}
-	if got := ojson.GetBytesNoCopy(frame3, "error.code").String(); got != "model_cooldown" {
-		t.Fatalf("frame3 error.code = %q, want model_cooldown: %s", got, frame3)
+	if got := ojson.GetBytesNoCopy(frame3, "error.type").String(); got != "usage_limit_reached" {
+		t.Fatalf("frame3 error.type = %q, want usage_limit_reached: %s", got, frame3)
 	}
-	if got := int(ojson.GetBytesNoCopy(frame3, "error.reset_seconds").Int()); got <= 0 {
+	if got := int(ojson.GetBytesNoCopy(frame3, "error.resets_in_seconds").Int()); got <= 0 {
 		t.Fatalf("frame3 error.reset_seconds = %d, want > 0: %s", got, frame3)
 	}
 	if got := ojson.GetBytesNoCopy(frame3, "headers.Retry-After").String(); got == "" {
