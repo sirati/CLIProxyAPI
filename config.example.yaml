@@ -1377,6 +1377,21 @@ oauth:
       #     quarantine: "30m"
       #     fingerprint-429-threshold: 3
       #     window: "10m"
+      # Relay for the official Antigravity CLI (agy) in Google-account mode. Run
+      # `agy acp --cloud_code_endpoint http://<proxy-host>:<port>` and give agy one of the proxy's
+      # client API keys as its access token. The proxy forwards POST /v1internal:<method> and
+      # GET /oauth2/v2/userinfo unchanged, swapping only Authorization for the real access token
+      # of an Antigravity credential. While enabled, the proxy makes no Cloud Code calls of its own
+      # with Antigravity credentials (no model probes, no proactive token refresh, no project or
+      # credits lookups). Quota read from relayed responses: GET /v8/management/antigravity/quota.
+      # relay:
+      #   enabled: false                                          # default: false
+      #   upstream-url: "https://daily-cloudcode-pa.googleapis.com"
+      #   userinfo-url: "https://www.googleapis.com/oauth2/v2/userinfo"
+      #   supported-client-versions: ["1.5.18"]                   # other agy versions and clients get 403
+      #   block-other-clients: true                               # non-relay requests may not use Antigravity credentials (default: true)
+      #   credential: ""                                          # auth ID, file name, auth index or email; empty: the single
+      #                                                           # active credential, or one bound per client key
       # Use credits as a last resort after free-tier Claude quota is exhausted.
       antigravity-credits: true
 
