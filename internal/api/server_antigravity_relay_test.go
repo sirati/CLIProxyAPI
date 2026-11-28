@@ -167,12 +167,34 @@ func TestAntigravityRelayRejectsOtherClientsWithoutCallingUpstream(t *testing.T)
 			t.Fatalf("user agent %q: %d %s", ua, resp.StatusCode, body)
 		}
 	}
-	resp := rt.call(t, http.MethodGet, "/oauth2/v2/userinfo", "test-key", "Go-http-client/1.1", "")
-	if body := readRelayBody(t, resp); resp.StatusCode != http.StatusForbidden || body != relayAPITestReject {
-		t.Fatalf("userinfo: %d %s", resp.StatusCode, body)
-	}
 	if calls.Load() != 0 {
 		t.Fatalf("upstream calls = %d, want 0", calls.Load())
+	}
+}
+
+// agy 1.5.18 sends its userinfo call with Go's default user agent; the client
+// key authenticates it, so it is forwarded.
+func TestAntigravityRelayForwardsAgysUserinfoCall(t *testing.T) {
+	var calls atomic.Int32
+	var gotAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = io.WriteString(w, `{"email":"user@example.com"}`)
+	}))
+	defer upstream.Close()
+	rt := newRelayAPITest(t, upstream.URL, nil)
+
+	resp := rt.call(t, http.MethodGet, "/oauth2/v2/userinfo", "test-key", "Go-http-client/1.1", "")
+	if body := readRelayBody(t, resp); resp.StatusCode != http.StatusOK || !strings.Contains(body, "user@example.com") {
+		t.Fatalf("userinfo: %d %s", resp.StatusCode, body)
+	}
+	if calls.Load() != 1 || gotAuth != "Bearer real-token" {
+		t.Fatalf("upstream calls = %d with auth %q, want 1 with the credential's token", calls.Load(), gotAuth)
+	}
+	resp = rt.call(t, http.MethodGet, "/oauth2/v2/userinfo", "wrong-key", "Go-http-client/1.1", "")
+	if body := readRelayBody(t, resp); resp.StatusCode != http.StatusForbidden || calls.Load() != 1 {
+		t.Fatalf("userinfo with a wrong key: %d %s after %d upstream calls", resp.StatusCode, body, calls.Load())
 	}
 }
 
