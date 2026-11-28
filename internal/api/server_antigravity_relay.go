@@ -63,7 +63,10 @@ func (s *Server) handleAntigravityRelay(c *gin.Context) {
 		return
 	}
 	versions := relayCfg.EffectiveSupportedClientVersions()
-	if userAgent := c.GetHeader("User-Agent"); !antigravityrelay.ClientAllowed(userAgent, versions) {
+	// agy makes its userinfo call with Go's default user agent, so only Cloud
+	// Code calls are checked for the official client; the client key already
+	// authenticated userinfo.
+	if userAgent := c.GetHeader("User-Agent"); rpc != "" && !antigravityrelay.ClientAllowed(userAgent, versions) {
 		log.Infof("antigravity relay: rejected client with user agent %q", userAgent)
 		writeAntigravityRelayBody(c, http.StatusForbidden, antigravityrelay.RejectBody(versions))
 		return
