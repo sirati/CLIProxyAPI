@@ -77,6 +77,10 @@ type UsageReporter struct {
 	// upstreamModel holds the canonical upstream model expected to be served when
 	// it differs from the requested model (e.g. local Kimi model mappings).
 	upstreamModel string
+
+	riskMu sync.RWMutex
+	// risk holds privacy-preserving risk metadata set by risk-aware executors.
+	risk *usage.RiskMetadata
 }
 
 type usageExecutor interface {
@@ -789,7 +793,40 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		Failed:               failed,
 		Fail:                 fail,
 		Detail:               detail,
+		Risk:                 r.riskSnapshot(),
 	}
+}
+
+// SetRiskMetadata records privacy-preserving risk metadata for this attempt.
+func (r *UsageReporter) SetRiskMetadata(meta usage.RiskMetadata) {
+	if r == nil {
+		return
+	}
+	r.riskMu.Lock()
+	r.risk = &meta
+	r.riskMu.Unlock()
+}
+
+// SetRiskPromptHash records the prompt fingerprint once the final upstream
+// payload is known. It is a no-op until SetRiskMetadata ran.
+func (r *UsageReporter) SetRiskPromptHash(hash string) {
+	if r == nil || hash == "" {
+		return
+	}
+	r.riskMu.Lock()
+	if r.risk != nil {
+		r.risk.PromptHash = hash
+	}
+	r.riskMu.Unlock()
+}
+
+func (r *UsageReporter) riskSnapshot() *usage.RiskMetadata {
+	if r == nil {
+		return nil
+	}
+	r.riskMu.RLock()
+	defer r.riskMu.RUnlock()
+	return r.risk.Clone()
 }
 
 func (r *UsageReporter) failFromErrors(_ context.Context, errs ...error) usage.Failure {
@@ -818,6 +855,13 @@ func failFromErrorsWithRules(rules []internalconfig.RequestScopedErrorRule, errs
 		fail := usage.Failure{
 			Body:       body,
 			StatusCode: clienterror.HTTPStatusFromError(err),
+		}
+		type riskClassifier interface {
+			RiskClass() string
+		}
+		var classifier riskClassifier
+		if errors.As(err, &classifier) && classifier != nil {
+			fail.Class = strings.TrimSpace(classifier.RiskClass())
 		}
 		if truncatedErr, ok := errors.AsType[cliproxyexecutor.StreamTruncatedError](err); ok && truncatedErr != nil && truncatedErr.IsStreamTruncated() {
 			fail.Code = usage.FailureStreamTruncatedCode
