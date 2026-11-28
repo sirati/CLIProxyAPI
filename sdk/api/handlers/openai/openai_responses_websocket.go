@@ -840,6 +840,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		PendingPrewarmID: &pendingPrewarmID, LastResponsePendingToolCallIDs: &lastResponsePendingToolCallIDs,
 		PinnedAuthID: &pinnedAuthID, PinnedAuthByProvider: pinnedAuthByProvider, PassthroughModelName: &passthroughModelName,
 		UpstreamMode: &upstreamMode, UpstreamWebsocketAuthID: &upstreamWebsocketAuthID,
+		LocalCompactionBoundary: &localCompactionBoundary,
 	})
 
 	for {
