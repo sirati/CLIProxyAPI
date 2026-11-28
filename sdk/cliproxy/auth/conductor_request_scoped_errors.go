@@ -445,7 +445,7 @@ func applyRequestScopedActionToResult(action string, okAction bool, result *Resu
 	if !okAction || result == nil || result.Error == nil {
 		return
 	}
-	if isTOSViolationResultError(result.Error) {
+	if isTerminalAccountResultError(result.Error) {
 		return
 	}
 	if action == RequestScopedActionStop || action == RequestScopedActionContinue {

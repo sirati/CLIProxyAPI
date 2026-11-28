@@ -120,6 +120,18 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	}
 	translated = requestPayload
 	reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
+	releaseRisk, errRisk := e.admitAntigravityRiskAttempt(ctx, auth, requestPayload, opts.Headers, reporter)
+	if errRisk != nil {
+		err = errRisk
+		return nil, err
+	}
+	// The stream goroutine takes over the in-flight slot once it starts.
+	riskReleaseOwnedByStream := false
+	defer func() {
+		if !riskReleaseOwnedByStream {
+			releaseRisk()
+		}
+	}()
 	httpResp, errDo := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "generate_stream").Do(httpReq)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
@@ -158,7 +170,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	replayAccumulator := newAntigravityReasoningReplayAccumulator(replayScope, replayRequestPayload)
 	out := make(chan cliproxyexecutor.StreamChunk)
 	stopDeliverySupport := usage.SupportStreamDelivery(ctx)
+	riskReleaseOwnedByStream = true
 	go func(resp *http.Response) {
+		defer releaseRisk()
 		defer func() {
 			if errClose := resp.Body.Close(); errClose != nil {
 				log.Errorf("antigravity executor: close response line error: %v", errClose)
