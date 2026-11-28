@@ -291,6 +291,11 @@ type AntigravityConfig struct {
 	// RiskGuards hardens credential handling against upstream account-risk
 	// signals. Every guard defaults off except the terminal 403 handling.
 	RiskGuards AntigravityRiskGuardsConfig `yaml:"risk-guards,omitempty" json:"risk-guards,omitempty"`
+
+	// Relay lets the official Antigravity CLI run in Google-account mode while
+	// its Cloud Code calls go through this proxy, which holds the real OAuth
+	// credentials. Disabled by default.
+	Relay AntigravityRelayConfig `yaml:"relay,omitempty" json:"relay,omitempty"`
 }
 
 // AntigravityRiskGuardsConfig configures Antigravity credential risk guards.
@@ -360,6 +365,102 @@ type AntigravityNetworkBreakerConfig struct {
 	Fingerprint429Threshold int `yaml:"fingerprint-429-threshold,omitempty" json:"fingerprint-429-threshold,omitempty"`
 	// Window is the fingerprint-like 429 counting window. Defaults to "10m".
 	Window string `yaml:"window,omitempty" json:"window,omitempty"`
+}
+
+// Defaults of the Antigravity relay.
+const (
+	DefaultAntigravityRelayUpstreamURL = "https://daily-cloudcode-pa.googleapis.com"
+	DefaultAntigravityRelayUserinfoURL = "https://www.googleapis.com/oauth2/v2/userinfo"
+)
+
+// DefaultAntigravityRelayClientVersions lists the Antigravity CLI versions the
+// relay accepts when supported-client-versions is unset.
+var DefaultAntigravityRelayClientVersions = []string{"1.5.18"}
+
+// AntigravityRelayConfig configures the relay for the official Antigravity CLI.
+// While it is enabled the proxy forwards the CLI's Cloud Code calls unchanged,
+// swapping only the Authorization header, and makes no Cloud Code calls of its
+// own with Antigravity credentials.
+type AntigravityRelayConfig struct {
+	// Enabled turns the relay routes on (POST /v1internal:<method> and
+	// GET /oauth2/v2/userinfo).
+	Enabled bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+
+	// UpstreamURL is the Cloud Code endpoint the relay forwards to.
+	// Defaults to https://daily-cloudcode-pa.googleapis.com.
+	UpstreamURL string `yaml:"upstream-url,omitempty" json:"upstream-url,omitempty"`
+
+	// UserinfoURL is the Google userinfo endpoint behind GET /oauth2/v2/userinfo.
+	// Defaults to https://www.googleapis.com/oauth2/v2/userinfo.
+	UserinfoURL string `yaml:"userinfo-url,omitempty" json:"userinfo-url,omitempty"`
+
+	// SupportedClientVersions lists the Antigravity CLI versions allowed to use
+	// the relay. Defaults to ["1.5.18"].
+	SupportedClientVersions []string `yaml:"supported-client-versions,omitempty" json:"supported-client-versions,omitempty"`
+
+	// BlockOtherClients rejects every non-relay request that would use an
+	// Antigravity credential. Defaults to true while the relay is enabled.
+	BlockOtherClients *bool `yaml:"block-other-clients,omitempty" json:"block-other-clients,omitempty"`
+
+	// Credential binds every relay client to one Antigravity credential, named
+	// by auth ID, file name, auth index or email. When empty, a single active
+	// credential is used; with several, each client key is bound to one.
+	Credential string `yaml:"credential,omitempty" json:"credential,omitempty"`
+
+	// ClientTokens are the Bearer tokens the official Antigravity CLI may use
+	// on the relay routes. When set, the relay accepts only these tokens and
+	// refuses the proxy's main API keys (with 403); when empty, the relay
+	// accepts the main API keys. The CLI also sends its token to Google's
+	// userinfo endpoint once per launch, so a dedicated token keeps the main
+	// API keys away from Google.
+	ClientTokens []string `yaml:"client-tokens,omitempty" json:"client-tokens,omitempty"`
+}
+
+// EffectiveClientTokens returns the configured relay tokens without blanks.
+func (c AntigravityRelayConfig) EffectiveClientTokens() []string {
+	var tokens []string
+	for _, token := range c.ClientTokens {
+		if trimmed := strings.TrimSpace(token); trimmed != "" {
+			tokens = append(tokens, trimmed)
+		}
+	}
+	return tokens
+}
+
+// EffectiveUpstreamURL returns the Cloud Code endpoint without a trailing slash.
+func (c AntigravityRelayConfig) EffectiveUpstreamURL() string {
+	if trimmed := strings.TrimRight(strings.TrimSpace(c.UpstreamURL), "/"); trimmed != "" {
+		return trimmed
+	}
+	return DefaultAntigravityRelayUpstreamURL
+}
+
+// EffectiveUserinfoURL returns the userinfo endpoint.
+func (c AntigravityRelayConfig) EffectiveUserinfoURL() string {
+	if trimmed := strings.TrimSpace(c.UserinfoURL); trimmed != "" {
+		return trimmed
+	}
+	return DefaultAntigravityRelayUserinfoURL
+}
+
+// EffectiveSupportedClientVersions returns the accepted CLI versions.
+func (c AntigravityRelayConfig) EffectiveSupportedClientVersions() []string {
+	versions := make([]string, 0, len(c.SupportedClientVersions))
+	for _, version := range c.SupportedClientVersions {
+		if trimmed := strings.TrimSpace(version); trimmed != "" {
+			versions = append(versions, trimmed)
+		}
+	}
+	if len(versions) == 0 {
+		return append([]string(nil), DefaultAntigravityRelayClientVersions...)
+	}
+	return versions
+}
+
+// BlocksOtherClients reports whether non-relay requests are kept away from
+// Antigravity credentials.
+func (c AntigravityRelayConfig) BlocksOtherClients() bool {
+	return c.Enabled && (c.BlockOtherClients == nil || *c.BlockOtherClients)
 }
 
 // AntigravityConnectionPoolConfig controls upstream HTTP/1.1 connection pooling behavior for Antigravity.

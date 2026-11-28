@@ -107,7 +107,8 @@ type RiskMetadata struct {
 	// RetryNumber is the zero-based upstream attempt number within the client request.
 	RetryNumber int `json:"retry_number"`
 	// SelectionReason explains why this credential served the attempt
-	// ("initial", "rotation", "same_credential_retry", optionally ":<class>").
+	// ("initial", "rotation", "same_credential_retry", optionally ":<class>";
+	// "relay" for a call of the Antigravity CLI relay).
 	SelectionReason string `json:"selection_reason,omitempty"`
 }
 

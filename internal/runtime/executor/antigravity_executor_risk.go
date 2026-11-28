@@ -121,13 +121,19 @@ func (e *AntigravityExecutor) admitAntigravityRiskAttempt(ctx context.Context, a
 // breaker, turns a fingerprint-like 429 into a request stop when configured,
 // and attaches terminal trace metadata. It returns err with the adjustments.
 func (e *AntigravityExecutor) applyAntigravityRiskGuards(ctx context.Context, auth *cliproxyauth.Auth, err statusErr) statusErr {
+	return e.applyAntigravityRiskGuardsFor(ctx, auth, err, nil)
+}
+
+// applyAntigravityRiskGuardsFor is applyAntigravityRiskGuards with the client
+// request headers, which name the client when ctx does not.
+func (e *AntigravityExecutor) applyAntigravityRiskGuardsFor(ctx context.Context, auth *cliproxyauth.Auth, err statusErr, clientHeaders http.Header) statusErr {
 	class := err.riskClass
 	if class == riskguard.ClassNone {
 		return err
 	}
 	settings := riskguard.SettingsFromConfig(e.riskConfig())
 	authID := antigravityAuthID(auth)
-	identity := e.antigravityRiskIdentity(ctx, auth, nil)
+	identity := e.antigravityRiskIdentity(ctx, auth, clientHeaders)
 	riskguard.RequestAttemptsFrom(ctx).RecordClass(class)
 	riskguard.DefaultEvents().Record(authID, class)
 	requestID := internallogging.GetRequestID(ctx)
