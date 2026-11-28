@@ -1,0 +1,403 @@
+package api
+
+import (
+	"bufio"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
+	proxyconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+)
+
+const relayAPITestUserAgent = "antigravity/cli/1.5.18 (aidev_client; os_type=linux; arch=amd64; cl=1030252320; auth_method=consumer; host_path=t3-code/0.0.1)"
+
+const relayAPITestReject = `{"error":{"code":403,"message":"Make sure you use the official Antigravity client, latest supported version 1.5.18.","status":"PERMISSION_DENIED"}}`
+
+type relayAPITest struct {
+	server  *Server
+	proxy   *httptest.Server
+	manager *auth.Manager
+}
+
+// newRelayAPITest starts the proxy with the relay pointed at upstream, which
+// stands in for Cloud Code. Nothing leaves the test.
+func newRelayAPITest(t *testing.T, upstream string, keys []string, credentials ...*auth.Auth) *relayAPITest {
+	t.Helper()
+	if len(keys) == 0 {
+		keys = []string{"test-key"}
+	}
+	cfg := &proxyconfig.Config{SDKConfig: sdkconfig.SDKConfig{APIKeys: keys}}
+	cfg.Antigravity.Relay = proxyconfig.AntigravityRelayConfig{Enabled: true, UpstreamURL: upstream, UserinfoURL: upstream + "/oauth2/v2/userinfo"}
+	server := newTestServerWithConfig(t, cfg)
+	antigravityrelay.Configure(antigravityrelay.Settings{Enabled: true, BlockOtherClients: true, SupportedClientVersions: []string{"1.5.18"}})
+	t.Cleanup(func() { antigravityrelay.Configure(antigravityrelay.Settings{}) })
+	antigravityrelay.ResetBindingsForTest()
+	t.Cleanup(antigravityrelay.ResetBindingsForTest)
+	manager := server.handlers.AuthManager
+	manager.RegisterExecutor(executor.NewAntigravityExecutor(server.getConfig()))
+	if len(credentials) == 0 {
+		credentials = []*auth.Auth{relayAPICredential("ag-1", "user1@example.com", "real-token")}
+	}
+	for _, credential := range credentials {
+		if _, err := manager.Register(context.Background(), credential); err != nil {
+			t.Fatalf("register credential: %v", err)
+		}
+	}
+	proxy := httptest.NewServer(server.engine)
+	t.Cleanup(proxy.Close)
+	return &relayAPITest{server: server, proxy: proxy, manager: manager}
+}
+
+func relayAPICredential(id, email, token string) *auth.Auth {
+	return &auth.Auth{
+		ID:       id,
+		Provider: "antigravity",
+		FileName: id + ".json",
+		Metadata: map[string]any{
+			"type":         "antigravity",
+			"email":        email,
+			"access_token": token,
+			"expired":      time.Now().Add(time.Hour).Format(time.RFC3339),
+		},
+	}
+}
+
+func (r *relayAPITest) call(t *testing.T, method, path, key, userAgent, body string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, r.proxy.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept-Encoding", "identity")
+	if userAgent != "" {
+		req.Header.Set("User-Agent", userAgent)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	return resp
+}
+
+func readRelayBody(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+func TestAntigravityRelayStreamsServerSentEventsWithFlushes(t *testing.T) {
+	proceed := make(chan struct{})
+	var gotAuth, gotQuery, gotBody string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth, gotQuery = r.Header.Get("Authorization"), r.URL.RawQuery
+		body, _ := io.ReadAll(r.Body)
+		gotBody = string(body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hel\"}]}}]}}\n\n")
+		w.(http.Flusher).Flush()
+		// The second event goes out only after the client has read the first,
+		// which it can only do if the proxy flushed it.
+		select {
+		case <-proceed:
+		case <-time.After(10 * time.Second):
+		}
+		_, _ = io.WriteString(w, "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"lo\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2,\"totalTokenCount\":5}}}\n\n")
+	}))
+	defer upstream.Close()
+	rt := newRelayAPITest(t, upstream.URL, nil)
+
+	body := `{"model":"gemini-3-pro-high","project":"p-1","request":{"contents":[]}}`
+	resp := rt.call(t, http.MethodPost, "/v1internal:streamGenerateContent?alt=sse", "test-key", relayAPITestUserAgent, body)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("status = %d, content type %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	reader := bufio.NewReader(resp.Body)
+	first := make(chan string, 1)
+	go func() {
+		line, _ := reader.ReadString('\n')
+		first <- line
+	}()
+	select {
+	case line := <-first:
+		if !strings.Contains(line, `"Hel"`) {
+			t.Fatalf("first line = %q", line)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("first event did not arrive before the upstream finished: the relay does not flush")
+	}
+	close(proceed)
+	rest, _ := io.ReadAll(reader)
+	if !strings.Contains(string(rest), `"lo"`) {
+		t.Fatalf("rest of stream = %q", rest)
+	}
+	if gotAuth != "Bearer real-token" || gotQuery != "alt=sse" || gotBody != body {
+		t.Fatalf("upstream got auth %q query %q body %q", gotAuth, gotQuery, gotBody)
+	}
+}
+
+func TestAntigravityRelayRejectsOtherClientsWithoutCallingUpstream(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1) }))
+	defer upstream.Close()
+	rt := newRelayAPITest(t, upstream.URL, nil)
+
+	for _, ua := range []string{"", "antigravity/cli/1.5.17 (aidev_client; os_type=linux)", "curl/8.5.0", "GeminiCLI/0.1.0"} {
+		resp := rt.call(t, http.MethodPost, "/v1internal:loadCodeAssist", "test-key", ua, `{}`)
+		if body := readRelayBody(t, resp); resp.StatusCode != http.StatusForbidden || body != relayAPITestReject {
+			t.Fatalf("user agent %q: %d %s", ua, resp.StatusCode, body)
+		}
+	}
+	resp := rt.call(t, http.MethodGet, "/oauth2/v2/userinfo", "test-key", "Go-http-client/1.1", "")
+	if body := readRelayBody(t, resp); resp.StatusCode != http.StatusForbidden || body != relayAPITestReject {
+		t.Fatalf("userinfo: %d %s", resp.StatusCode, body)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("upstream calls = %d, want 0", calls.Load())
+	}
+}
+
+func TestAntigravityRelayAnswersAWrongKeyWith403(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1) }))
+	defer upstream.Close()
+	rt := newRelayAPITest(t, upstream.URL, nil)
+	resp := rt.call(t, http.MethodPost, "/v1internal:loadCodeAssist", "wrong-key", relayAPITestUserAgent, `{}`)
+	if body := readRelayBody(t, resp); resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "PERMISSION_DENIED") {
+		t.Fatalf("wrong key: %d %s", resp.StatusCode, body)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("upstream calls = %d, want 0", calls.Load())
+	}
+}
+
+func TestAntigravityRelayNeverPassesA401ToTheClient(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":{"code":401,"status":"UNAUTHENTICATED"}}`)
+	}))
+	defer upstream.Close()
+	// Without a refresh token the refresh fails locally, so nothing goes to
+	// Google's token endpoint.
+	rt := newRelayAPITest(t, upstream.URL, nil)
+	for _, req := range []struct{ method, path string }{
+		{http.MethodPost, "/v1internal:loadCodeAssist"},
+		{http.MethodGet, "/oauth2/v2/userinfo"},
+	} {
+		resp := rt.call(t, req.method, req.path, "test-key", relayAPITestUserAgent, `{}`)
+		if body := readRelayBody(t, resp); resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "PERMISSION_DENIED") {
+			t.Fatalf("%s: %d %s, want 403", req.path, resp.StatusCode, body)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("upstream calls = %d, want one per request", calls.Load())
+	}
+}
+
+func TestAntigravityRelayHoldsOutagesUntilTheFirstByte(t *testing.T) {
+	t.Cleanup(auth.SetOutageGateTimingForTest(10*time.Millisecond, 40*time.Millisecond))
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1, 2:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":{"code":503,"message":"No capacity available","status":"UNAVAILABLE"}}`)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"response":{"candidates":[]}}`)
+		}
+	}))
+	defer upstream.Close()
+	rt := newRelayAPITest(t, upstream.URL, nil)
+	resp := rt.call(t, http.MethodPost, "/v1internal:generateContent", "test-key", relayAPITestUserAgent, `{"model":"gemini-3-flash","request":{}}`)
+	if body := readRelayBody(t, resp); resp.StatusCode != http.StatusOK || body != `{"response":{"candidates":[]}}` {
+		t.Fatalf("held call: %d %s", resp.StatusCode, body)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("upstream calls = %d, want two outages then the answer", calls.Load())
+	}
+}
+
+func TestAntigravityRelayPassesClientErrorsThroughWithoutRetry(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"reason":"QUOTA_EXHAUSTED"}]}}`)
+	}))
+	defer upstream.Close()
+	rt := newRelayAPITest(t, upstream.URL, nil)
+	resp := rt.call(t, http.MethodPost, "/v1internal:generateContent", "test-key", relayAPITestUserAgent, `{"model":"gemini-3-flash"}`)
+	if body := readRelayBody(t, resp); resp.StatusCode != http.StatusTooManyRequests || !strings.Contains(body, "QUOTA_EXHAUSTED") {
+		t.Fatalf("429: %d %s", resp.StatusCode, body)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("upstream calls = %d, want 1", calls.Load())
+	}
+}
+
+func TestAntigravityRelayBindsEachClientKeyToOneCredential(t *testing.T) {
+	var mu sync.Mutex
+	seen := map[string]string{} // client key -> upstream token
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		seen[r.Header.Get("X-Test-Key")+"|"+r.Header.Get("Authorization")] = r.Header.Get("Authorization")
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer upstream.Close()
+	rt := newRelayAPITest(t, upstream.URL, []string{"key-a", "key-b"},
+		relayAPICredential("ag-1", "one@example.com", "token-1"),
+		relayAPICredential("ag-2", "two@example.com", "token-2"))
+
+	tokenFor := func(key string) string {
+		t.Helper()
+		var token string
+		for range 3 {
+			req, _ := http.NewRequest(http.MethodPost, rt.proxy.URL+"/v1internal:listExperiments", strings.NewReader(`{}`))
+			req.Header.Set("Authorization", "Bearer "+key)
+			req.Header.Set("User-Agent", relayAPITestUserAgent)
+			req.Header.Set("X-Test-Key", key)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			readRelayBody(t, resp)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for k, v := range seen {
+			if strings.HasPrefix(k, key+"|") {
+				if token != "" {
+					t.Fatalf("client %s used two credentials: %v", key, seen)
+				}
+				token = v
+			}
+		}
+		return token
+	}
+	a, b := tokenFor("key-a"), tokenFor("key-b")
+	if a == "" || b == "" || a == b {
+		t.Fatalf("bindings: key-a=%q key-b=%q, want one distinct credential each", a, b)
+	}
+
+	// A configured credential wins for every client.
+	cfg := rt.server.getConfig()
+	cfg.Antigravity.Relay.Credential = "two@example.com"
+	mu.Lock()
+	clear(seen)
+	mu.Unlock()
+	if got := tokenFor("key-a"); got != "Bearer token-2" {
+		t.Fatalf("configured credential: key-a used %q", got)
+	}
+}
+
+func TestAntigravityRelayQuotaReachesManagementEndpoint(t *testing.T) {
+	antigravityrelay.ResetQuotaForTest()
+	t.Cleanup(antigravityrelay.ResetQuotaForTest)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"cloudaicompanionProject":"p-1","paidTier":{"id":"g1-pro-tier","availableCredits":[{"creditType":"GOOGLE_ONE_AI","creditAmount":"7"}]}}`)
+	}))
+	defer upstream.Close()
+	rt := newRelayAPITest(t, upstream.URL, nil)
+	resp := rt.call(t, http.MethodPost, "/v1internal:loadCodeAssist", "test-key", relayAPITestUserAgent, `{"metadata":{"ideType":"ANTIGRAVITY"}}`)
+	readRelayBody(t, resp)
+
+	rt.server.engine.GET("/test/antigravity-quota", rt.server.mgmt.GetAntigravityQuota)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		recorder := httptest.NewRecorder()
+		rt.server.engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/test/antigravity-quota", nil))
+		var view struct {
+			Credentials []struct {
+				AuthIndex string `json:"auth_index"`
+				AuthName  string `json:"auth_name"`
+				Email     string `json:"email"`
+				Models    struct {
+					QueriedAt *string           `json:"queried_at"`
+					Items     []json.RawMessage `json:"items"`
+				} `json:"models"`
+				Credits struct {
+					QueriedAt        *string         `json:"queried_at"`
+					Tier             *string         `json:"tier"`
+					AvailableCredits json.RawMessage `json:"available_credits"`
+				} `json:"credits"`
+			} `json:"credentials"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &view); err != nil || len(view.Credentials) != 1 {
+			t.Fatalf("quota view: %v %s", err, recorder.Body.String())
+		}
+		got := view.Credentials[0]
+		if got.Credits.QueriedAt != nil {
+			if got.AuthIndex == "" || got.AuthName != "ag-1.json" || got.Email != "user1@example.com" ||
+				got.Models.QueriedAt != nil || got.Models.Items == nil || *got.Credits.Tier != "g1-pro-tier" ||
+				string(got.Credits.AvailableCredits) != `[{"creditType":"GOOGLE_ONE_AI","creditAmount":"7"}]` {
+				t.Fatalf("quota view = %s", recorder.Body.String())
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("credits were not captured: %s", recorder.Body.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestAntigravityRelayRoutesAreAbsentWhileDisabled(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1) }))
+	defer upstream.Close()
+	rt := newRelayAPITest(t, upstream.URL, nil)
+	rt.server.getConfig().Antigravity.Relay.Enabled = false
+	resp := rt.call(t, http.MethodPost, "/v1internal:loadCodeAssist", "test-key", relayAPITestUserAgent, `{}`)
+	if readRelayBody(t, resp); resp.StatusCode != http.StatusNotFound || calls.Load() != 0 {
+		t.Fatalf("disabled relay: %d, upstream calls %d", resp.StatusCode, calls.Load())
+	}
+}
+
+func TestAntigravityRelayBlocksOtherClientsFromAntigravityCredentials(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1) }))
+	defer upstream.Close()
+	rt := newRelayAPITest(t, upstream.URL, nil)
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient("ag-1", "antigravity", []*registry.ModelInfo{{ID: "relay-ag-only-model"}})
+	t.Cleanup(func() { reg.UnregisterClient("ag-1") })
+
+	req, _ := http.NewRequest(http.MethodPost, rt.proxy.URL+"/v1beta/models/relay-ag-only-model:generateContent", strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+	req.Header.Set("Authorization", "Bearer test-key")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := readRelayBody(t, resp)
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "Make sure you use the official Antigravity client, latest supported version 1.5.18.") {
+		t.Fatalf("Gemini API request for an Antigravity-only model: %d %s", resp.StatusCode, body)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("upstream calls = %d, want 0", calls.Load())
+	}
+}
