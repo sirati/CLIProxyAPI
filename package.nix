@@ -31,11 +31,11 @@ in
   __structuredAttrs = true;
 
   pname = "cliproxyapi";
-  version = "8.0.29-sirati+${rev}";
+  version = "8.1.8-sirati+${rev}";
 
   inherit src;
 
-  vendorHash = "sha256-yMO0DdE0pjtFxWaQXV17enV8u0KA5fIUbE8Gui/RvWU=";
+  vendorHash = "sha256-WUbMD30d1CU1KWFey8dIG0K/lO4TCObiuDJowITRwk8=";
 
   subPackages = [ "cmd/server" ];
 
