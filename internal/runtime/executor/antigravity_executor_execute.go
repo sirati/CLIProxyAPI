@@ -122,6 +122,13 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	translated = requestPayload
 	reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
 
+	releaseRisk, errRisk := e.admitAntigravityRiskAttempt(ctx, auth, requestPayload, opts.Headers, reporter)
+	if errRisk != nil {
+		err = errRisk
+		return resp, err
+	}
+	defer releaseRisk()
+
 	httpResp, errDo := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "generate").Do(httpReq)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
@@ -313,6 +320,13 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	}
 	translated = requestPayload
 	reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
+
+	releaseRisk, errRisk := e.admitAntigravityRiskAttempt(ctx, auth, requestPayload, opts.Headers, reporter)
+	if errRisk != nil {
+		err = errRisk
+		return resp, err
+	}
+	defer releaseRisk()
 
 	httpResp, errDo := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "generate").Do(httpReq)
 	if errDo != nil {
