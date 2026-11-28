@@ -22,6 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/riskguard"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -688,6 +689,7 @@ func newAntigravityStatusErr(statusCode int, body []byte) statusErr {
 
 func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, body []byte) statusErr {
 	err := statusErr{code: statusCode, msg: string(body)}
+	err.riskClass = helps.ClassifyAntigravityError(statusCode, headers, body)
 	if statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable {
 		if retryAfter, parseErr := helps.ParseRetryDelayWithHeaders(headers, body, time.Now()); parseErr == nil && retryAfter != nil {
 			err.retryAfter = retryAfter
@@ -700,11 +702,42 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 			err.credentialScoped = true
 			err.tosAppealURL = violation.AppealURL
 			err.tosAppealURLText = violation.AppealURLText
+			err.riskClass = riskguard.ClassTOSViolation
 		} else if cliproxyauth.IsAntigravityValidationRequiredError(err) {
 			err.credentialScoped = true
+			err.validationRequired = true
+			err.validationURL = helps.AntigravityErrorInfoMetadata(body, "VALIDATION_REQUIRED", "validation_url")
+			err.validationURLText = helps.AntigravityErrorInfoMetadata(body, "VALIDATION_REQUIRED", "validation_url_text")
+			err.riskClass = riskguard.ClassValidationRequired
 		}
 	}
+	if err.riskClass.Terminal() {
+		err.terminalTraceID = antigravityErrorTraceID(headers, body)
+		err.terminalErrorDomain = strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(body, "error.details.0.domain").String()))
+	}
+	if err.riskClass == riskguard.ClassNetworkLocation {
+		// A proxy exit-IP location rejection says nothing about the account:
+		// never cool or disable the credential for it (issue #7668).
+		err.credentialScoped = false
+		err.transientTransport = true
+	}
 	return err
+}
+
+// antigravityErrorTraceID extracts an upstream trace identifier for terminal
+// account errors so operators can quote it in an appeal.
+func antigravityErrorTraceID(headers http.Header, body []byte) string {
+	for _, path := range []string{"traceId", "error.traceId", "response.traceId"} {
+		if v := strings.TrimSpace(ojson.GetBytesNoCopy(body, path).String()); v != "" {
+			return strings.Clone(v)
+		}
+	}
+	for _, name := range []string{"X-Cloudaicompanion-Trace-Id", "X-Cloud-Trace-Context", "X-Goog-Request-Id"} {
+		if v := strings.TrimSpace(headers.Get(name)); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // applyAntigravity429State performs the executor-side bookkeeping for an
@@ -814,7 +847,7 @@ func (e *AntigravityExecutor) applyAntigravityUpstreamError(
 	case http.StatusUnauthorized:
 		closeAntigravityAuthIdleTransports(auth)
 	}
-	return newAntigravityStatusErrWithHeaders(statusCode, headers, body)
+	return e.applyAntigravityRiskGuards(ctx, auth, newAntigravityStatusErrWithHeaders(statusCode, headers, body))
 }
 func (e *AntigravityExecutor) maybeRefreshAntigravityCreditsHint(ctx context.Context, auth *cliproxyauth.Auth, accessToken string) {
 	if e == nil || isAntigravityAuthDisabled(auth) || !antigravityCreditsRetryEnabled(e.cfg) || antigravityCoolingDisabled(auth, e.cfg) {
