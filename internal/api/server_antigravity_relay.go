@@ -277,18 +277,28 @@ var errNoAntigravityRelayCredential = errors.New("The proxy has no active Antigr
 // antigravityRelayCredential picks the credential a relay client uses. One
 // Antigravity CLI instance must stay on one account, because loadCodeAssist
 // returns a per-account project that it sends back later. A configured
-// credential wins; otherwise a single active credential is used; with several,
-// each client key is bound to one and kept on it.
+// credential wins; otherwise each client key is bound to one active credential
+// and kept on it.
+//
+// A credential that a terminal account error (TOS_VIOLATION or
+// VALIDATION_REQUIRED) disabled keeps its clients: it is returned as it is,
+// and the manager refuses the call with a 403 that names the reason, so a
+// client never moves the traffic that got one account suspended onto another.
 func antigravityRelayCredential(manager *coreauth.Manager, clientKey string, relayCfg config.AntigravityRelayConfig) (*coreauth.Auth, error) {
-	var candidates []*coreauth.Auth
+	var candidates, suspended []*coreauth.Auth
 	for _, auth := range manager.List() {
-		if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") || auth.Disabled || auth.Status == coreauth.StatusDisabled {
+		if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
 			continue
 		}
-		candidates = append(candidates, auth)
+		switch {
+		case coreauth.HasTerminalAccountSuspension(auth):
+			suspended = append(suspended, auth)
+		case !auth.Disabled && auth.Status != coreauth.StatusDisabled:
+			candidates = append(candidates, auth)
+		}
 	}
 	if want := strings.TrimSpace(relayCfg.Credential); want != "" {
-		for _, auth := range candidates {
+		for _, auth := range slices.Concat(candidates, suspended) {
 			if antigravityRelayCredentialMatches(auth, want) {
 				return auth, nil
 			}
@@ -296,11 +306,16 @@ func antigravityRelayCredential(manager *coreauth.Manager, clientKey string, rel
 		log.Warnf("antigravity relay: configured credential %q is not an active Antigravity credential", want)
 		return nil, errNoAntigravityRelayCredential
 	}
-	switch len(candidates) {
-	case 0:
+	if bound := antigravityrelay.Bound(clientKey); bound != "" {
+		if index := slices.IndexFunc(suspended, func(auth *coreauth.Auth) bool { return auth.ID == bound }); index >= 0 {
+			return suspended[index], nil
+		}
+	}
+	if len(candidates) == 0 {
+		if len(suspended) == 1 {
+			return suspended[0], nil
+		}
 		return nil, errNoAntigravityRelayCredential
-	case 1:
-		return candidates[0], nil
 	}
 	ids := make([]string, 0, len(candidates))
 	for _, auth := range candidates {

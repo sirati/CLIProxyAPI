@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
@@ -106,4 +107,37 @@ func RelayUsage(body []byte, stream bool) (usage.Detail, bool) {
 		}
 	}
 	return last, found
+}
+
+// RelayErrorFrame returns the error payload of a relayed generateContent
+// answer that the upstream sent with HTTP 200: the JSON body itself when it
+// has a top-level "error", or the data of the first server-sent event that
+// has one. It returns nil when the answer carries no error.
+func RelayErrorFrame(body []byte, stream bool) []byte {
+	if !stream {
+		if relayPayloadHasError(body) {
+			return body
+		}
+		return nil
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(body))
+	scanner.Buffer(make([]byte, 0, 64<<10), relayCopyLimit)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if !bytes.HasPrefix(line, []byte("data:")) {
+			continue
+		}
+		if payload := bytes.TrimSpace(line[len("data:"):]); relayPayloadHasError(payload) {
+			return bytes.Clone(payload)
+		}
+	}
+	return nil
+}
+
+func relayPayloadHasError(payload []byte) bool {
+	if len(payload) == 0 || !ojson.ValidBytes(payload) {
+		return false
+	}
+	errorResult := ojson.GetBytesNoCopy(payload, "error")
+	return errorResult.Exists() && errorResult.Type != ojson.Null
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	proxyconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/riskguard"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -216,6 +217,7 @@ func TestAntigravityRelayNeverPassesA401ToTheClient(t *testing.T) {
 
 func TestAntigravityRelayHoldsOutagesUntilTheFirstByte(t *testing.T) {
 	t.Cleanup(auth.SetOutageGateTimingForTest(10*time.Millisecond, 40*time.Millisecond))
+	resetRiskGuardsForRelayTest(t)
 	var calls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch calls.Add(1) {
@@ -235,6 +237,9 @@ func TestAntigravityRelayHoldsOutagesUntilTheFirstByte(t *testing.T) {
 	}
 	if calls.Load() != 3 {
 		t.Fatalf("upstream calls = %d, want two outages then the answer", calls.Load())
+	}
+	if events := riskguard.DefaultEvents().Snapshot("ag-1"); events[string(riskguard.ClassCapacity)].Count != 2 {
+		t.Fatalf("risk events = %v, want two %s", events, riskguard.ClassCapacity)
 	}
 }
 
@@ -505,5 +510,213 @@ func TestAntigravityRelayBindsEachClientTokenToOneCredential(t *testing.T) {
 	}
 	if a, b := tokenFor("agy-a"), tokenFor("agy-b"); a == b {
 		t.Fatalf("both relay tokens use %q, want one credential each", a)
+	}
+}
+
+// relayRecordingStore keeps the last saved copy of each credential.
+type relayRecordingStore struct {
+	mu    sync.Mutex
+	saved map[string]*auth.Auth
+}
+
+func (s *relayRecordingStore) List(context.Context) ([]*auth.Auth, error) { return nil, nil }
+func (s *relayRecordingStore) Delete(context.Context, string) error       { return nil }
+func (s *relayRecordingStore) Save(_ context.Context, a *auth.Auth) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.saved == nil {
+		s.saved = map[string]*auth.Auth{}
+	}
+	s.saved[a.ID] = a.Clone()
+	return "", nil
+}
+
+func (s *relayRecordingStore) get(id string) *auth.Auth {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saved[id]
+}
+
+func waitForRelay(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !done() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func resetRiskGuardsForRelayTest(t *testing.T) {
+	t.Helper()
+	riskguard.Reset()
+	t.Cleanup(riskguard.Reset)
+}
+
+const relayTOSViolationBody = `{"error":{"code":403,"message":"This service has been disabled in this account for violation of Terms of Service.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com","metadata":{"appeal_url":"https://support.google.com/appeal","appeal_url_link_text":"Appeal"}}]},"traceId":"trace-tos-1"}`
+
+func TestAntigravityRelayTerminal403DisablesTheCredentialAndAnswersLocally(t *testing.T) {
+	resetRiskGuardsForRelayTest(t)
+	var mu sync.Mutex
+	tokens := map[string]int{} // upstream token -> calls
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		tokens[r.Header.Get("Authorization")]++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, relayTOSViolationBody)
+	}))
+	defer upstream.Close()
+	rt := newRelayAPITest(t, upstream.URL, []string{"main-key"},
+		relayAPICredential("ag-1", "one@example.com", "token-1"),
+		relayAPICredential("ag-2", "two@example.com", "token-2"))
+	store := &relayRecordingStore{}
+	rt.manager.SetStore(store)
+	rt.server.getConfig().Antigravity.Relay.ClientTokens = []string{"agy-token"}
+
+	// The suspension answer reaches agy exactly as Google sent it.
+	resp := rt.call(t, http.MethodPost, "/v1internal:loadCodeAssist", "agy-token", relayAPITestUserAgent, `{"metadata":{}}`)
+	if body := readRelayBody(t, resp); resp.StatusCode != http.StatusForbidden || body != relayTOSViolationBody {
+		t.Fatalf("first answer: %d %s", resp.StatusCode, body)
+	}
+	mu.Lock()
+	if len(tokens) != 1 {
+		t.Fatalf("upstream tokens = %v, want one credential", tokens)
+	}
+	var usedToken string
+	for token := range tokens {
+		usedToken = token
+	}
+	mu.Unlock()
+	usedID := map[string]string{"Bearer token-1": "ag-1", "Bearer token-2": "ag-2"}[usedToken]
+
+	got, ok := rt.manager.GetByID(usedID)
+	if !ok || !got.Disabled || got.Status != auth.StatusDisabled || got.StatusMessage != "tos_violation" || !auth.HasTerminalAccountSuspension(got) {
+		t.Fatalf("credential %s after TOS_VIOLATION: %+v", usedID, got)
+	}
+	saved := store.get(usedID)
+	if saved == nil {
+		t.Fatal("the suspension was not persisted")
+	}
+	for key, want := range map[string]string{
+		auth.TerminalReasonMetadataKey: "tos_violation",
+		"tos_appeal_url":               "https://support.google.com/appeal",
+		"terminal_trace_id":            "trace-tos-1",
+	} {
+		if value, _ := saved.Metadata[key].(string); value != want {
+			t.Fatalf("persisted metadata[%s] = %q, want %q", key, value, want)
+		}
+	}
+	if !saved.Disabled {
+		t.Fatal("persisted credential is not disabled")
+	}
+	if events := riskguard.DefaultEvents().Snapshot(usedID); events[string(riskguard.ClassTOSViolation)].Count != 1 {
+		t.Fatalf("risk events = %v, want one %s", events, riskguard.ClassTOSViolation)
+	}
+	other := map[string]string{"ag-1": "ag-2", "ag-2": "ag-1"}[usedID]
+	if sibling, _ := rt.manager.GetByID(other); sibling == nil || sibling.Disabled {
+		t.Fatalf("sibling credential %s was touched: %+v", other, sibling)
+	}
+
+	// Later calls stay on the suspended credential and are refused locally,
+	// without moving agy onto the healthy sibling.
+	for _, call := range []struct{ method, path string }{
+		{http.MethodPost, "/v1internal:loadCodeAssist"},
+		{http.MethodPost, "/v1internal:streamGenerateContent?alt=sse"},
+		{http.MethodGet, "/oauth2/v2/userinfo"},
+	} {
+		resp = rt.call(t, call.method, call.path, "agy-token", relayAPITestUserAgent, `{"model":"gemini-3-flash"}`)
+		body := readRelayBody(t, resp)
+		if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "PERMISSION_DENIED") ||
+			!strings.Contains(body, "TOS_VIOLATION") || !strings.Contains(body, "https://support.google.com/appeal") {
+			t.Fatalf("%s after the suspension: %d %s", call.path, resp.StatusCode, body)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(tokens) != 1 || tokens[usedToken] != 1 {
+		t.Fatalf("upstream calls after the suspension: %v, want none", tokens)
+	}
+}
+
+func TestAntigravityRelayValidationRequiredFrameInAStreamDisablesTheCredential(t *testing.T) {
+	resetRiskGuardsForRelayTest(t)
+	const stream = "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}]}}\n\n" +
+		"data: {\"error\":{\"code\":403,\"message\":\"Verify your account to continue.\",\"status\":\"PERMISSION_DENIED\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"VALIDATION_REQUIRED\",\"domain\":\"cloudcode-pa.googleapis.com\",\"metadata\":{\"validation_url\":\"https://accounts.google.com/validate\"}}]}}\n\n"
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, stream)
+	}))
+	defer upstream.Close()
+	rt := newRelayAPITest(t, upstream.URL, nil)
+
+	resp := rt.call(t, http.MethodPost, "/v1internal:streamGenerateContent?alt=sse", "test-key", relayAPITestUserAgent, `{"model":"gemini-3-flash","request":{}}`)
+	if body := readRelayBody(t, resp); resp.StatusCode != http.StatusOK || body != stream {
+		t.Fatalf("stream: %d %q", resp.StatusCode, body)
+	}
+	waitForRelay(t, "the validation challenge to disable the credential", func() bool {
+		got, _ := rt.manager.GetByID("ag-1")
+		return got != nil && auth.HasTerminalAccountSuspension(got)
+	})
+	got, _ := rt.manager.GetByID("ag-1")
+	if got.StatusMessage != "validation_required" || got.Metadata["validation_url"] != "https://accounts.google.com/validate" {
+		t.Fatalf("credential after VALIDATION_REQUIRED: status %q metadata %v", got.StatusMessage, got.Metadata)
+	}
+
+	resp = rt.call(t, http.MethodPost, "/v1internal:generateContent", "test-key", relayAPITestUserAgent, `{"model":"gemini-3-flash"}`)
+	body := readRelayBody(t, resp)
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "VALIDATION_REQUIRED") || !strings.Contains(body, "https://accounts.google.com/validate") {
+		t.Fatalf("call after the challenge: %d %s", resp.StatusCode, body)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("upstream calls = %d, want 1", calls.Load())
+	}
+}
+
+func TestAntigravityRelayRecordsFingerprint429AndLocationWithoutRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		class  riskguard.Class
+	}{
+		{"fingerprint 429", http.StatusTooManyRequests, `{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}`, riskguard.ClassFingerprint},
+		{"location", http.StatusBadRequest, `{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}`, riskguard.ClassNetworkLocation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetRiskGuardsForRelayTest(t)
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer upstream.Close()
+			rt := newRelayAPITest(t, upstream.URL, nil)
+			// Even a request stop must not make the relay answer differently.
+			rt.server.getConfig().Antigravity.RiskGuards.StopOnFingerprint429 = true
+
+			for range 2 {
+				resp := rt.call(t, http.MethodPost, "/v1internal:generateContent", "test-key", relayAPITestUserAgent, `{"model":"gemini-3-flash"}`)
+				if body := readRelayBody(t, resp); resp.StatusCode != tc.status || body != tc.body {
+					t.Fatalf("answer: %d %s, want the upstream's unchanged", resp.StatusCode, body)
+				}
+			}
+			if calls.Load() != 2 {
+				t.Fatalf("upstream calls = %d, want one per client call", calls.Load())
+			}
+			if events := riskguard.DefaultEvents().Snapshot("ag-1"); events[string(tc.class)].Count != 2 {
+				t.Fatalf("risk events = %v, want two %s", events, tc.class)
+			}
+			got, _ := rt.manager.GetByID("ag-1")
+			if got == nil || got.Disabled || auth.HasTerminalAccountSuspension(got) {
+				t.Fatalf("credential changed: %+v", got)
+			}
+		})
 	}
 }

@@ -9,10 +9,14 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/riskguard"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -31,7 +35,10 @@ const antigravityRelayErrorBodyLimit = 64 << 10
 // Upstream 5xx answers (except 501) and connection failures come back as
 // errors, so the caller can hold the call through the outage. Every other
 // answer comes back as the response, its body passed through as read; a copy
-// is parsed for quota and token usage after it ends.
+// is parsed for quota and token usage after it ends. Error answers, and error
+// frames inside an HTTP 200 generateContent answer, also go through the risk
+// guards on a copy (see relayFailure); what the client receives stays as the
+// upstream sent it.
 func (e *AntigravityExecutor) Relay(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyauth.RelayRequest) (*http.Response, error) {
 	if auth == nil {
 		return nil, statusErr{code: http.StatusForbidden, msg: "The proxy has no Antigravity credential for this client."}
@@ -46,6 +53,7 @@ func (e *AntigravityExecutor) Relay(ctx context.Context, auth *cliproxyauth.Auth
 	var reporter *helps.UsageReporter
 	if req.RPC == "generateContent" || req.RPC == "streamGenerateContent" {
 		reporter = helps.NewUsageReporter(ctx, antigravityAuthType, req.Model, auth)
+		reporter.SetRiskMetadata(e.relayRiskMetadata(ctx, auth, req))
 	}
 	resp, errSend := e.sendRelay(ctx, auth, token, req)
 	if errSend != nil {
@@ -71,7 +79,14 @@ func (e *AntigravityExecutor) Relay(ctx context.Context, auth *cliproxyauth.Auth
 	if antigravityRelayOutageStatus(resp.StatusCode) {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, antigravityRelayErrorBodyLimit))
 		drainAntigravityRelayBody(resp)
+		if decoded, ok := helps.DecodeRelayBody(body, resp.Header.Get("Content-Encoding")); ok {
+			e.relayFailure(ctx, auth, req, resp.StatusCode, resp.Header, decoded)
+		}
 		return nil, statusErr{code: resp.StatusCode, msg: fmt.Sprintf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))}
+	}
+	if resp.StatusCode >= http.StatusBadRequest {
+		e.observeRelayError(ctx, auth, req, resp, reporter)
+		return resp, nil
 	}
 	e.observeRelayResponse(ctx, auth, req, resp, reporter)
 	return resp, nil
@@ -157,9 +172,76 @@ func drainAntigravityRelayBody(resp *http.Response) {
 	}
 }
 
+// relayRiskMetadata is the privacy-preserving risk metadata of a relayed
+// generateContent call for its usage record.
+func (e *AntigravityExecutor) relayRiskMetadata(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyauth.RelayRequest) usage.RiskMetadata {
+	identity := e.antigravityRiskIdentity(ctx, auth, req.Header)
+	meta := usage.RiskMetadata{
+		CredentialHash:  identity.credentialHash,
+		NetworkHash:     identity.networkHash,
+		ClientClass:     identity.clientClass,
+		PromptHash:      helps.AntigravityPromptFingerprint(req.Body),
+		SelectionReason: "relay",
+	}
+	if auth != nil {
+		if firstSeen, known := riskguard.FirstSeen(auth.Metadata); known {
+			meta.CredentialFirstSeen = firstSeen.UTC().Format(time.RFC3339)
+			if age := riskguard.Now().Sub(firstSeen); age > 0 {
+				meta.CredentialAgeSeconds = int64(age / time.Second)
+			}
+		}
+	}
+	return meta
+}
+
+// relayFailure runs the risk guards on an upstream error the relay passes on,
+// as the executor does for its own requests: the credential-scoped risk event,
+// the network breaker and the log line, the idle-transport eviction of a 403,
+// and through req.ReportFailure the durable disable of a terminal 403
+// (TOS_VIOLATION or VALIDATION_REQUIRED). The relay retries nothing, so a
+// fingerprint-like 429 or a location refusal is only recorded.
+func (e *AntigravityExecutor) relayFailure(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyauth.RelayRequest, status int, headers http.Header, body []byte) statusErr {
+	if status == http.StatusForbidden {
+		e.applyAntigravityForbiddenState(e.cfg, auth, body)
+	}
+	failure := e.applyAntigravityRiskGuardsFor(ctx, auth, newAntigravityStatusErrWithHeaders(status, headers, body), req.Header)
+	if failure.riskClass != riskguard.ClassNone && req.ReportFailure != nil {
+		req.ReportFailure(ctx, failure)
+	}
+	return failure
+}
+
+// observeRelayError reads the head of an upstream error answer, puts it back
+// in front of the rest so the client still gets every byte, and runs the risk
+// guards on a decoded copy before the answer is passed on.
+func (e *AntigravityExecutor) observeRelayError(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyauth.RelayRequest, resp *http.Response, reporter *helps.UsageReporter) {
+	if resp.Body == nil {
+		return
+	}
+	head, _ := io.ReadAll(io.LimitReader(resp.Body, antigravityRelayErrorBodyLimit))
+	resp.Body = relayReplayedBody{Reader: io.MultiReader(bytes.NewReader(head), resp.Body), Closer: resp.Body}
+	body, ok := helps.DecodeRelayBody(head, resp.Header.Get("Content-Encoding"))
+	if !ok {
+		body = nil
+	}
+	failure := e.relayFailure(ctx, auth, req, resp.StatusCode, resp.Header, body)
+	if reporter != nil {
+		reporter.SetStream(req.RPC == "streamGenerateContent")
+		reporter.PublishFailure(context.WithoutCancel(ctx), failure)
+	}
+}
+
+// relayReplayedBody is a response body whose head was read ahead.
+type relayReplayedBody struct {
+	io.Reader
+	io.Closer
+}
+
 // observeRelayResponse parses a copy of a successful answer once it has been
 // passed on: quota from fetchAvailableModels, retrieveUserQuotaSummary and
-// loadCodeAssist, token usage from generateContent and streamGenerateContent.
+// loadCodeAssist, token usage from generateContent and streamGenerateContent,
+// and an error frame of generateContent or streamGenerateContent, which goes
+// through the risk guards like an error answer.
 func (e *AntigravityExecutor) observeRelayResponse(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyauth.RelayRequest, resp *http.Response, reporter *helps.UsageReporter) {
 	if resp.StatusCode != http.StatusOK || resp.Body == nil {
 		return
@@ -181,7 +263,20 @@ func (e *AntigravityExecutor) observeRelayResponse(ctx context.Context, auth *cl
 		if quota && complete {
 			antigravityrelay.CaptureQuota(authID, req.RPC, body)
 		}
-		if generate && reporter != nil {
+		if !generate {
+			return
+		}
+		if frame := helps.RelayErrorFrame(body, stream); frame != nil {
+			status := antigravityInBandErrorStatusCode(ojson.GetBytesNoCopy(frame, "error"))
+			failure := e.relayFailure(publishCtx, auth, req, status, nil, frame)
+			if reporter != nil {
+				reporter.SetStream(stream)
+				detail, _ := helps.RelayUsage(body, stream)
+				reporter.PublishFailureWithDetail(publishCtx, detail, failure)
+			}
+			return
+		}
+		if reporter != nil {
 			reporter.SetStream(stream)
 			if detail, found := helps.RelayUsage(body, stream); found {
 				reporter.Publish(publishCtx, detail)

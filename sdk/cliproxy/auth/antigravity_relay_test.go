@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -176,5 +177,70 @@ func TestManagerRelayHoldsOutagesButNotClientErrors(t *testing.T) {
 	}
 	if got := exec.calls.Load(); got != 3 {
 		t.Fatalf("relay calls = %d, want 3", got)
+	}
+}
+
+// relayReportingExecutor passes a canned answer on and reports err the way the
+// Antigravity executor reports a classified upstream error.
+type relayReportingExecutor struct {
+	schedulerProviderTestExecutor
+	calls atomic.Int32
+	err   error
+}
+
+func (e *relayReportingExecutor) Relay(ctx context.Context, _ *Auth, req RelayRequest) (*http.Response, error) {
+	e.calls.Add(1)
+	if e.err != nil && req.ReportFailure != nil {
+		req.ReportFailure(ctx, e.err)
+	}
+	return &http.Response{StatusCode: http.StatusForbidden, Body: http.NoBody}, nil
+}
+
+func TestManagerRelayDisablesOnlyOnTerminalReportsAndThenRefusesLocally(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	exec := &relayReportingExecutor{schedulerProviderTestExecutor: schedulerProviderTestExecutor{provider: "antigravity"}}
+	manager.RegisterExecutor(exec)
+	auth := newTerminalTestAuth("relay-report-ag")
+	if _, err := manager.Register(ctx, auth); err != nil {
+		t.Fatal(err)
+	}
+	req := RelayRequest{Method: http.MethodPost, RPC: "generateContent", Model: "gemini-3-flash"}
+
+	// A fingerprint-like 429 or a location refusal is only recorded by the
+	// executor; the credential stays as it is.
+	exec.err = &Error{HTTPStatus: http.StatusTooManyRequests, Message: "RESOURCE_EXHAUSTED"}
+	if _, err := manager.Relay(ctx, auth, req); err != nil {
+		t.Fatalf("Relay() error = %v", err)
+	}
+	if got, _ := manager.GetByID(auth.ID); got.Disabled || hasTerminalAccountSuspension(got) {
+		t.Fatalf("a non-terminal report changed the credential: %+v", got)
+	}
+
+	exec.err = &Error{
+		HTTPStatus: http.StatusForbidden,
+		Code:       "tos_violation",
+		Message:    "TOS_VIOLATION",
+		Metadata:   map[string]string{"terminal_reason": "tos_violation", "tos_appeal_url": "https://support.google.com/appeal", "terminal_trace_id": "trace-7"},
+	}
+	if _, err := manager.Relay(ctx, auth, req); err != nil {
+		t.Fatalf("Relay() error = %v", err)
+	}
+	got, _ := manager.GetByID(auth.ID)
+	if !got.Disabled || got.StatusMessage != "tos_violation" || authMetadataString(got, "terminal_trace_id") != "trace-7" {
+		t.Fatalf("terminal report: disabled=%v msg=%q metadata=%v", got.Disabled, got.StatusMessage, got.Metadata)
+	}
+	if manager.shouldRefresh(got, time.Now()) {
+		t.Fatal("a credential suspended through the relay still refreshes in the background")
+	}
+
+	calls := exec.calls.Load()
+	resp, err := manager.Relay(ctx, auth, req)
+	var coder interface{ StatusCode() int }
+	if resp != nil || !errors.As(err, &coder) || coder.StatusCode() != http.StatusForbidden || !strings.Contains(err.Error(), "https://support.google.com/appeal") {
+		t.Fatalf("Relay() on a suspended credential = %v, %v; want a local 403", resp, err)
+	}
+	if exec.calls.Load() != calls {
+		t.Fatal("the relay contacted the upstream for a suspended credential")
 	}
 }
