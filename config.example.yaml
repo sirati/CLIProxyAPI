@@ -1384,6 +1384,10 @@ oauth:
       # of an Antigravity credential. While enabled, the proxy makes no Cloud Code calls of its own
       # with Antigravity credentials (no model probes, no proactive token refresh, no project or
       # credits lookups). Quota read from relayed responses: GET /v8/management/antigravity/quota.
+      # Relayed error answers go through the risk guards above on a copy; agy still gets them as sent.
+      # A terminal 403 (TOS_VIOLATION or VALIDATION_REQUIRED) disables the credential as for any other
+      # request, and later relay calls for it get a local 403 naming the reason; fingerprint-like 429s
+      # and location refusals are only recorded (the relay never retries).
       # relay:
       #   enabled: false                                          # default: false
       #   upstream-url: "https://daily-cloudcode-pa.googleapis.com"

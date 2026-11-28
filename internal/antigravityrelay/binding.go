@@ -22,6 +22,26 @@ var (
 
 const bindingKVPrefix = "cpa:antigravity-relay:binding:"
 
+// Bound returns the credential clientKey is bound to, or "" when it has no
+// binding yet. It does not create one.
+func Bound(clientKey string) string {
+	key := kvstore.HashKeyPart(clientKey)
+	bindMu.Lock()
+	defer bindMu.Unlock()
+	return boundLocked(key)
+}
+
+func boundLocked(key string) string {
+	if !bindRead[key] {
+		bindRead[key] = true
+		var persisted string
+		if _, found := kvstore.KVGetJSONBestEffort(context.Background(), bindingKVPrefix+key, &persisted); found && persisted != "" {
+			bindings[key] = persisted
+		}
+	}
+	return bindings[key]
+}
+
 // Bind returns the credential bound to clientKey. A binding to a credential
 // that is no longer among candidates is replaced by the candidate with the
 // fewest bound clients.
@@ -32,14 +52,7 @@ func Bind(clientKey string, candidates []string) string {
 	key := kvstore.HashKeyPart(clientKey)
 	bindMu.Lock()
 	defer bindMu.Unlock()
-	if !bindRead[key] {
-		bindRead[key] = true
-		var persisted string
-		if _, found := kvstore.KVGetJSONBestEffort(context.Background(), bindingKVPrefix+key, &persisted); found && persisted != "" {
-			bindings[key] = persisted
-		}
-	}
-	if bound := bindings[key]; bound != "" && slices.Contains(candidates, bound) {
+	if bound := boundLocked(key); bound != "" && slices.Contains(candidates, bound) {
 		return bound
 	}
 	load := make(map[string]int, len(candidates))
