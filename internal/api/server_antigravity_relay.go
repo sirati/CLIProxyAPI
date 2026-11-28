@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
@@ -21,10 +23,11 @@ import (
 
 // The Antigravity relay lets the official Antigravity CLI (agy) run in
 // Google-account mode against this proxy (agy acp --cloud_code_endpoint
-// <proxy>). agy authenticates with one of the proxy's client API keys as its
-// Bearer token; the relay forwards each Cloud Code call byte for byte with
-// only Authorization swapped for the real access token of the bound
-// Antigravity credential.
+// <proxy>). agy authenticates with a relay token (relay.client-tokens) or,
+// when none is configured, one of the proxy's client API keys as its Bearer
+// token; the relay forwards each Cloud Code call byte for byte with only
+// Authorization swapped for the real access token of the bound Antigravity
+// credential.
 //
 // agy must never see a 401: it would refresh against Google with its
 // placeholder refresh token and lose its session. Every refusal here is
@@ -55,7 +58,7 @@ func (s *Server) handleAntigravityRelay(c *gin.Context) {
 		}
 	}
 
-	principal, ok := s.authenticateAntigravityRelay(c)
+	principal, ok := s.authenticateAntigravityRelay(c, relayCfg)
 	if !ok {
 		return
 	}
@@ -165,9 +168,13 @@ func (s *Server) relayAuthManager() *coreauth.Manager {
 	return s.handlers.AuthManager
 }
 
-// authenticateAntigravityRelay checks the client API key like the normal
-// access middleware, but refuses with 403 instead of 401.
-func (s *Server) authenticateAntigravityRelay(c *gin.Context) (string, bool) {
+// authenticateAntigravityRelay checks the client's Bearer token: a relay token
+// when relay.client-tokens is set, otherwise a client API key like the normal
+// access middleware. It refuses with 403 instead of 401.
+func (s *Server) authenticateAntigravityRelay(c *gin.Context, relayCfg config.AntigravityRelayConfig) (string, bool) {
+	if tokens := relayCfg.EffectiveClientTokens(); len(tokens) > 0 {
+		return authenticateAntigravityRelayToken(c, tokens)
+	}
 	if s.accessManager == nil {
 		middleware.CaptureAuthenticatedRequestBody(c)
 		return "", true
@@ -198,6 +205,50 @@ func (s *Server) authenticateAntigravityRelay(c *gin.Context) (string, bool) {
 	}
 	middleware.CaptureAuthenticatedRequestBody(c)
 	return principal, !c.IsAborted()
+}
+
+// antigravityRelayTokenProvider names the access provider of relay tokens in
+// usage records.
+const antigravityRelayTokenProvider = "antigravity-relay-token"
+
+// authenticateAntigravityRelayToken accepts only the configured relay tokens,
+// so the main API keys never travel with agy (which also sends its token to
+// Google's userinfo endpoint). The principal is a hash of the token: it keeps
+// per-token credential bindings apart without putting the token itself into
+// usage records. Tokens are never logged.
+func authenticateAntigravityRelayToken(c *gin.Context, tokens []string) (string, bool) {
+	presented := relayBearerToken(c.GetHeader("Authorization"))
+	matched := false
+	for _, token := range tokens {
+		// Compare against every token so the time taken does not tell which matched.
+		if presented != "" && subtle.ConstantTimeCompare([]byte(presented), []byte(token)) == 1 {
+			matched = true
+		}
+	}
+	if !matched {
+		closeUnconsumedRequestOnAbort(c)
+		writeAntigravityRelayError(c, http.StatusForbidden, "PERMISSION_DENIED", "The proxy does not accept this client API key.")
+		return "", false
+	}
+	principal := "relay-token:" + kvstore.HashKeyPart(presented)[:16]
+	c.Set("userApiKey", principal)
+	c.Set("accessProvider", antigravityRelayTokenProvider)
+	reqCtx := coreusage.WithAPIKey(c.Request.Context(), principal)
+	reqCtx = coreusage.WithAccessProvider(reqCtx, antigravityRelayTokenProvider)
+	reqCtx = coreusage.WithIsNativeKey(reqCtx, false)
+	c.Request = c.Request.WithContext(reqCtx)
+	middleware.CaptureAuthenticatedRequestBody(c)
+	return principal, !c.IsAborted()
+}
+
+// relayBearerToken returns the token of an "Authorization: Bearer <token>"
+// header, or "".
+func relayBearerToken(header string) string {
+	scheme, token, found := strings.Cut(strings.TrimSpace(header), " ")
+	if !found || !strings.EqualFold(scheme, "Bearer") {
+		return ""
+	}
+	return strings.TrimSpace(token)
 }
 
 // validAntigravityRelayMethod accepts v1internal method names such as

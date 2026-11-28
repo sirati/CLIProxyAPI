@@ -406,6 +406,25 @@ type AntigravityRelayConfig struct {
 	// by auth ID, file name, auth index or email. When empty, a single active
 	// credential is used; with several, each client key is bound to one.
 	Credential string `yaml:"credential,omitempty" json:"credential,omitempty"`
+
+	// ClientTokens are the Bearer tokens the official Antigravity CLI may use
+	// on the relay routes. When set, the relay accepts only these tokens and
+	// refuses the proxy's main API keys (with 403); when empty, the relay
+	// accepts the main API keys. The CLI also sends its token to Google's
+	// userinfo endpoint once per launch, so a dedicated token keeps the main
+	// API keys away from Google.
+	ClientTokens []string `yaml:"client-tokens,omitempty" json:"client-tokens,omitempty"`
+}
+
+// EffectiveClientTokens returns the configured relay tokens without blanks.
+func (c AntigravityRelayConfig) EffectiveClientTokens() []string {
+	var tokens []string
+	for _, token := range c.ClientTokens {
+		if trimmed := strings.TrimSpace(token); trimmed != "" {
+			tokens = append(tokens, trimmed)
+		}
+	}
+	return tokens
 }
 
 // EffectiveUpstreamURL returns the Cloud Code endpoint without a trailing slash.
