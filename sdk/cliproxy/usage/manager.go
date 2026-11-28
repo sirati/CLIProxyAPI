@@ -80,6 +80,44 @@ type Record struct {
 	Detail      Detail
 	// ResponseHeaders stores a snapshot of upstream response headers for usage sinks.
 	ResponseHeaders http.Header
+	// Risk carries privacy-preserving identity fingerprints for credential risk
+	// analysis. Nil when the executor did not populate it.
+	Risk *RiskMetadata
+}
+
+// RiskMetadata identifies the credential, network route, client and request
+// behind a usage event without exposing secrets. Every identity is a
+// truncated, domain-separated SHA-256 hash; raw prompts, tokens, proxy
+// credentials and bodies never appear here.
+type RiskMetadata struct {
+	// CredentialHash is a stable hash of the credential ID.
+	CredentialHash string `json:"credential_hash,omitempty"`
+	// CredentialFirstSeen is the credential's first_seen_at time (RFC 3339), when known.
+	CredentialFirstSeen string `json:"credential_first_seen,omitempty"`
+	// CredentialAgeSeconds is the credential age at request time, when known.
+	CredentialAgeSeconds int64 `json:"credential_age_seconds,omitempty"`
+	// CredentialWarmup reports that the warm-up limit profile applied.
+	CredentialWarmup bool `json:"credential_warmup,omitempty"`
+	// NetworkHash is a hash of the proxy identity (scheme, user, host) or of "direct".
+	NetworkHash string `json:"network_hash,omitempty"`
+	// ClientClass is the normalized client User-Agent class ("product/major.minor").
+	ClientClass string `json:"client_class,omitempty"`
+	// PromptHash is a hash of the normalized system instruction of the final upstream payload.
+	PromptHash string `json:"prompt_hash,omitempty"`
+	// RetryNumber is the zero-based upstream attempt number within the client request.
+	RetryNumber int `json:"retry_number"`
+	// SelectionReason explains why this credential served the attempt
+	// ("initial", "rotation", "same_credential_retry", optionally ":<class>").
+	SelectionReason string `json:"selection_reason,omitempty"`
+}
+
+// Clone returns a copy of m, or nil.
+func (m *RiskMetadata) Clone() *RiskMetadata {
+	if m == nil {
+		return nil
+	}
+	out := *m
+	return &out
 }
 
 // FailureStreamTruncatedCode marks a locally synthesized failure for an
@@ -99,6 +137,10 @@ type Failure struct {
 	StatusCode      int    `json:"status_code"`
 	Body            string `json:"body"`
 	Code            string `json:"code,omitempty"`
+	// Class is the provider-specific upstream failure classification (for
+	// example "fingerprint_429", "quota", "terminal_tos_violation"). It is
+	// telemetry only and never drives scheduling.
+	Class           string `json:"class,omitempty"`
 	CredentialScope bool   `json:"credential_scope,omitempty"`
 	// StateOnly updates credential health after the execution was already counted.
 	StateOnly  bool           `json:"state_only,omitempty"`

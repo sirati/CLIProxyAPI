@@ -160,6 +160,12 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		AuthValue: authValue,
 	})
 
+	releaseRisk, errRisk := e.admitAntigravityRiskAttempt(ctx, auth, payload, opts.Headers, nil)
+	if errRisk != nil {
+		return cliproxyexecutor.Response{}, errRisk
+	}
+	defer releaseRisk()
+
 	cliproxyexecutor.MarkUpstreamAttempt(ctx)
 	var (
 		httpResp      *http.Response
@@ -321,7 +327,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		bodyBytes,
 		bodyTruncated,
 	)
-	return cliproxyexecutor.Response{}, errStatus
+	return cliproxyexecutor.Response{}, e.applyAntigravityRiskGuards(ctx, auth, errStatus)
 }
 
 // populateAntigravityCountTokensModelDoc sets request.model when absent or blank

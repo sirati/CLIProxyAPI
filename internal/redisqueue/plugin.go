@@ -210,6 +210,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		Iterations:            usageDetail.IterationSlice(),
 		CostDetails:           usageDetail.CostDetails.Clone(),
 		Measurements:          usageDetail.MeasurementSlice(),
+		Risk:                  record.Risk.Clone(),
 	})
 	if err != nil {
 		return
@@ -264,6 +265,7 @@ type queuedUsageDetail struct {
 	Iterations            []coreusage.IterationUsage  `json:"iterations,omitempty"`
 	CostDetails           *coreusage.CostDetails      `json:"cost_details,omitempty"`
 	Measurements          []coreusage.Measurement     `json:"measurements,omitempty"`
+	Risk                  *coreusage.RiskMetadata     `json:"risk,omitempty"`
 }
 
 type requestDetail struct {
@@ -320,6 +322,7 @@ func resolveFail(ctx context.Context, record coreusage.Record, failed bool) core
 	fail := record.Fail
 	fail.Body = strings.TrimSpace(fail.Body)
 	fail.Code = strings.TrimSpace(fail.Code)
+	fail.Class = strings.TrimSpace(fail.Class)
 	if fail.StatusCode <= 0 {
 		fail.StatusCode = internallogging.GetResponseStatus(ctx)
 	}

@@ -361,6 +361,8 @@ func BuildAntigravityAuthWithTier(tokenResp *AntigravityTokenResponse, email, pr
 		"expires_in":    tokenResp.ExpiresIn,
 		"timestamp":     now.UnixMilli(),
 		"expired":       now.Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
+		// first_seen_at dates the credential for the risk-guard warm-up profile.
+		"first_seen_at": now.UTC().Format(time.RFC3339),
 	}
 	email = strings.TrimSpace(email)
 	if email != "" {
