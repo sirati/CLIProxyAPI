@@ -48,6 +48,9 @@ func TestRequestHeadersDropHopByHopAndAuthorization(t *testing.T) {
 		"Content-Length":    {"12"},
 		"X-Forwarded-For":   {"10.0.0.1"},
 		"Transfer-Encoding": {"chunked"},
+		"X-Goog-Api-Key":    {"client-key"},
+		"X-Api-Key":         {"client-key"},
+		"Cookie":            {"session=1"},
 	}
 	dst := http.Header{}
 	CopyRequestHeaders(dst, src)
@@ -58,6 +61,25 @@ func TestRequestHeadersDropHopByHopAndAuthorization(t *testing.T) {
 	slices.Sort(names)
 	if want := []string{"Accept-Encoding", "Content-Type", "User-Agent"}; !slices.Equal(names, want) {
 		t.Fatalf("copied headers = %v, want %v", names, want)
+	}
+}
+
+// A client key the proxy's key check reads from the query string must not
+// travel on to Google; everything else stays as sent.
+func TestForwardQueryDropsClientKeys(t *testing.T) {
+	cases := map[string]string{
+		"":                                      "",
+		"alt=sse":                               "alt=sse",
+		"alt=sse&key=client-key":                "alt=sse",
+		"KEY=client-key&alt=sse&x=%20a":         "alt=sse&x=%20a",
+		"api_key=a&auth_token=b&access_token=c": "",
+		"k%65y=client-key&alt=sse":              "alt=sse",
+		"alt=sse&keys=1":                        "alt=sse&keys=1",
+	}
+	for raw, want := range cases {
+		if got := ForwardQuery(raw); got != want {
+			t.Errorf("ForwardQuery(%q) = %q, want %q", raw, got, want)
+		}
 	}
 }
 

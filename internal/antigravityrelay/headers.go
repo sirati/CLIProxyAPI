@@ -2,6 +2,7 @@ package antigravityrelay
 
 import (
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -28,6 +29,40 @@ var relayRequestOnlyDropped = map[string]bool{
 	"Forwarded":      true,
 	"Via":            true,
 	"X-Real-Ip":      true,
+	// The proxy's client key check also reads these; a key sent there must
+	// never reach Google.
+	"X-Goog-Api-Key": true,
+	"X-Api-Key":      true,
+	"Cookie":         true,
+}
+
+// credentialQueryParams are query parameters that may carry a client key
+// for the proxy's own key check.
+var credentialQueryParams = map[string]bool{
+	"key":          true,
+	"api_key":      true,
+	"access_token": true,
+	"auth_token":   true,
+}
+
+// ForwardQuery returns rawQuery without parameters that may carry a client
+// key, keeping every other parameter as sent and in order.
+func ForwardQuery(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	kept := make([]string, 0, strings.Count(rawQuery, "&")+1)
+	for _, pair := range strings.Split(rawQuery, "&") {
+		name, _, _ := strings.Cut(pair, "=")
+		if decoded, errUnescape := url.QueryUnescape(name); errUnescape == nil {
+			name = decoded
+		}
+		if credentialQueryParams[strings.ToLower(name)] {
+			continue
+		}
+		kept = append(kept, pair)
+	}
+	return strings.Join(kept, "&")
 }
 
 func connectionTokens(header http.Header) map[string]bool {

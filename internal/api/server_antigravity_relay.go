@@ -73,7 +73,7 @@ func (s *Server) handleAntigravityRelay(c *gin.Context) {
 	if rpc != "" {
 		target = relayCfg.EffectiveUpstreamURL() + antigravityRelayRPCPrefix + rpc
 	}
-	if rawQuery := c.Request.URL.RawQuery; rawQuery != "" {
+	if rawQuery := antigravityrelay.ForwardQuery(c.Request.URL.RawQuery); rawQuery != "" {
 		separator := "?"
 		if strings.Contains(target, "?") {
 			separator = "&"
