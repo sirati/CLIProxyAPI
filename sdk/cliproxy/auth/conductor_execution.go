@@ -350,6 +350,10 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	normalized, errRelay := withoutAntigravityForOtherClients(normalized)
+	if errRelay != nil {
+		return cliproxyexecutor.Response{}, errRelay
+	}
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
 	if errThread != nil {
 		return cliproxyexecutor.Response{}, errThread
@@ -532,6 +536,10 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	normalized, errRelay := withoutAntigravityForOtherClients(normalized)
+	if errRelay != nil {
+		return cliproxyexecutor.Response{}, errRelay
+	}
 	if m.HomeEnabled() {
 		resp, errHome := m.executeHome(ctx, normalized, req, opts, true)
 		return resp, unwrapExecutionBoundaryError(errHome)
@@ -618,6 +626,10 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	normalized := m.normalizeProviders(providers)
 	if len(normalized) == 0 {
 		return nil, &Error{Code: "provider_not_found", Message: "no provider supplied"}
+	}
+	normalized, errRelay := withoutAntigravityForOtherClients(normalized)
+	if errRelay != nil {
+		return nil, errRelay
 	}
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
 	if errThread != nil {
@@ -3632,6 +3644,9 @@ func (m *Manager) PrepareHttpRequest(ctx context.Context, auth *Auth, req *http.
 	if req == nil {
 		return &Error{Code: "invalid_request", Message: "http request is nil"}
 	}
+	if antigravityBlockedForOtherClients(auth) {
+		return newAntigravityRelayOnlyError()
+	}
 	if ctx != nil {
 		*req = *req.WithContext(ctx)
 	}
@@ -3686,6 +3701,9 @@ func (m *Manager) HttpRequest(ctx context.Context, auth *Auth, req *http.Request
 	}
 	if req == nil {
 		return nil, &Error{Code: "invalid_request", Message: "http request is nil"}
+	}
+	if antigravityBlockedForOtherClients(auth) {
+		return nil, newAntigravityRelayOnlyError()
 	}
 	providerKey := executorKeyFromAuth(auth)
 	if providerKey == "" {

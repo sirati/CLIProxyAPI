@@ -178,7 +178,8 @@ waitForCallback:
 
 	// Fetch project ID via loadCodeAssist.
 	projectID := ""
-	if accessToken != "" {
+	discover := !antigravity.ProjectDiscoveryOff()
+	if accessToken != "" && discover {
 		fetchedProjectID, errProject := authSvc.FetchProjectID(ctx, accessToken)
 		if errProject != nil {
 			return nil, fmt.Errorf("antigravity: failed to fetch project ID: %w", errProject)
@@ -187,7 +188,7 @@ waitForCallback:
 			log.Infof("antigravity: obtained project ID %s", util.HideAPIKey(projectID))
 		}
 	}
-	if strings.TrimSpace(projectID) == "" {
+	if discover && strings.TrimSpace(projectID) == "" {
 		return nil, fmt.Errorf("antigravity: project ID discovery returned empty project")
 	}
 
@@ -400,13 +401,17 @@ func CompleteAntigravityOAuth(ctx context.Context, code, redirectURI string, htt
 		return nil, fmt.Errorf("antigravity: empty email returned from user info")
 	}
 
-	projectID, errProject := FetchAntigravityProjectID(ctx, accessToken, httpClient)
-	if errProject != nil {
-		return nil, fmt.Errorf("antigravity: failed to fetch project ID: %w", errProject)
-	}
-	projectID = strings.TrimSpace(projectID)
-	if projectID == "" {
-		return nil, fmt.Errorf("antigravity: project ID discovery returned empty project")
+	// While the Antigravity relay is on, the official CLI discovers its project.
+	projectID := ""
+	if !antigravity.ProjectDiscoveryOff() {
+		fetched, errProject := FetchAntigravityProjectID(ctx, accessToken, httpClient)
+		if errProject != nil {
+			return nil, fmt.Errorf("antigravity: failed to fetch project ID: %w", errProject)
+		}
+		projectID = strings.TrimSpace(fetched)
+		if projectID == "" {
+			return nil, fmt.Errorf("antigravity: project ID discovery returned empty project")
+		}
 	}
 
 	return BuildAntigravityAuth(tokenResp, email, projectID), nil

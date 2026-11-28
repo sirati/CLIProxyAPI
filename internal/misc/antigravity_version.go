@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
@@ -137,8 +138,22 @@ func runAntigravityVersionUpdater(ctx context.Context, cancel context.CancelFunc
 	}
 }
 
+// antigravityVersionFetchPaused stops the Hub version lookups while the
+// Antigravity relay is on: the official CLI then sends its own user agent, and
+// the proxy fetches nothing on its behalf.
+var antigravityVersionFetchPaused atomic.Bool
+
+// SetAntigravityVersionFetchPaused pauses or resumes the Hub version lookups.
+// Resuming triggers a lookup on the next updater tick or trigger.
+func SetAntigravityVersionFetchPaused(paused bool) {
+	antigravityVersionFetchPaused.Store(paused)
+}
+
 func refreshAntigravityVersion(ctx context.Context) {
 	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	if antigravityVersionFetchPaused.Load() {
 		return
 	}
 

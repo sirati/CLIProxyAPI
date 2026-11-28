@@ -422,6 +422,8 @@ func isExampleAPIKeySafeModeProxyPath(path string) bool {
 		return true
 	case path == "/muse-code" || strings.HasPrefix(path, "/muse-code/"):
 		return true
+	case strings.HasPrefix(path, antigravityRelayRPCPrefix) || path == "/oauth2/v2/userinfo":
+		return true
 	default:
 		return false
 	}

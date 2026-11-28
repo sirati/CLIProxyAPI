@@ -405,8 +405,10 @@ func (l *authAutoRefreshLoop) remove(authID string) {
 
 // nextRefreshCheckAt excludes local Codex credentials that cannot renew before
 // evaluating generic expiry-based scheduling. Home can renew without a local RT.
+// While the Antigravity relay is on, Antigravity credentials refresh only on
+// demand, so the loop does not schedule them.
 func (m *Manager) nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
-	if m.codexAutoRefreshUnavailable(auth, now) {
+	if m.codexAutoRefreshUnavailable(auth, now) || antigravityRelayOwnsRefresh(auth) {
 		return time.Time{}, false
 	}
 	return nextRefreshCheckAt(now, auth, interval)
