@@ -209,6 +209,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		ToolUsageDetails:      usageDetail.ToolUsageDetails.Clone(),
 		Iterations:            usageDetail.IterationSlice(),
 		CostDetails:           usageDetail.CostDetails.Clone(),
+		Risk:                  record.Risk.Clone(),
 	})
 	if err != nil {
 		return
@@ -258,6 +259,7 @@ type queuedUsageDetail struct {
 	ToolUsageDetails      *coreusage.ToolUsageDetails `json:"tool_usage_details,omitempty"`
 	Iterations            []coreusage.IterationUsage  `json:"iterations,omitempty"`
 	CostDetails           *coreusage.CostDetails      `json:"cost_details,omitempty"`
+	Risk                  *coreusage.RiskMetadata     `json:"risk,omitempty"`
 }
 
 type requestDetail struct {
@@ -311,6 +313,7 @@ type failDetail struct {
 	StatusCode int    `json:"status_code"`
 	Body       string `json:"body"`
 	Code       string `json:"code,omitempty"`
+	Class      string `json:"class,omitempty"`
 }
 
 func resolveFail(ctx context.Context, record coreusage.Record, failed bool) failDetail {
@@ -318,6 +321,7 @@ func resolveFail(ctx context.Context, record coreusage.Record, failed bool) fail
 		StatusCode: record.Fail.StatusCode,
 		Body:       strings.TrimSpace(record.Fail.Body),
 		Code:       strings.TrimSpace(record.Fail.Code),
+		Class:      strings.TrimSpace(record.Fail.Class),
 	}
 	if !failed {
 		return failDetail{StatusCode: 200}
