@@ -401,3 +401,109 @@ func TestAntigravityRelayBlocksOtherClientsFromAntigravityCredentials(t *testing
 		t.Fatalf("upstream calls = %d, want 0", calls.Load())
 	}
 }
+
+func TestAntigravityRelayClientTokensReplaceTheMainKeys(t *testing.T) {
+	var calls atomic.Int32
+	var gotAuth atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		gotAuth.Store(r.Header.Get("Authorization"))
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer upstream.Close()
+	rt := newRelayAPITest(t, upstream.URL, []string{"main-key"})
+
+	// Without relay tokens the main key works, as before.
+	resp := rt.call(t, http.MethodPost, "/v1internal:loadCodeAssist", "main-key", relayAPITestUserAgent, `{}`)
+	if body := readRelayBody(t, resp); resp.StatusCode != http.StatusOK {
+		t.Fatalf("main key without relay tokens: %d %s", resp.StatusCode, body)
+	}
+
+	rt.server.getConfig().Antigravity.Relay.ClientTokens = []string{" ", "agy-token-1", "agy-token-2"}
+	var wrongKey string
+	for _, key := range []string{"main-key", "wrong-token", ""} {
+		resp = rt.call(t, http.MethodPost, "/v1internal:loadCodeAssist", key, relayAPITestUserAgent, `{}`)
+		body := readRelayBody(t, resp)
+		if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "PERMISSION_DENIED") {
+			t.Fatalf("key %q with relay tokens: %d %s, want 403", key, resp.StatusCode, body)
+		}
+		if wrongKey == "" {
+			wrongKey = body
+		} else if body != wrongKey {
+			t.Fatalf("refusals differ: %s vs %s", body, wrongKey)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("upstream calls = %d, want only the first", calls.Load())
+	}
+	for _, path := range []struct{ method, path string }{
+		{http.MethodPost, "/v1internal:loadCodeAssist"},
+		{http.MethodGet, "/oauth2/v2/userinfo"},
+	} {
+		resp = rt.call(t, path.method, path.path, "agy-token-2", relayAPITestUserAgent, `{}`)
+		if body := readRelayBody(t, resp); resp.StatusCode != http.StatusOK {
+			t.Fatalf("relay token on %s: %d %s", path.path, resp.StatusCode, body)
+		}
+		if got, _ := gotAuth.Load().(string); got != "Bearer real-token" {
+			t.Fatalf("upstream authorization = %q, want the credential's token", got)
+		}
+	}
+
+	// The main key still works on the normal API routes.
+	req, _ := http.NewRequest(http.MethodGet, rt.proxy.URL+"/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer main-key")
+	modelsResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := readRelayBody(t, modelsResp); modelsResp.StatusCode != http.StatusOK {
+		t.Fatalf("main key on /v1/models: %d %s", modelsResp.StatusCode, body)
+	}
+}
+
+func TestAntigravityRelayBindsEachClientTokenToOneCredential(t *testing.T) {
+	var mu sync.Mutex
+	seen := map[string]map[string]bool{} // test tag -> upstream tokens
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		tag := r.Header.Get("X-Test-Key")
+		if seen[tag] == nil {
+			seen[tag] = map[string]bool{}
+		}
+		seen[tag][r.Header.Get("Authorization")] = true
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer upstream.Close()
+	rt := newRelayAPITest(t, upstream.URL, []string{"main-key"},
+		relayAPICredential("ag-1", "one@example.com", "token-1"),
+		relayAPICredential("ag-2", "two@example.com", "token-2"))
+	rt.server.getConfig().Antigravity.Relay.ClientTokens = []string{"agy-a", "agy-b"}
+
+	tokenFor := func(key string) string {
+		t.Helper()
+		for range 3 {
+			req, _ := http.NewRequest(http.MethodPost, rt.proxy.URL+"/v1internal:listExperiments", strings.NewReader(`{}`))
+			req.Header.Set("Authorization", "Bearer "+key)
+			req.Header.Set("User-Agent", relayAPITestUserAgent)
+			req.Header.Set("X-Test-Key", key)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			readRelayBody(t, resp)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seen[key]) != 1 {
+			t.Fatalf("token %s used credentials %v, want exactly one", key, seen[key])
+		}
+		for token := range seen[key] {
+			return token
+		}
+		return ""
+	}
+	if a, b := tokenFor("agy-a"), tokenFor("agy-b"); a == b {
+		t.Fatalf("both relay tokens use %q, want one credential each", a)
+	}
+}
