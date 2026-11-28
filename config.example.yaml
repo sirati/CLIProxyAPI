@@ -232,6 +232,14 @@ routing:
   #     keep the binding and return the error (or retry the same credential) instead.
   # Ignored when routing.session-affinity is false.
   session-affinity-rebind-on: "any"
+  # When true, Claude requests go to the credential whose weekly quota window resets
+  # soonest (read from the anthropic-ratelimit-unified-7d-* headers), within the highest
+  # available priority tier, so quota that would expire unused is spent first.
+  # Credentials without a running weekly window, and other providers, use `strategy`.
+  # For non-Fable models, a credential whose weekly share left comes within 5 points of half
+  # its Fable weekly share left is kept for Fable and used only after all others.
+  # With session-affinity, this decides where new sessions bind.
+  claude-weekly-reset-first: false
   # Add opaque recovery IDs to unavailable-route errors and enable authenticated
   # polling/SSE at /v8/management/routing/recovery/:id. Local routing only.
   recovery-notifications: false
