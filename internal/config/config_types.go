@@ -638,6 +638,14 @@ type RoutingConfig struct {
 	//     keep the binding and return the error (or retry the same credential) instead.
 	// Ignored when SessionAffinity is false.
 	SessionAffinityRebindOn string `yaml:"session-affinity-rebind-on,omitempty" json:"session-affinity-rebind-on,omitempty"`
+
+	// ClaudeWeeklyResetFirst sends Claude requests to the credential whose weekly quota
+	// window resets soonest, within the highest available priority tier. Credentials
+	// without a running weekly window, and non-Claude credentials, use Strategy.
+	// Non-Fable requests avoid a credential whose weekly share left is within 5 points of
+	// half its Fable weekly share left, so that quota stays usable for Fable.
+	// With session affinity, it decides where new sessions bind.
+	ClaudeWeeklyResetFirst bool `yaml:"claude-weekly-reset-first,omitempty" json:"claude-weekly-reset-first,omitempty"`
 }
 
 // OAuthModelAlias defines a model ID alias for a specific channel.
