@@ -65,6 +65,11 @@ var genaiUsageLimitMarkers = []string{
 	"exhausted your quota",
 	"insufficient_quota",
 	"usage_limit_reached",
+	// The Antigravity quota reasons that upstream treats as fully exhausted.
+	"quota_endpoint_exhausted",
+	"quota_product_exhausted",
+	"quota_recipe_exhausted",
+	"insufficient_g1_credits_balance",
 }
 
 // isGenAIClient reports whether the request comes from Google's genai SDK.

@@ -17,6 +17,7 @@ import (
 	"github.com/gin-gonic/gin"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -306,6 +307,27 @@ func TestGenAIStreamReturnsAnExhaustedQuotaAtOnce(t *testing.T) {
 	}
 	if got := executor.Calls(); got != 1 {
 		t.Fatalf("upstream calls = %d, want 1: the second request is answered from the cooldown", got)
+	}
+}
+
+// Every quota reason that the Antigravity executor treats as fully exhausted
+// is a usage limit, even without a reset time.
+func TestGenAIUsageLimitKnowsTheAntigravityQuotaReasons(t *testing.T) {
+	for _, reason := range []string{"QUOTA_EXHAUSTED", "QUOTA_ENDPOINT_EXHAUSTED", "QUOTA_PRODUCT_EXHAUSTED", "QUOTA_RECIPE_EXHAUSTED", "GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED", "INSUFFICIENT_G1_CREDITS_BALANCE"} {
+		msg := &interfaces.ErrorMessage{StatusCode: http.StatusTooManyRequests, Error: genaiTestError{
+			status: http.StatusTooManyRequests,
+			msg:    `{"error":{"code":429,"message":"exhausted","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + reason + `"}]}}`,
+		}}
+		if !genaiUsageLimit(msg) || genaiTransient(msg) {
+			t.Errorf("%s: usage limit = %v, transient = %v, want a usage limit that is not held", reason, genaiUsageLimit(msg), genaiTransient(msg))
+		}
+	}
+	capacity := &interfaces.ErrorMessage{StatusCode: http.StatusTooManyRequests, Error: genaiTestError{
+		status: http.StatusTooManyRequests,
+		msg:    `{"error":{"code":429,"message":"No capacity available","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`,
+	}}
+	if genaiUsageLimit(capacity) {
+		t.Error("a capacity shortage counted as a usage limit")
 	}
 }
 
