@@ -54,6 +54,9 @@ func (s *Service) Run(ctx context.Context) error {
 		s.homeMu.Unlock()
 	}()
 
+	// Publish the relay settings before any background worker starts, so none
+	// of them makes an Antigravity call while the relay is on.
+	s.applyAntigravityRelayConfig(s.currentConfig())
 	s.startModelCatalogUpdaters(ctx)
 
 	usage.StartDefault(ctx)
