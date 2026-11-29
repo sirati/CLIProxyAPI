@@ -156,6 +156,9 @@ func (s *Server) setupRoutes() {
 		v1beta.GET("/models/*action", s.geminiGetHandler(geminiHandlers))
 	}
 
+	// Antigravity CLI relay (Cloud Code v1internal, aicode v1alpha and userinfo calls)
+	s.registerAntigravityRelayRoutes()
+
 	// Root endpoint
 	s.engine.GET("/", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
