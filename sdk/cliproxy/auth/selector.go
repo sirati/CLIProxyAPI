@@ -1850,7 +1850,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	}
 	fallbackAuths := highestPriorityAuths(available)
 
-	modelKey := canonicalModelKey(model)
+	modelKey := sessionAffinityModelKey(model, opts)
 	callerScope := sessionMetadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
 	canonicalID := primaryID
 	cacheKey := sessionAffinityCacheKey(provider, primaryID, modelKey, callerScope)
@@ -3351,6 +3351,12 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 	nsModel := canonicalModelKey(res.Model)
 	if raw, ok := res.Options.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey].(string); ok && raw != "" {
 		nsModel = canonicalModelKey(raw)
+	}
+	if res.Options.Passthrough != nil {
+		nsModel = ""
+	}
+	if keepsPassthroughBinding(res) {
+		return
 	}
 
 	if res.Error != nil && shouldSkipCredentialCooldown(res.Error) {

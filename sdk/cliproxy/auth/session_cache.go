@@ -2044,3 +2044,34 @@ func (c *SessionCache) cleanup() {
 		}
 	}
 }
+
+// liveBindings returns the newest live binding of every session whose
+// identity starts with prefix. It does not refresh TTL or eviction order.
+func (c *SessionCache) liveBindings(prefix string) []SessionAffinityBinding {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	now := c.now()
+	newest := make(map[string]sessionEntry)
+	for _, group := range c.groups {
+		sessionID := group.binding.sessionID
+		if sessionID == "" || !strings.HasPrefix(sessionID, prefix) || !now.Before(group.expiresAt) {
+			continue
+		}
+		if current, ok := newest[sessionID]; !ok || group.binding.sequence > current.binding.sequence {
+			newest[sessionID] = group
+		}
+	}
+	out := make([]SessionAffinityBinding, 0, len(newest))
+	for sessionID, group := range newest {
+		out = append(out, SessionAffinityBinding{
+			SessionID:  sessionID,
+			AuthID:     group.authID,
+			LastUsedAt: group.expiresAt.Add(-c.ttl),
+			ExpiresAt:  group.expiresAt,
+		})
+	}
+	return out
+}
