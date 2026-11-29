@@ -1923,7 +1923,7 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 		if _, ok := providerSet[providerKey]; !ok {
 			continue
 		}
-		if model != "" && !m.authSupportsRouteModel(registryRef, auth, model) {
+		if model != "" && !m.authServesRouteModel(ctx, registryRef, auth, model) {
 			continue
 		}
 		effectiveRetry := EffectiveRequestRetryLimit(auth, defaultRequestRetry)
@@ -2028,7 +2028,7 @@ func (m *Manager) retryAllowedForRequest(ctx context.Context, attempt int, provi
 		if _, ok := providerSet[providerKey]; !ok {
 			continue
 		}
-		if model != "" && !m.authSupportsRouteModel(registryRef, auth, model) {
+		if model != "" && !m.authServesRouteModel(ctx, registryRef, auth, model) {
 			continue
 		}
 		effectiveRetry := EffectiveRequestRetryLimit(auth, defaultRequestRetry)
@@ -2723,7 +2723,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 			}
 			continue
 		}
-		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
+		if modelKey != "" && !m.authServesRouteModel(ctx, registryRef, candidate, model) {
 			continue
 		}
 		_, used := tried[candidate.ID]
@@ -3093,11 +3093,14 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 	if errKeepalive := m.rejectUnboundAntigravityKeepalive([]string{provider}, opts); errKeepalive != nil {
 		return nil, nil, errKeepalive
 	}
+	if errSuspended := m.refuseSuspendedPassthroughSession(ctx, []string{provider}, opts); errSuspended != nil {
+		return nil, nil, errSuspended
+	}
 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = provider
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
 	setAntigravityKeepaliveMetadata(&opts, !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider([]string{provider}))
 
-	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() {
+	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() || isPassthroughRequest(ctx) {
 		return m.pickNextLegacy(ctx, provider, model, opts, tried)
 	}
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
@@ -3203,7 +3206,7 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 		if _, ok := m.executorLocked(providerKey); !ok {
 			continue
 		}
-		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
+		if modelKey != "" && !m.authServesRouteModel(ctx, registryRef, candidate, model) {
 			continue
 		}
 		candidates = append(candidates, candidate)
@@ -3299,7 +3302,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 			}
 			continue
 		}
-		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
+		if modelKey != "" && !m.authServesRouteModel(ctx, registryRef, candidate, model) {
 			continue
 		}
 		_, used := tried[candidate.ID]
@@ -3520,11 +3523,14 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	if errKeepalive := m.rejectUnboundAntigravityKeepalive(providers, opts); errKeepalive != nil {
 		return nil, nil, "", errKeepalive
 	}
+	if errSuspended := m.refuseSuspendedPassthroughSession(ctx, providers, opts); errSuspended != nil {
+		return nil, nil, "", errSuspended
+	}
 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = "mixed"
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
 	setAntigravityKeepaliveMetadata(&opts, !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider(providers))
 
-	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() {
+	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() || isPassthroughRequest(ctx) {
 		return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
 	}
 
@@ -3750,7 +3756,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 		if !eligibility.allows(candidate, model) {
 			continue
 		}
-		if trimmedModel != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
+		if trimmedModel != "" && !m.authServesRouteModel(ctx, registryRef, candidate, model) {
 			continue
 		}
 		snap.totalCandidates++
@@ -4102,7 +4108,7 @@ func (m *Manager) warnLogAuthUnavailable(ctx context.Context, providers []string
 				continue
 			}
 		}
-		if model != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
+		if model != "" && !m.authServesRouteModel(ctx, registryRef, candidate, model) {
 			continue
 		}
 		totalCandidates++

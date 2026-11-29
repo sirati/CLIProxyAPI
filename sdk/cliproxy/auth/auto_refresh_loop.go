@@ -407,7 +407,12 @@ func (l *authAutoRefreshLoop) remove(authID string) {
 	delete(l.index, authID)
 }
 
+// nextRefreshCheckAt excludes Antigravity credentials while the relay is on
+// (they refresh only on demand) before delegating to RefreshPolicy.CredentialCheck.
 func (m *Manager) nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
+	if antigravityRelayOwnsRefresh(auth) {
+		return time.Time{}, false
+	}
 	check := m.antigravityRefreshPolicy(auth).CredentialCheck(auth, now, interval, true, m.refreshCapabilities(auth))
 	return check.Next, !check.Next.IsZero()
 }
