@@ -59,6 +59,25 @@ func HoldsThroughOutages(ctx context.Context) bool {
 
 func holdsThroughOutages(ctx context.Context) bool { return HoldsThroughOutages(ctx) }
 
+type outageProbeKey struct{}
+
+// WithOutageProbe marks ctx as a probe of a closed outage gate.
+func WithOutageProbe(ctx context.Context) context.Context {
+	return context.WithValue(ctx, outageProbeKey{}, true)
+}
+
+// IsOutageProbe reports whether ctx belongs to a probe that a closed outage
+// gate sends. The gate already retries a refused probe, so an executor sends
+// a probe once and skips its own quick same-credential retries; otherwise
+// every probe would cost the upstream several requests.
+func IsOutageProbe(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	probe, _ := ctx.Value(outageProbeKey{}).(bool)
+	return probe
+}
+
 type outageGate struct {
 	interval time.Duration // 0: open
 	nextAt   time.Time     // earliest start of the next probe
@@ -255,7 +274,11 @@ func throughOutages[T any](m *Manager, ctx context.Context, auth *Auth, opts cli
 			timer.Stop()
 			continue
 		}
-		out, err := dispatch(ctx)
+		dispatchCtx := ctx
+		if next.probe {
+			dispatchCtx = WithOutageProbe(ctx)
+		}
+		out, err := dispatch(dispatchCtx)
 		if ctx.Err() != nil {
 			if next.probe {
 				gates.left(key, ticket, true)

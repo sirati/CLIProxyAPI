@@ -195,6 +195,21 @@ func TestPacedHoldsACodexRequestThroughOverloads(t *testing.T) {
 		t.Fatalf("out = %q err = %v after %d calls, want the answer after 4", out, err, calls)
 	}
 
+	// Only the probes of the closed gate are marked, so executors skip their
+	// own quick retries for them and nothing else.
+	calls = 0
+	var probes []bool
+	marked := func(ctx context.Context) (string, error) {
+		probes = append(probes, IsOutageProbe(ctx))
+		return dispatch(ctx)
+	}
+	if out, err := paced(m, WithOutageHold(context.Background()), auth, opts, marked); err != nil || out != "answer" {
+		t.Fatalf("out = %q err = %v, want the answer", out, err)
+	}
+	if want := []bool{false, true, true, true}; len(probes) != len(want) || probes[0] || !probes[1] || !probes[2] || !probes[3] {
+		t.Fatalf("probe marks = %v, want %v", probes, want)
+	}
+
 	calls = 0
 	if _, err := paced(m, context.Background(), auth, opts, dispatch); err == nil || calls != 1 {
 		t.Fatalf("an unheld request: err = %v after %d calls, want the overload after 1", err, calls)
