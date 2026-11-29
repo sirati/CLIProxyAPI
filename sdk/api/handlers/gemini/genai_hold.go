@@ -30,7 +30,8 @@ import (
 //     request's credential and model (coreauth.WithOutageHold), which sends
 //     one request at a time while the outage lasts.
 //   - Other transient failures before the answer starts, such as every
-//     credential cooling down, are retried here.
+//     credential cooling down for a short rate limit, are retried here. An
+//     exhausted usage limit is not held: the client gets it at once.
 //   - When the upstream breaks off mid-answer, the client keeps what it has
 //     received and the proxy asks the upstream to continue from there: the
 //     request goes out again with that text as the model's turn and an
@@ -49,7 +50,22 @@ var (
 	genaiHeaderDeadline = 30 * time.Second
 	genaiMaxRetryWait   = 30 * time.Second
 	genaiFirstRetryWait = time.Second
+	// genaiMaxHeldLimit is the longest rate limit a stream is held through.
+	// A usage limit that lasts longer, such as an exhausted quota that resets
+	// in days, reaches the client at once: agy then stops and shows the
+	// limit, and T3 resumes the turn from the proxy's recovery notification.
+	genaiMaxHeldLimit = 5 * time.Minute
 )
+
+// genaiUsageLimitMarkers name an exhausted usage limit in an upstream or
+// credential-pool error, as opposed to a short rate limit or an overload.
+var genaiUsageLimitMarkers = []string{
+	"quota_exhausted",
+	"quota reached",
+	"exhausted your quota",
+	"insufficient_quota",
+	"usage_limit_reached",
+}
 
 // isGenAIClient reports whether the request comes from Google's genai SDK.
 func isGenAIClient(c *gin.Context) bool {
@@ -119,7 +135,32 @@ func genaiTransient(msg *interfaces.ErrorMessage) bool {
 		return false
 	}
 	status := genaiErrorStatus(msg)
-	return status == 0 || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
+	if status == http.StatusTooManyRequests {
+		return !genaiUsageLimit(msg)
+	}
+	return status == 0 || status == http.StatusRequestTimeout || status >= http.StatusInternalServerError
+}
+
+// genaiUsageLimit reports whether a 429 is an exhausted usage limit rather
+// than a short rate limit or a capacity shortage: it names a quota, or its
+// reset is further away than genaiMaxHeldLimit.
+func genaiUsageLimit(msg *interfaces.ErrorMessage) bool {
+	if wait, ok := genaiRetryHint(msg); ok && wait > genaiMaxHeldLimit {
+		return true
+	}
+	if msg == nil || msg.Error == nil {
+		return false
+	}
+	text := strings.ToLower(msg.Error.Error())
+	if strings.Contains(text, "capacity") {
+		return false
+	}
+	for _, marker := range genaiUsageLimitMarkers {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // genaiRetryWait is how long to wait before retrying a transient failure: the
