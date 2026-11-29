@@ -462,11 +462,16 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	ctx = withRequestRefusedAuths(ctx)
 	ctx = withAntigravityRequestCredentialTracking(ctx, req, opts)
 	ctx = withAntigravityAttemptedModels(ctx)
+	ctx = withPassthrough(ctx, opts)
 	normalized := m.normalizeProviders(providers)
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
-	if slices.Contains(normalized, "antigravity") {
+	normalized, errReserved := m.passthroughProviders(normalized, opts)
+	if errReserved != nil {
+		return cliproxyexecutor.Response{}, errReserved
+	}
+	if opts.Passthrough == nil && slices.Contains(normalized, "antigravity") {
 		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
 	}
 	opts, errOwner := m.withContinuationAuth(ctx, normalized, req, opts)
@@ -624,7 +629,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		lastErrProvider := attemptProviderFromError(lastErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
-		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, lastErrProvider, lastErr, normalized) {
+		if opts.Passthrough == nil && !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, lastErrProvider, lastErr, normalized) {
 			if resp, ok, errCredits := m.tryAntigravityCreditsExecute(ctx, req, opts); errCredits != nil {
 				if isTerminalRequestStopError(errCredits) {
 					return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errCredits)
@@ -672,6 +677,13 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	normalized := m.normalizeProviders(providers)
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
+	}
+	if opts.Passthrough != nil {
+		return cliproxyexecutor.Response{}, &Error{Code: "not_supported", Message: "token counting does not accept passthrough requests", HTTPStatus: http.StatusBadRequest}
+	}
+	normalized, errReserved := withoutRelayReservedProviders(normalized, opts)
+	if errReserved != nil {
+		return cliproxyexecutor.Response{}, errReserved
 	}
 	if slices.Contains(normalized, "antigravity") {
 		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
@@ -770,6 +782,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	ctx = withRequestRefusedAuths(ctx)
 	ctx = withAntigravityRequestCredentialTracking(ctx, req, opts)
 	ctx = withAntigravityAttemptedModels(ctx)
+	ctx = withPassthrough(ctx, opts)
 	if m.HomeEnabled() {
 		if unlockSession := m.lockHomeWebsocketSession(ctx, opts); unlockSession != nil {
 			defer unlockSession()
@@ -779,7 +792,11 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	if len(normalized) == 0 {
 		return nil, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
-	if slices.Contains(normalized, "antigravity") {
+	normalized, errReserved := m.passthroughProviders(normalized, opts)
+	if errReserved != nil {
+		return nil, errReserved
+	}
+	if opts.Passthrough == nil && slices.Contains(normalized, "antigravity") {
 		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
 	}
 	opts, errOwner := m.withContinuationAuth(ctx, normalized, req, opts)
@@ -1007,7 +1024,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		lastErrProvider := attemptProviderFromError(lastErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
-		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, lastErrProvider, lastErr, normalized) {
+		if opts.Passthrough == nil && !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, lastErrProvider, lastErr, normalized) {
 			if result, ok, errCredits := m.tryAntigravityCreditsExecuteStream(ctx, req, opts); errCredits != nil {
 				if isTerminalRequestStopErrorForProvider("antigravity", errCredits) ||
 					isTOSViolationErrorForProvider("antigravity", errCredits) || isAntigravityValidationRequiredError(errCredits) {
@@ -2940,6 +2957,9 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		}
 		execCtx = m.newUpstreamAttemptContext(execCtx)
 		models, pooled, aliasResult, routing := m.executionModelCandidatesWithAlias(auth, routeModel)
+		if isPassthroughRequest(ctx) {
+			models, pooled, aliasResult = passthroughExecutionModels(routeModel)
+		}
 		// Home owns dispatched credential availability; only local selections need state filtering.
 		if selection == nil {
 			models = m.filterExecutionModelsForRequest(execCtx, auth, routeModel, models, pooled, pickOpts.Headers)
@@ -4674,6 +4694,9 @@ func (m *Manager) InjectCredentials(req *http.Request, authID string) error {
 	if authClone == nil || exec == nil {
 		return nil
 	}
+	if antigravityReservedForRelay(authClone) {
+		return newAntigravityRelayOnlyError()
+	}
 	if p, ok := exec.(RequestPreparer); ok && p != nil {
 		return m.prepareHTTPRequestWithExecutionAuthRefresh(req, authClone, p)
 	}
@@ -4706,6 +4729,9 @@ func (m *Manager) PrepareHttpRequest(ctx context.Context, auth *Auth, req *http.
 	}
 	if req == nil {
 		return &Error{Code: "invalid_request", Message: "http request is nil"}
+	}
+	if antigravityReservedForRelay(auth) {
+		return newAntigravityRelayOnlyError()
 	}
 	if ctx != nil {
 		*req = *req.WithContext(ctx)
@@ -4761,6 +4787,9 @@ func (m *Manager) HttpRequest(ctx context.Context, auth *Auth, req *http.Request
 	}
 	if req == nil {
 		return nil, &Error{Code: "invalid_request", Message: "http request is nil"}
+	}
+	if antigravityReservedForRelay(auth) {
+		return nil, newAntigravityRelayOnlyError()
 	}
 	providerKey := executorKeyFromAuth(auth)
 	if providerKey == "" {
