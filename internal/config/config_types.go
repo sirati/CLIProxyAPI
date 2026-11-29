@@ -361,6 +361,11 @@ type AntigravityConfig struct {
 	// RiskGuards hardens credential handling against upstream account-risk
 	// signals. Every guard defaults off except the terminal 403 handling.
 	RiskGuards AntigravityRiskGuardsConfig `yaml:"risk-guards,omitempty" json:"risk-guards,omitempty"`
+
+	// Relay lets the official Antigravity CLI run in Google-account mode while
+	// its Cloud Code calls go through this proxy, which holds the real OAuth
+	// credentials. Disabled by default.
+	Relay AntigravityRelayConfig `yaml:"relay,omitempty" json:"relay,omitempty"`
 }
 
 // AntigravityRiskGuardsConfig configures Antigravity credential risk guards.
