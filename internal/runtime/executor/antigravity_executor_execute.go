@@ -153,7 +153,7 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 		var errDo error
 		httpResp, errDo = tracedClient.Do(attemptReq)
 		if errDo != nil {
-			if attempt < helps.AntigravityMaxTPURetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
+			if attempt < helps.AntigravityMaxTPURetriesFor(ctx) && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
 				backoff := helps.AntigravityTPURetryBackoff(attempt, nil)
 				log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d after transport error (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, backoff)
 				if errSleep := sleepFn(ctx, backoff); errSleep != nil {
@@ -187,7 +187,7 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 				helps.RecordAPIResponseError(ctx, e.cfg, err)
 				return resp, err
 			}
-			if attempt < helps.AntigravityMaxTPURetries && ctx.Err() == nil && !errors.Is(errRead, context.Canceled) && !errors.Is(errRead, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errRead) {
+			if attempt < helps.AntigravityMaxTPURetriesFor(ctx) && ctx.Err() == nil && !errors.Is(errRead, context.Canceled) && !errors.Is(errRead, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errRead) {
 				backoff := helps.AntigravityTPURetryBackoff(attempt, nil)
 				log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d after body read error (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, backoff)
 				if errSleep := sleepFn(ctx, backoff); errSleep != nil {
@@ -226,7 +226,7 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 				attempt = -1
 				continue
 			}
-			if retryable, retryAfter := e.shouldAntigravitySameAuthMicroRetry(ctx, auth, httpResp.StatusCode, httpResp.Header, bodyBytes); retryable && attempt < helps.AntigravityMaxTPURetries {
+			if retryable, retryAfter := e.shouldAntigravitySameAuthMicroRetry(ctx, auth, httpResp.StatusCode, httpResp.Header, bodyBytes); retryable && attempt < helps.AntigravityMaxTPURetriesFor(ctx) {
 				backoff := helps.AntigravityTPURetryBackoff(attempt, retryAfter)
 				log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d on status %d (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, httpResp.StatusCode, backoff)
 				if errSleep := sleepFn(ctx, backoff); errSleep != nil {
@@ -270,7 +270,7 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 				attempt = -1
 				continue
 			}
-			if retryable, retryAfter := e.shouldAntigravitySameAuthMicroRetry(ctx, auth, statusCode, httpResp.Header, unwrappedBody); retryable && attempt < helps.AntigravityMaxTPURetries {
+			if retryable, retryAfter := e.shouldAntigravitySameAuthMicroRetry(ctx, auth, statusCode, httpResp.Header, unwrappedBody); retryable && attempt < helps.AntigravityMaxTPURetriesFor(ctx) {
 				backoff := helps.AntigravityTPURetryBackoff(attempt, retryAfter)
 				log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d on in-band status %d (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, statusCode, backoff)
 				if errSleep := sleepFn(ctx, backoff); errSleep != nil {
@@ -537,7 +537,7 @@ claudeLegLoop:
 				currentLegPayload = helps.SerializeAntigravityPayload(contWireDoc, legIsAgent)
 			}
 		}
-		maxRetries := helps.AntigravityMaxTPURetries
+		maxRetries := helps.AntigravityMaxTPURetriesFor(ctx)
 		if isContinuationLeg {
 			maxRetries = helps.AntigravityMaxContinuationRetriesPerLeg
 		}
