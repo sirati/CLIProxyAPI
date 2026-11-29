@@ -5,6 +5,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -96,7 +97,7 @@ func (s *Service) ensureLazyAntigravityCatalog(ctx context.Context, model string
 // one worker per account. Repeated updates replace a single queued successor,
 // rather than accumulating singleflight followers while an upstream is stalled.
 func (s *Service) queueAntigravityModelRefresh(ctx context.Context, auth *coreauth.Auth, provider string) {
-	if s == nil || auth == nil || auth.ID == "" || shouldSkipAntigravityModelProbe(auth, antigravityNowFunc()) || s.antigravityHomeEnabled() {
+	if s == nil || auth == nil || auth.ID == "" || shouldSkipAntigravityModelProbe(auth, antigravityNowFunc()) || s.antigravityHomeEnabled() || antigravityrelay.Enabled() {
 		return
 	}
 	if ctx == nil {
@@ -166,7 +167,7 @@ func (s *Service) runAntigravityAccountRefresh(authID string) {
 }
 
 func (s *Service) executeAntigravityModelRefresh(request *antigravityModelRefreshRequest) {
-	if request.ctx.Err() != nil || pluginHostHasAuthModelProvider(s.pluginHost, request.auth.Provider) {
+	if request.ctx.Err() != nil || antigravityrelay.Enabled() || pluginHostHasAuthModelProvider(s.pluginHost, request.auth.Provider) {
 		return
 	}
 	probeCtx, cancel := context.WithCancel(request.ctx)
