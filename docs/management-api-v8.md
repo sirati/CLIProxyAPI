@@ -172,6 +172,7 @@ retain the corresponding business operation's fields.
 | `/requests/api-call` | POST | Make an authenticated upstream call. |
 | `/routing/cooldown/reset` | POST | Clear credential cooldown. |
 | `/routing/outage-backoff` | GET | List credentials and models whose held requests wait out an upstream outage: `{observed_at, backoffs: [{auth_index, model, interval_ms, next_retry_in_ms, waiting, probing}]}`. |
+| `/antigravity/quota` | GET | Quota of each Antigravity credential, read from responses the Antigravity relay passed on; see [Antigravity quota](#antigravity-quota). |
 | `/routing/model-definitions/<channel>` | GET | Get model definitions. |
 | `/observability/logs` | GET, DELETE | Read or clear application logs. |
 | `/observability/logs/errors` | GET | List error-log files. |
@@ -198,6 +199,65 @@ retain the corresponding business operation's fields.
 | `/plugins/store` | GET | List the plugin store (supports optional `?refresh=true` to bypass cached release checks). |
 | `/plugins/store/<id>/install` | POST | Install or update a plugin. |
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |
+
+### Antigravity quota
+
+`GET /v8/management/antigravity/quota` lists the quota of every Antigravity
+credential as the Antigravity relay
+(`oauth.providers.antigravity.relay`) read it from Cloud Code responses on
+their way to the official Antigravity CLI. The proxy never asks Cloud Code for
+quota itself: `models` comes from `fetchAvailableModels` (agy calls it at
+startup and every 6 minutes), `summary` from `retrieveUserQuotaSummary`
+(startup), and `credits` from `loadCodeAssist`. A section the CLI has not
+fetched yet has `queried_at: null` and empty lists. Each section keeps its last
+values, persisted in the KV store (`server.kv-store`) when it is enabled and in
+memory otherwise.
+
+```json
+{
+  "credentials": [
+    {
+      "auth_index": "3",
+      "auth_name": "antigravity-user@example.com.json",
+      "email": "user@example.com",
+      "models": {
+        "queried_at": "2026-11-28T10:00:00Z",
+        "items": [
+          {"model": "gemini-3-pro-high", "display_name": "Gemini 3 Pro (High)", "remaining_fraction": 0.8, "reset_time": "2026-11-28T15:00:00Z"}
+        ]
+      },
+      "summary": {
+        "queried_at": "2026-11-28T09:58:00Z",
+        "groups": [
+          {
+            "display_name": "Gemini",
+            "description": "Gemini models",
+            "buckets": [
+              {"bucket_id": "gemini-weekly", "display_name": "Weekly", "window": "WEEKLY", "remaining_fraction": 0.5, "remaining_amount": "120", "reset_time": "2026-12-01T00:00:00Z", "disabled": false}
+            ]
+          }
+        ]
+      },
+      "credits": {
+        "queried_at": "2026-11-28T09:58:00Z",
+        "tier": "g1-pro-tier",
+        "available_credits": [{"creditType": "GOOGLE_ONE_AI", "creditAmount": "500"}]
+      }
+    }
+  ]
+}
+```
+
+Field types: `queried_at` and `reset_time` are RFC 3339 strings or null;
+`display_name` of a model, `remaining_fraction` and `tier` may be null;
+`remaining_amount` and `available_credits` are the upstream JSON values (or
+null). Top-level `buckets` of `retrieveUserQuotaSummary` that no group lists
+form one more group with an empty `display_name`. Credentials are sorted by
+`auth_name`.
+
+While the relay is enabled, `/requests/api-call` refuses Antigravity
+credentials with 403, since only the official CLI may call Cloud Code with
+them.
 
 ## OAuth
 

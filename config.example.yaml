@@ -1399,6 +1399,34 @@ oauth:
       #     quarantine: "30m"
       #     fingerprint-429-threshold: 3
       #     window: "10m"
+      # Relay for the official Antigravity CLI (agy) in Google-account mode. Run
+      # `agy acp --cloud_code_endpoint http://<proxy-host>:<port>` and give agy a relay token (see
+      # client-tokens below) as its access token. The proxy forwards POST /v1internal:<method> and
+      # GET /oauth2/v2/userinfo unchanged, swapping only Authorization for the real access token
+      # of an Antigravity credential. While enabled, the proxy makes no Cloud Code calls of its own
+      # with Antigravity credentials (no model probes, no proactive token refresh, no project or
+      # credits lookups). Quota read from relayed responses: GET /v8/management/antigravity/quota.
+      # Relayed error answers go through the risk guards above on a copy; agy still gets them as sent.
+      # A terminal 403 (TOS_VIOLATION or VALIDATION_REQUIRED) disables the credential as for any other
+      # request, and later relay calls for it get a local 403 naming the reason; fingerprint-like 429s
+      # and location refusals are only recorded (the relay never retries).
+      # relay:
+      #   enabled: false                                          # default: false
+      #   upstream-url: "https://daily-cloudcode-pa.googleapis.com"
+      #   userinfo-url: "https://www.googleapis.com/oauth2/v2/userinfo"
+      #   supported-client-versions: ["1.5.18"]                   # other agy versions and clients get 403
+      #   block-other-clients: true                               # non-relay requests may not use Antigravity credentials (default: true)
+      #   credential: ""                                          # auth ID, file name, auth index or email; empty: the single
+      #                                                           # active credential, or one bound per client token
+      #   # Bearer tokens agy may use on the relay routes. Recommended: besides calling the proxy,
+      #   # agy sends its access token once per launch to Google's hard-coded
+      #   # https://www.googleapis.com/oauth2/v2/userinfo (and ignores the 401 it gets back), so
+      #   # whatever token agy carries reaches Google. With client-tokens set, the relay accepts only
+      #   # these tokens and refuses the main api-keys (403), so a main key never has to be handed to
+      #   # agy. Each token is bound to one credential like a client key. When empty, the relay
+      #   # accepts the main api-keys.
+      #   client-tokens:
+      #     - "agy-relay-token-1"
       # Use credits as a last resort after free-tier Claude quota is exhausted.
       antigravity-credits: true
 

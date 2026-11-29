@@ -13,6 +13,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -255,7 +256,9 @@ func (e *AntigravityExecutor) refreshTokenWithOptions(ctx context.Context, auth 
 	auth.Metadata["timestamp"] = now.UnixMilli()
 	auth.Metadata["expired"] = now.Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339)
 	auth.Metadata["type"] = antigravityAuthType
-	if discoverProject && !isAntigravityAuthDisabled(auth) {
+	// While the relay is on, the official Antigravity CLI asks for its project
+	// and credits itself; the proxy makes no such calls of its own.
+	if discoverProject && !isAntigravityAuthDisabled(auth) && !antigravityrelay.Enabled() {
 		if errProject := e.ensureAntigravityProjectID(ctx, auth, tokenResp.AccessToken); errProject != nil {
 			log.Warnf("antigravity executor: ensure project id failed: %v", errProject)
 		}
@@ -560,6 +563,9 @@ func (e *AntigravityExecutor) fetchAntigravityProjectID(ctx context.Context, aut
 	}
 	if token == "" {
 		return "", nil
+	}
+	if antigravityrelay.Enabled() {
+		return "", statusErr{code: http.StatusForbidden, msg: "Antigravity project discovery is off while the Antigravity relay is enabled."}
 	}
 
 	if ctx == nil {
