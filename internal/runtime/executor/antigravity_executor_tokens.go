@@ -133,6 +133,12 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		AuthValue: authValue,
 	})
 
+	releaseRisk, errRisk := e.admitAntigravityRiskAttempt(ctx, auth, payload, opts.Headers, nil)
+	if errRisk != nil {
+		return cliproxyexecutor.Response{}, errRisk
+	}
+	defer releaseRisk()
+
 	cliproxyexecutor.MarkUpstreamAttempt(ctx)
 	httpResp, errDo := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "count_tokens").Do(httpReq)
 	if errDo != nil {
@@ -199,7 +205,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	case http.StatusUnauthorized:
 		closeAntigravityAuthIdleTransports(auth)
 	}
-	return cliproxyexecutor.Response{}, newAntigravityStatusErrWithHeaders(statusCode, httpResp.Header, bodyBytes)
+	return cliproxyexecutor.Response{}, e.applyAntigravityRiskGuards(ctx, auth, newAntigravityStatusErrWithHeaders(statusCode, httpResp.Header, bodyBytes))
 }
 
 // populateAntigravityCountTokensModelDoc sets request.model when absent or blank

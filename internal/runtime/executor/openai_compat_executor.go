@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/riskguard"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -1397,6 +1398,16 @@ type statusErr struct {
 	tosPoolPaused      bool
 	tosAppealURL       string
 	tosAppealURLText   string
+	// validationRequired marks an Antigravity 403 VALIDATION_REQUIRED, which
+	// the conductor treats as a terminal account state like tosViolation.
+	validationRequired  bool
+	validationURL       string
+	validationURLText   string
+	terminalTraceID     string
+	terminalRequestID   string
+	terminalErrorDomain string
+	// riskClass is the upstream failure classification for usage and logs.
+	riskClass riskguard.Class
 	// diagnostic is a content-free detail for logs only; it never reaches clients.
 	diagnostic string
 }
@@ -1434,25 +1445,46 @@ func (e statusErr) IsTerminalTOSViolation() bool { return e.tosViolation }
 // while the Antigravity pool is paused after a TOS_VIOLATION.
 func (e statusErr) IsAntigravityTOSPoolPaused() bool { return e.tosPoolPaused }
 
-// TOSAppealMetadata exposes the operator-facing appeal detail extracted from
-// the ErrorInfo metadata so the conductor can persist it on the auth record.
+// RiskClass exposes the upstream failure classification for usage records.
+func (e statusErr) RiskClass() string { return string(e.riskClass) }
+
+// TOSAppealMetadata exposes the operator-facing terminal account detail
+// (reason, appeal or validation link, upstream trace) extracted from the
+// ErrorInfo metadata so the conductor can persist it on the auth record.
 func (e statusErr) TOSAppealMetadata() map[string]string {
-	if !e.tosViolation || (e.tosAppealURL == "" && e.tosAppealURLText == "") {
+	if !e.tosViolation && !e.validationRequired {
 		return nil
 	}
-	meta := map[string]string{
-		"tos_appeal_url":      e.tosAppealURL,
-		"tos_appeal_url_text": e.tosAppealURLText,
+	meta := make(map[string]string, 6)
+	set := func(key, value string) {
+		if value != "" {
+			meta[key] = value
+		}
 	}
+	if e.tosViolation {
+		set("terminal_reason", "tos_violation")
+		set("tos_appeal_url", e.tosAppealURL)
+		set("tos_appeal_url_text", e.tosAppealURLText)
+	} else {
+		set("terminal_reason", "validation_required")
+		set("validation_url", e.validationURL)
+		set("validation_url_text", e.validationURLText)
+	}
+	set("terminal_trace_id", e.terminalTraceID)
+	set("terminal_request_id", e.terminalRequestID)
+	set("terminal_error_domain", e.terminalErrorDomain)
 	return meta
 }
 
 // ErrorCode exposes the machine-readable classification for terminal TOS
-// violations or transient non-credential failures so MarkResult routes them
-// to the appropriate credential state handler.
+// violations, terminal validation challenges, or transient non-credential
+// failures so MarkResult routes them to the appropriate credential state handler.
 func (e statusErr) ErrorCode() string {
 	if e.tosViolation {
 		return "tos_violation"
+	}
+	if e.validationRequired {
+		return "validation_required"
 	}
 	if e.tosPoolPaused {
 		return cliproxyauth.ErrorCodeAntigravityTOSPoolPaused
