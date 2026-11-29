@@ -287,6 +287,79 @@ type AntigravityConfig struct {
 	// is explicitly configured. Set to "0", "off", "false", "none", or
 	// "disabled" to explicitly disable the pause.
 	TOSPauseWindow string `yaml:"tos-pause-window,omitempty" json:"tos-pause-window,omitempty"`
+
+	// RiskGuards hardens credential handling against upstream account-risk
+	// signals. Every guard defaults off except the terminal 403 handling.
+	RiskGuards AntigravityRiskGuardsConfig `yaml:"risk-guards,omitempty" json:"risk-guards,omitempty"`
+}
+
+// AntigravityRiskGuardsConfig configures Antigravity credential risk guards.
+type AntigravityRiskGuardsConfig struct {
+	// StopOnFingerprint429 stops a request after a detail-free 429
+	// RESOURCE_EXHAUSTED (no ErrorInfo reason, RetryInfo, quota detail or
+	// Retry-After). The request makes one upstream attempt, never rotates to
+	// another credential, never retries the payload and cools nothing.
+	// Defaults to false (legacy soft-retry rotation).
+	StopOnFingerprint429 bool `yaml:"stop-on-fingerprint-429,omitempty" json:"stop-on-fingerprint-429,omitempty"`
+
+	// RefreshSuspendedCredentials keeps background OAuth token refresh running
+	// for credentials disabled by a terminal 403 (TOS_VIOLATION or
+	// VALIDATION_REQUIRED). Defaults to false: suspended credentials make no
+	// background calls until an operator re-enables them.
+	RefreshSuspendedCredentials bool `yaml:"refresh-suspended-credentials,omitempty" json:"refresh-suspended-credentials,omitempty"`
+
+	// MaxAttemptsPerRequest caps Antigravity upstream attempts for one client
+	// request across all credentials and retry rounds. Zero means unlimited.
+	MaxAttemptsPerRequest int `yaml:"max-attempts-per-request,omitempty" json:"max-attempts-per-request,omitempty"`
+
+	// Limits are per-credential admission limits. Zero values disable a limit.
+	Limits AntigravityCredentialLimits `yaml:"limits,omitempty" json:"limits,omitempty"`
+
+	// Warmup replaces Limits for credentials younger than MaxAge.
+	Warmup AntigravityWarmupConfig `yaml:"warmup,omitempty" json:"warmup,omitempty"`
+
+	// NetworkBreaker quarantines every credential that shares a proxy/network
+	// identity after a terminal 403 or repeated fingerprint-like 429s.
+	NetworkBreaker AntigravityNetworkBreakerConfig `yaml:"network-breaker,omitempty" json:"network-breaker,omitempty"`
+}
+
+// AntigravityCredentialLimits holds per-credential admission limits.
+type AntigravityCredentialLimits struct {
+	// MaxConcurrent caps in-flight upstream requests per credential.
+	MaxConcurrent int `yaml:"max-concurrent,omitempty" json:"max-concurrent,omitempty"`
+	// RequestsPer10s caps admitted requests per credential in any 10 second window.
+	RequestsPer10s int `yaml:"requests-per-10s,omitempty" json:"requests-per-10s,omitempty"`
+	// RequestsPerMinute caps admitted requests per credential in any 60 second window.
+	RequestsPerMinute int `yaml:"requests-per-minute,omitempty" json:"requests-per-minute,omitempty"`
+	// RequestsPerHour caps admitted requests per credential in any hour window.
+	RequestsPerHour int `yaml:"requests-per-hour,omitempty" json:"requests-per-hour,omitempty"`
+	// InputTokensPerMinute caps estimated input tokens (final payload bytes / 4)
+	// per credential in any 60 second window.
+	InputTokensPerMinute int `yaml:"input-tokens-per-minute,omitempty" json:"input-tokens-per-minute,omitempty"`
+}
+
+// AntigravityWarmupConfig applies stricter limits to young credentials.
+type AntigravityWarmupConfig struct {
+	// MaxAge is a Go duration such as "72h". A credential whose first_seen_at
+	// metadata is younger than MaxAge uses Limits instead of the regular limits.
+	// Empty disables the warm-up profile.
+	MaxAge string `yaml:"max-age,omitempty" json:"max-age,omitempty"`
+	// Limits replace the regular per-credential limits during warm-up.
+	Limits AntigravityCredentialLimits `yaml:"limits,omitempty" json:"limits,omitempty"`
+}
+
+// AntigravityNetworkBreakerConfig configures the shared network-identity breaker.
+type AntigravityNetworkBreakerConfig struct {
+	// Enabled turns the breaker on. Defaults to false.
+	Enabled bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	// Quarantine is how long a tripped network identity stays quarantined.
+	// Defaults to "30m".
+	Quarantine string `yaml:"quarantine,omitempty" json:"quarantine,omitempty"`
+	// Fingerprint429Threshold trips the breaker after this many fingerprint-like
+	// 429s on one network identity within Window. Defaults to 3.
+	Fingerprint429Threshold int `yaml:"fingerprint-429-threshold,omitempty" json:"fingerprint-429-threshold,omitempty"`
+	// Window is the fingerprint-like 429 counting window. Defaults to "10m".
+	Window string `yaml:"window,omitempty" json:"window,omitempty"`
 }
 
 // AntigravityConnectionPoolConfig controls upstream HTTP/1.1 connection pooling behavior for Antigravity.
