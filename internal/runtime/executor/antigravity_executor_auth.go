@@ -20,6 +20,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
@@ -50,6 +51,10 @@ var (
 	errAICodeScopeMissing           = errors.New("antigravity: credential missing auth/aicode scope")
 	errAICodeLocationNotEligible    = errors.New("antigravity: aicode location not eligible")
 	errAntigravity401UnchangedToken = errors.New("antigravity: 401 refresh returned unchanged access token")
+	// errAntigravityRelayProjectDiscoveryOff refuses project discovery while the
+	// Antigravity relay is on: the official CLI asks Cloud Code for its project
+	// itself, and the proxy makes no such call of its own.
+	errAntigravityRelayProjectDiscoveryOff = statusErr{code: http.StatusForbidden, msg: "Antigravity project discovery is off while the Antigravity relay is enabled.", requestScoped: true}
 
 	antigravityInitialBaseTransport = antigravityBaseTransport
 	antigravityNow                  = time.Now
@@ -885,6 +890,11 @@ func (e *AntigravityExecutor) PrepareRequestAuth(ctx context.Context, auth *clip
 	if refreshedAuth != nil {
 		updated = refreshedAuth
 	}
+	if antigravityrelay.Enabled() {
+		// While the relay is on, preparing a credential only refreshes its token:
+		// the official Antigravity CLI looks up its project and credits itself.
+		return updated, nil
+	}
 	if e.cfg != nil && e.cfg.Home.Enabled {
 		if expiry, known := updated.ExpirationTime(); known && !expiry.After(antigravityNow()) {
 			return nil, statusErr{code: http.StatusBadGateway, msg: "home returned an expired antigravity access token"}
@@ -1344,7 +1354,9 @@ func (e *AntigravityExecutor) refreshTokenWithOptions(ctx context.Context, auth 
 	auth.Metadata["timestamp"] = mintedAt.UnixMilli()
 	auth.Metadata["expired"] = mintedAt.Add(time.Duration(expiresIn) * time.Second).Format(time.RFC3339)
 	auth.Metadata["type"] = antigravityAuthType
-	if discoverProject && !isAntigravityAuthDisabled(auth) {
+	// While the relay is on, the official Antigravity CLI asks for its project
+	// and credits itself; the proxy makes no such calls of its own.
+	if discoverProject && !isAntigravityAuthDisabled(auth) && !antigravityrelay.Enabled() {
 		if errProject := e.ensureAntigravityProjectID(ctx, auth, accessToken); errProject != nil {
 			log.Warnf("antigravity executor: ensure project id failed: %v", errProject)
 		}
@@ -1698,6 +1710,9 @@ func (e *AntigravityExecutor) fetchAntigravityProjectID(ctx context.Context, aut
 }
 
 func (e *AntigravityExecutor) fetchAntigravityProjectIDWithTier(ctx context.Context, auth *cliproxyauth.Auth, accessToken string) (string, string, error) {
+	if antigravityrelay.Enabled() {
+		return "", "", errAntigravityRelayProjectDiscoveryOff
+	}
 	token := strings.TrimSpace(accessToken)
 	if token == "" {
 		token = metaStringValue(auth.Metadata, "access_token")
