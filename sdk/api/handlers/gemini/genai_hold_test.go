@@ -263,6 +263,67 @@ func TestGenAIStreamRetriesARateLimitUntilItLifts(t *testing.T) {
 	}
 }
 
+// A short rate limit whose reset the error names is still held through.
+func TestGenAIStreamHoldsAShortRateLimit(t *testing.T) {
+	fastGenAIHold(t, time.Hour)
+	executor := &scriptedGeminiExecutor{id: "genai-hold-short-limit", script: func(n int) (*coreexecutor.StreamResult, error) {
+		if n == 1 {
+			return nil, genaiTestError{status: http.StatusTooManyRequests, retryAfter: 10 * time.Second, msg: "rate limited, retry in 10s"}
+		}
+		return streamOf(coreexecutor.StreamChunk{Payload: []byte(genaiTestChunk)}), nil
+	}}
+	router, model := newGenAITestRouter(t, executor, false)
+
+	recorder := serveGenAI(router, model, genaiUserAgent)
+
+	if recorder.Code != http.StatusOK || executor.Calls() != 2 {
+		t.Fatalf("status = %d after %d calls, want the answer after 2", recorder.Code, executor.Calls())
+	}
+}
+
+// An exhausted quota is a usage limit, not a blip. agy must get it at once,
+// so it stops and T3 shows the limit, instead of being held until the quota
+// resets days later (on 2026-11-29 a held agy waited 6 hours this way). The
+// next request is answered from the credential's cooldown, again at once and
+// without another upstream call.
+func TestGenAIStreamReturnsAnExhaustedQuotaAtOnce(t *testing.T) {
+	fastGenAIHold(t, time.Hour)
+	quota := genaiTestError{
+		status:     http.StatusTooManyRequests,
+		retryAfter: 98 * time.Hour,
+		msg:        `{"error":{"code":429,"message":"Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 98h34m38s.","status":"RESOURCE_EXHAUSTED"}}`,
+	}
+	executor := &scriptedGeminiExecutor{id: "genai-hold-quota", script: func(int) (*coreexecutor.StreamResult, error) {
+		return nil, quota
+	}}
+	router, model := newGenAITestRouter(t, executor, true)
+
+	for request := 1; request <= 2; request++ {
+		recorder := serveGenAI(router, model, genaiUserAgent)
+		if recorder.Code != http.StatusTooManyRequests {
+			t.Fatalf("request %d: status = %d body = %q, want the 429 at once", request, recorder.Code, recorder.Body.String())
+		}
+	}
+	if got := executor.Calls(); got != 1 {
+		t.Fatalf("upstream calls = %d, want 1: the second request is answered from the cooldown", got)
+	}
+}
+
+// A limit that resets far ahead is a usage limit even without quota wording.
+func TestGenAIStreamReturnsALongLimitAtOnce(t *testing.T) {
+	fastGenAIHold(t, time.Hour)
+	executor := &scriptedGeminiExecutor{id: "genai-hold-long-limit", script: func(int) (*coreexecutor.StreamResult, error) {
+		return nil, genaiTestError{status: http.StatusTooManyRequests, retryAfter: 2 * time.Hour, msg: "rate limited"}
+	}}
+	router, model := newGenAITestRouter(t, executor, false)
+
+	recorder := serveGenAI(router, model, genaiUserAgent)
+
+	if recorder.Code != http.StatusTooManyRequests || executor.Calls() != 1 {
+		t.Fatalf("status = %d after %d calls, want the 429 after 1", recorder.Code, executor.Calls())
+	}
+}
+
 func TestGenAIStreamReturnsAPermanentErrorAtOnce(t *testing.T) {
 	fastGenAIHold(t, time.Hour)
 	executor := &scriptedGeminiExecutor{id: "genai-hold-permanent", script: func(int) (*coreexecutor.StreamResult, error) {
