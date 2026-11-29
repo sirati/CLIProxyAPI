@@ -377,7 +377,7 @@ unaryLegLoop:
 			}
 		}
 
-		maxRetries := helps.AntigravityMaxTPURetries
+		maxRetries := helps.AntigravityMaxTPURetriesFor(ctx)
 		if isContinuationLeg {
 			maxRetries = helps.AntigravityMaxContinuationRetriesPerLeg
 		}
@@ -1131,7 +1131,7 @@ claudeLegLoop:
 				currentLegPayload = contPayload
 			}
 		}
-		maxRetries := helps.AntigravityMaxTPURetries
+		maxRetries := helps.AntigravityMaxTPURetriesFor(ctx)
 		if isContinuationLeg {
 			maxRetries = helps.AntigravityMaxContinuationRetriesPerLeg
 		}
