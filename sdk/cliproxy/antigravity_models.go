@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
@@ -1039,7 +1040,7 @@ func (s *Service) fetchAntigravityModelCapabilityHintsForAuth(ctx context.Contex
 // Return the key captured with the HTTP User-Agent so publication cannot label a
 // result with a version resolved before or after the actual probe snapshot.
 func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth *coreauth.Auth) (string, antigravityModelCapabilityHints) {
-	if auth == nil || auth.Metadata == nil || shouldSkipAntigravityModelProbe(auth, antigravityNowFunc()) || s.antigravityHomeEnabled() {
+	if auth == nil || auth.Metadata == nil || shouldSkipAntigravityModelProbe(auth, antigravityNowFunc()) || s.antigravityHomeEnabled() || antigravityrelay.Enabled() {
 		return "", antigravityModelCapabilityHints{}
 	}
 	if ctx == nil {
@@ -2344,7 +2345,7 @@ func (s *Service) applyAntigravityModelHints(ctx context.Context, auth *coreauth
 // One unfinished request must not block other accounts' retry or expiry deadlines.
 // Network concurrency remains bounded by antigravityProbeSlots.
 func (s *Service) refreshAntigravityModels(ctx context.Context) {
-	if s == nil || s.coreManager == nil || s.antigravityHomeEnabled() {
+	if s == nil || s.coreManager == nil || s.antigravityHomeEnabled() || antigravityrelay.Enabled() {
 		return
 	}
 	if ctx == nil {
@@ -2392,7 +2393,7 @@ func (s *Service) scheduleAntigravityModelRefresh(ctx context.Context, auth *cor
 func (s *Service) nextAntigravityModelRefreshDelay() time.Duration {
 	now := antigravityNowFunc()
 	next := now.Add(antigravityRefreshScanInterval)
-	if s == nil || s.coreManager == nil || s.antigravityHomeEnabled() {
+	if s == nil || s.coreManager == nil || s.antigravityHomeEnabled() || antigravityrelay.Enabled() {
 		return antigravityRefreshScanInterval
 	}
 	for _, auth := range s.coreManager.List() {

@@ -26,6 +26,7 @@ import (
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -99,6 +100,15 @@ func trimIncompleteTrailingUTF8(s string) string {
 // ErrProjectIDNotFound indicates that project discovery completed without
 // yielding a usable project_id for the credential.
 var ErrProjectIDNotFound = errors.New("antigravity: project id not found")
+
+// ErrProjectDiscoveryOff is returned by FetchProjectID while the Antigravity
+// relay is enabled: the official Antigravity CLI asks Cloud Code for its
+// project itself, and the proxy makes no such call of its own.
+var ErrProjectDiscoveryOff = errors.New("antigravity: project discovery is off while the Antigravity relay is enabled")
+
+// ProjectDiscoveryOff reports whether login must skip project discovery and
+// store the credential without a project.
+func ProjectDiscoveryOff() bool { return antigravityrelay.Enabled() }
 
 // HTTPStatusError represents an HTTP error response with status code.
 type HTTPStatusError struct {
@@ -1011,6 +1021,9 @@ func retryAfterFromHeaders(header http.Header) *time.Duration {
 
 // FetchProjectID retrieves the project ID for the authenticated user via loadCodeAssist
 func (o *AntigravityAuth) FetchProjectID(ctx context.Context, accessToken string) (string, error) {
+	if ProjectDiscoveryOff() {
+		return "", ErrProjectDiscoveryOff
+	}
 	userAgent := o.shortUserAgent()
 	doc := ojson.NewDocString("{}")
 	_ = doc.Set("metadata.ideType", "ANTIGRAVITY")
