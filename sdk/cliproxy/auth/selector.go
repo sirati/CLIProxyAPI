@@ -984,7 +984,15 @@ func getAvailableAuthsWithPriorityModeForRequest(ctx context.Context, auths []*A
 
 	availableByPriority, cooldownCount, earliest := collectAvailableByPriorityForRequest(ctx, auths, model, now, clientHeaders...)
 	if len(availableByPriority) == 0 {
-		if cooldownCount == len(auths) && !earliest.IsZero() {
+		// Routing-stopped credentials have no recovery time; the rest decide
+		// whether this is a cooldown.
+		routable := len(auths)
+		for _, candidate := range auths {
+			if RoutingStopped(candidate) {
+				routable--
+			}
+		}
+		if cooldownCount == routable && !earliest.IsZero() {
 			providerForError := provider
 			if providerForError == "mixed" {
 				providerForError = ""
@@ -1263,7 +1271,7 @@ func isAuthBlockedForModelForRequest(ctx context.Context, auth *Auth, model stri
 	if auth == nil {
 		return true, blockReasonOther, time.Time{}
 	}
-	if auth.Disabled || auth.Status == StatusDisabled {
+	if auth.Disabled || auth.Status == StatusDisabled || RoutingStopped(auth) {
 		return true, blockReasonDisabled, time.Time{}
 	}
 	if codexRefreshMissingAccessForRequest(ctx, auth, clientHeaders...) {
@@ -1486,7 +1494,7 @@ func isAuthBlockedByQuotaOrAuthForModelForRequest(ctx context.Context, auth *Aut
 	if auth == nil {
 		return true
 	}
-	if auth.Disabled || auth.Status == StatusDisabled {
+	if auth.Disabled || auth.Status == StatusDisabled || RoutingStopped(auth) {
 		return true
 	}
 	if codexRefreshMissingAccessForRequest(ctx, auth, clientHeaders...) {
