@@ -1446,6 +1446,61 @@ oauth:
       #     quarantine: "30m"
       #     fingerprint-429-threshold: 3
       #     window: "10m"
+      # Relay for the official Antigravity CLI (agy) in Google-account mode. Start agy with
+      #   CLOUD_CODE_URL=http://<proxy-host>:<port>/agy/<instance>
+      #   USER_INFO_OVERRIDE_URL=http://<proxy-host>:<port>/agy/<instance>/oauth2/v2/userinfo
+      # and a relay token (client-tokens below) as its access token. <instance> names one agy
+      # process (letters, digits, "-", "_", "."); the bare routes without /agy/<instance> form the
+      # instance "". The relay serves POST /agy/<instance>/v1internal:<method> (Cloud Code),
+      # POST /agy/<instance>/v1alpha:<method> (aicode) and GET /agy/<instance>/oauth2/v2/userinfo.
+      #
+      # Every relayed call runs through the normal credential pipeline: routing.strategy and
+      # credential weights and priorities, cooldowns, retries and failover, refresh after a 401,
+      # the outage gate, the risk guards above and usage records. The Antigravity executor sends
+      # agy's request byte for byte, with only Authorization swapped for the selected credential's
+      # access token; hop-by-hop and reverse-proxy headers, Cookie, X-Goog-Api-Key, X-Api-Key and
+      # the query parameters key, api_key, access_token and auth_token are dropped. The one change
+      # to the body: the top-level "project" of a v1internal call is replaced with the selected
+      # credential's own project when that project is known (stored project_id, or the
+      # cloudaicompanionProject of a loadCodeAssist answer the relay passed) and differs.
+      # payload rules (payload:) never apply to relayed calls.
+      #
+      # Pooling several credentials needs routing.session-affinity: true. Each <instance> is then
+      # one session: all its calls (control and generate, whatever the model) stay on one account
+      # for routing.session-affinity-ttl after its last call. A quota 429 cools that account and
+      # moves the session to another one; a fingerprint-like 429 or a location refusal is passed
+      # to agy once, without rotation. A terminal 403 (TOS_VIOLATION or VALIDATION_REQUIRED, also
+      # inside a 200 answer) disables only that account, and the session stays on it: its later
+      # calls get a local 403 naming the reason and the appeal or validation link, without a call
+      # to Google, until the credential is re-enabled or the session lapses. Without
+      # session-affinity every call is placed on its own and the proxy logs a warning.
+      # agy never sees a 401: refusals are 403s.
+      #
+      # While enabled, the proxy makes no Antigravity calls of its own: no model probes, no
+      # proactive token refresh (tokens refresh when a relayed call needs one), no project or
+      # credits lookups, no Hub version lookups, and management api-call and plugins may not use
+      # Antigravity credentials. Management API: GET /v8/management/antigravity/quota (quota read
+      # from relayed fetchAvailableModels, retrieveUserQuotaSummary and loadCodeAssist answers) and
+      # GET /v8/management/antigravity/relay/sessions (which account each instance is bound to).
+      # relay:
+      #   enabled: false                                          # default: false
+      #   upstream-url: "https://daily-cloudcode-pa.googleapis.com" # Cloud Code behind v1internal
+      #   aicode-url: "https://aicode.googleapis.com"             # aicode behind v1alpha
+      #   userinfo-url: "https://www.googleapis.com/oauth2/v2/userinfo"
+      #   supported-client-versions: ["1.5.18"]                   # other agy versions and clients get 403
+      #   block-other-clients: true                               # non-relay requests may not use Antigravity
+      #                                                           # credentials; other providers still serve
+      #                                                           # models they share (default: true)
+      #   credential: ""                                          # pin every relayed call to one credential (auth
+      #                                                           # ID, file name, auth index or email); empty:
+      #                                                           # pool all active Antigravity credentials
+      #   # Bearer tokens agy may use on the relay routes. Recommended: agy also sends its access token
+      #   # to the userinfo endpoint, so with client-tokens set the relay accepts only these tokens and
+      #   # refuses the main api-keys (403), and a main key never has to be handed to agy. The token
+      #   # also scopes the session: two tokens with the same <instance> are two sessions. When
+      #   # empty, the relay accepts the main api-keys.
+      #   client-tokens:
+      #     - "agy-relay-token-1"
       # Use credits as a last resort after free-tier Claude quota is exhausted.
       antigravity-credits: true
 
