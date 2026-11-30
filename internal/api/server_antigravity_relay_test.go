@@ -1,0 +1,1192 @@
+package api
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
+	proxyconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/riskguard"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+)
+
+// These tests run the relay end to end: a real Server, a real auth Manager
+// with the session-affinity selector, and the real Antigravity executor,
+// against httptest servers standing in for Cloud Code and Google's token
+// endpoint. Nothing leaves the test process.
+
+const (
+	relayUA         = "antigravity/cli/1.5.18 (aidev_client; os_type=linux; arch=amd64; cl=1030252320; auth_method=consumer; host_path=t3-code/0.0.1)"
+	relayToken      = "agy-relay-token"
+	relayRejectBody = `{"error":{"code":403,"message":"Make sure you use the official Antigravity client, latest supported version 1.5.18.","status":"PERMISSION_DENIED"}}`
+	relayModel      = "gemini-3-flash"
+)
+
+// upstreamCall is one request the fake Cloud Code received.
+type upstreamCall struct {
+	Method string
+	Path   string
+	Query  string
+	Token  string
+	Header http.Header
+	Body   string
+}
+
+// fakeCloudCode stands in for Cloud Code, aicode and Google's userinfo
+// endpoint. answer decides each response; by default every call succeeds.
+type fakeCloudCode struct {
+	*httptest.Server
+	mu     sync.Mutex
+	calls  []upstreamCall
+	answer func(w http.ResponseWriter, call upstreamCall)
+}
+
+func newFakeCloudCode(t *testing.T, answer func(w http.ResponseWriter, call upstreamCall)) *fakeCloudCode {
+	t.Helper()
+	f := &fakeCloudCode{answer: answer}
+	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		call := upstreamCall{
+			Method: r.Method,
+			Path:   r.URL.Path,
+			Query:  r.URL.RawQuery,
+			Token:  strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "),
+			Header: r.Header.Clone(),
+			Body:   string(body),
+		}
+		f.mu.Lock()
+		f.calls = append(f.calls, call)
+		f.mu.Unlock()
+		if f.answer != nil {
+			f.answer(w, call)
+			return
+		}
+		answerOK(w, call)
+	}))
+	t.Cleanup(f.Close)
+	return f
+}
+
+// answerOK is a plausible successful answer for every relayed method.
+func answerOK(w http.ResponseWriter, call upstreamCall) {
+	switch {
+	case strings.HasSuffix(call.Path, ":streamGenerateContent"):
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":1,\"totalTokenCount\":4}}}\n\n")
+	case strings.HasSuffix(call.Path, ":generateContent"):
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"parts":[{"text":"ok from `+call.Token+`"}]}}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4}}}`)
+	case strings.HasSuffix(call.Path, "/userinfo"):
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		_, _ = io.WriteString(w, `{"email":"user@example.com"}`)
+	default:
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		_, _ = io.WriteString(w, `{}`)
+	}
+}
+
+func (f *fakeCloudCode) snapshot() []upstreamCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]upstreamCall(nil), f.calls...)
+}
+
+// tokens returns the access tokens the upstream saw, in call order.
+func (f *fakeCloudCode) tokens() []string {
+	var out []string
+	for _, call := range f.snapshot() {
+		out = append(out, call.Token)
+	}
+	return out
+}
+
+type relayFixture struct {
+	server   *Server
+	proxy    *httptest.Server
+	manager  *auth.Manager
+	cfg      *proxyconfig.Config
+	store    *relayRecordingStore
+	upstream *fakeCloudCode
+}
+
+type relayFixtureOptions struct {
+	credentials []*auth.Auth
+	// noAffinity leaves the manager's default selector in place.
+	noAffinity bool
+	configure  func(cfg *proxyconfig.Config)
+	transport  http.RoundTripper
+}
+
+func newRelayFixture(t *testing.T, upstream *fakeCloudCode, opts relayFixtureOptions) *relayFixture {
+	t.Helper()
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	cfg := &proxyconfig.Config{SDKConfig: sdkconfig.SDKConfig{APIKeys: []string{"main-key"}}}
+	cfg.Antigravity.Relay = proxyconfig.AntigravityRelayConfig{
+		Enabled:      true,
+		UpstreamURL:  upstream.URL,
+		AICodeURL:    upstream.URL,
+		UserinfoURL:  upstream.URL + "/oauth2/v2/userinfo",
+		ClientTokens: []string{relayToken},
+	}
+	cfg.Routing.SessionAffinity = !opts.noAffinity
+	cfg.RemoteManagement.SecretKey = "configured-secret"
+	if opts.configure != nil {
+		opts.configure(cfg)
+	}
+	server := newTestServerWithConfig(t, cfg, WithLocalManagementPassword("local-test"))
+	// The server runs on its own copy; the executor and the manager share it,
+	// so a test can change the configuration in one place.
+	cfg = server.getConfig()
+	antigravityrelay.Configure(antigravityrelay.Settings{
+		Enabled:                 true,
+		BlockOtherClients:       cfg.Antigravity.Relay.BlocksOtherClients(),
+		SupportedClientVersions: cfg.Antigravity.Relay.EffectiveSupportedClientVersions(),
+	})
+	t.Cleanup(func() { antigravityrelay.Configure(antigravityrelay.Settings{}) })
+	antigravityrelay.ResetQuotaForTest()
+	t.Cleanup(antigravityrelay.ResetQuotaForTest)
+	riskguard.Reset()
+	t.Cleanup(riskguard.Reset)
+
+	manager := server.handlers.AuthManager
+	manager.SetConfig(cfg)
+	if !opts.noAffinity {
+		manager.SetSelector(auth.NewSessionAffinitySelectorWithConfig(auth.SessionAffinityConfig{Fallback: &auth.RoundRobinSelector{}, TTL: time.Hour}))
+	}
+	if opts.transport != nil {
+		manager.SetRoundTripperProvider(relayTransportProvider{opts.transport})
+	}
+	store := &relayRecordingStore{}
+	manager.SetStore(store)
+	manager.RegisterExecutor(executor.NewAntigravityExecutor(cfg))
+	credentials := opts.credentials
+	if len(credentials) == 0 {
+		credentials = []*auth.Auth{relayCredential("ag-1", "one@example.com", "token-1")}
+	}
+	for _, credential := range credentials {
+		if _, err := manager.Register(context.Background(), credential); err != nil {
+			t.Fatalf("register %s: %v", credential.ID, err)
+		}
+	}
+	proxy := httptest.NewServer(server.engine)
+	t.Cleanup(proxy.Close)
+	return &relayFixture{server: server, proxy: proxy, manager: manager, cfg: cfg, store: store, upstream: upstream}
+}
+
+func relayCredential(id, email, token string) *auth.Auth {
+	return &auth.Auth{
+		ID:       id,
+		Provider: "antigravity",
+		FileName: id + ".json",
+		Metadata: map[string]any{
+			"type":         "antigravity",
+			"email":        email,
+			"access_token": token,
+			"expired":      time.Now().Add(time.Hour).Format(time.RFC3339),
+		},
+	}
+}
+
+// withPriority makes a credential the first choice of every new session.
+func withPriority(a *auth.Auth, priority string) *auth.Auth {
+	if a.Attributes == nil {
+		a.Attributes = map[string]string{}
+	}
+	a.Attributes["priority"] = priority
+	return a
+}
+
+type relayRequest struct {
+	method    string
+	path      string
+	body      string
+	token     string
+	userAgent string
+	header    http.Header
+}
+
+// agy sends one call the way the Antigravity CLI does.
+func (r *relayFixture) agy(t *testing.T, req relayRequest) (*http.Response, string) {
+	t.Helper()
+	resp := r.send(t, req)
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, string(body)
+}
+
+func (r *relayFixture) send(t *testing.T, req relayRequest) *http.Response {
+	t.Helper()
+	if req.method == "" {
+		req.method = http.MethodPost
+	}
+	if req.token == "" {
+		req.token = relayToken
+	}
+	if req.userAgent == "" {
+		req.userAgent = relayUA
+	}
+	httpReq, err := http.NewRequest(req.method, r.proxy.URL+req.path, strings.NewReader(req.body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, values := range req.header {
+		httpReq.Header[name] = values
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+req.token)
+	httpReq.Header.Set("User-Agent", req.userAgent)
+	if httpReq.Header.Get("Content-Type") == "" {
+		httpReq.Header.Set("Content-Type", "application/json")
+	}
+	httpReq.Header.Set("Accept-Encoding", "identity")
+	resp, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		t.Fatalf("%s %s: %v", req.method, req.path, err)
+	}
+	return resp
+}
+
+// management calls a v8 management route with the local management key.
+func (r *relayFixture) management(t *testing.T, path string) string {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.RemoteAddr = "127.0.0.1:9000"
+	req.Header.Set("X-Management-Key", "local-test")
+	recorder := httptest.NewRecorder()
+	r.server.engine.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET %s: %d %s", path, recorder.Code, recorder.Body.String())
+	}
+	return recorder.Body.String()
+}
+
+func (r *relayFixture) credential(t *testing.T, id string) *auth.Auth {
+	t.Helper()
+	got, ok := r.manager.GetByID(id)
+	if !ok || got == nil {
+		t.Fatalf("credential %s is gone", id)
+	}
+	return got
+}
+
+// cooled reports whether a credential is cooling down for model.
+func cooled(a *auth.Auth, model string) bool {
+	now := time.Now()
+	if a.Quota.Exceeded || a.NextRetryAfter.After(now) {
+		return true
+	}
+	state := a.ModelStates[model]
+	return state != nil && (state.Quota.Exceeded || state.NextRetryAfter.After(now))
+}
+
+// relayRecordingStore keeps the last saved copy of each credential.
+type relayRecordingStore struct {
+	mu    sync.Mutex
+	saved map[string]*auth.Auth
+}
+
+func (s *relayRecordingStore) List(context.Context) ([]*auth.Auth, error) { return nil, nil }
+func (s *relayRecordingStore) Delete(context.Context, string) error       { return nil }
+func (s *relayRecordingStore) Save(_ context.Context, a *auth.Auth) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.saved == nil {
+		s.saved = map[string]*auth.Auth{}
+	}
+	s.saved[a.ID] = a.Clone()
+	return "", nil
+}
+
+func (s *relayRecordingStore) get(id string) *auth.Auth {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saved[id]
+}
+
+// relayGoogleTransport sends Google's token endpoint to a fake and refuses
+// every other Google host, so a test fails instead of reaching Google.
+type relayGoogleTransport struct {
+	tokenURL *url.URL
+	mu       sync.Mutex
+	hosts    []string
+}
+
+func (rt *relayGoogleTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt.mu.Lock()
+	rt.hosts = append(rt.hosts, req.URL.Host+req.URL.Path)
+	rt.mu.Unlock()
+	host := req.URL.Hostname()
+	if host == "oauth2.googleapis.com" && rt.tokenURL != nil {
+		clone := req.Clone(req.Context())
+		clone.URL.Scheme, clone.URL.Host = rt.tokenURL.Scheme, rt.tokenURL.Host
+		clone.Host = rt.tokenURL.Host
+		return http.DefaultTransport.RoundTrip(clone)
+	}
+	if strings.HasSuffix(host, "googleapis.com") || strings.HasSuffix(host, "google.com") {
+		return nil, fmt.Errorf("test transport refuses %s", req.URL.Host)
+	}
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+func (rt *relayGoogleTransport) seen() []string {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return append([]string(nil), rt.hosts...)
+}
+
+type relayTransportProvider struct{ rt http.RoundTripper }
+
+func (p relayTransportProvider) RoundTripperFor(*auth.Auth) http.RoundTripper { return p.rt }
+
+func waitForRelay(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !done() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// --- Forwarding -------------------------------------------------------------
+
+func TestAntigravityRelayForwardsTheBodyByteForByteWithOnlyAuthorizationSwapped(t *testing.T) {
+	upstream := newFakeCloudCode(t, nil)
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{})
+
+	// Odd spacing and key order would not survive a decode and re-encode.
+	body := "{ \"project\" : \"p-agy\",\n  \"model\":\"" + relayModel + "\", \"request\": {\"b\":1,\"a\":[2, 3]}, \"userAgent\":\"antigravity\" }"
+	header := http.Header{
+		"X-Goog-Api-Client":   {"gl-node/22.0.0"},
+		"X-Client-Name":       {"antigravity"},
+		"Connection":          {"keep-alive, X-Hop-Custom"},
+		"X-Hop-Custom":        {"connection-scoped"},
+		"Keep-Alive":          {"timeout=5"},
+		"Proxy-Authorization": {"Basic cHJveHk6c2VjcmV0"},
+		"Forwarded":           {"for=192.0.2.1"},
+		"Via":                 {"1.1 front-proxy"},
+		"X-Real-Ip":           {"192.0.2.1"},
+		"X-Forwarded-For":     {"192.0.2.1"},
+		"X-Forwarded-Proto":   {"https"},
+		"Cookie":              {"session=secret"},
+		"X-Goog-Api-Key":      {"main-key"},
+		"X-Api-Key":           {"main-key"},
+	}
+	query := "?alt=json&key=main-key&%24fields=response&api_key=x&access_token=y&auth_token=z&trace=1"
+	resp, got := rt.agy(t, relayRequest{path: "/agy/one/v1internal:generateContent" + query, body: body, header: header})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(got, "ok from token-1") {
+		t.Fatalf("answer: %d %s", resp.StatusCode, got)
+	}
+
+	calls := upstream.snapshot()
+	if len(calls) != 1 {
+		t.Fatalf("upstream calls = %d, want 1", len(calls))
+	}
+	call := calls[0]
+	if call.Path != "/v1internal:generateContent" || call.Body != body {
+		t.Fatalf("upstream got %s with body %q, want the body unchanged", call.Path, call.Body)
+	}
+	if call.Query != "alt=json&%24fields=response&trace=1" {
+		t.Fatalf("upstream query = %q, want the client keys dropped and the rest in order", call.Query)
+	}
+	if call.Header.Get("Authorization") != "Bearer token-1" {
+		t.Fatalf("upstream Authorization = %q", call.Header.Get("Authorization"))
+	}
+	for name, want := range map[string]string{"User-Agent": relayUA, "X-Goog-Api-Client": "gl-node/22.0.0", "X-Client-Name": "antigravity", "Content-Type": "application/json"} {
+		if got := call.Header.Get(name); got != want {
+			t.Fatalf("upstream %s = %q, want agy's %q", name, got, want)
+		}
+	}
+	for _, name := range []string{"X-Hop-Custom", "Keep-Alive", "Proxy-Authorization", "Forwarded", "Via", "X-Real-Ip", "X-Forwarded-For", "X-Forwarded-Proto", "Cookie", "X-Goog-Api-Key", "X-Api-Key"} {
+		if values := call.Header.Values(name); len(values) > 0 {
+			t.Fatalf("upstream received %s: %v", name, values)
+		}
+	}
+	if strings.Contains(strings.Join(call.Header.Values("Connection"), ","), "X-Hop-Custom") {
+		t.Fatalf("upstream received agy's Connection header: %v", call.Header.Values("Connection"))
+	}
+}
+
+func TestAntigravityRelayFlushesServerSentEvents(t *testing.T) {
+	proceed := make(chan struct{})
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hel\"}]}}]}}\n\n")
+		w.(http.Flusher).Flush()
+		// The second event is sent only once agy has read the first, which it
+		// can only do if the proxy flushed it.
+		select {
+		case <-proceed:
+		case <-time.After(10 * time.Second):
+		}
+		_, _ = io.WriteString(w, "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"lo\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2,\"totalTokenCount\":5}}}\n\n")
+	})
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{})
+
+	resp := rt.send(t, relayRequest{path: "/agy/one/v1internal:streamGenerateContent?alt=sse", body: `{"model":"` + relayModel + `","request":{}}`})
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("status = %d, content type %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	reader := bufio.NewReader(resp.Body)
+	first := make(chan string, 1)
+	go func() {
+		line, _ := reader.ReadString('\n')
+		first <- line
+	}()
+	select {
+	case line := <-first:
+		if !strings.Contains(line, `"Hel"`) {
+			t.Fatalf("first line = %q", line)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first event did not arrive before the upstream finished: the relay does not flush")
+	}
+	close(proceed)
+	rest, _ := io.ReadAll(reader)
+	if !strings.Contains(string(rest), `"lo"`) {
+		t.Fatalf("rest of the stream = %q", rest)
+	}
+	if calls := upstream.snapshot(); len(calls) != 1 || calls[0].Query != "alt=sse" || calls[0].Token != "token-1" {
+		t.Fatalf("upstream calls = %+v", calls)
+	}
+}
+
+// --- Sessions ---------------------------------------------------------------
+
+func TestAntigravityRelayKeepsEachInstanceOnOneAccount(t *testing.T) {
+	upstream := newFakeCloudCode(t, nil)
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{credentials: []*auth.Auth{
+		relayCredential("ag-1", "one@example.com", "token-1"),
+		relayCredential("ag-2", "two@example.com", "token-2"),
+	}})
+
+	calls := []relayRequest{
+		{path: "/v1internal:loadCodeAssist", body: `{"metadata":{"ideType":"ANTIGRAVITY"}}`},
+		{path: "/v1internal:fetchAvailableModels", body: `{"project":"p"}`},
+		{path: "/v1internal:generateContent", body: `{"model":"gemini-3-flash","request":{}}`},
+		{path: "/v1internal:streamGenerateContent?alt=sse", body: `{"model":"gemini-3-pro-high","request":{}}`},
+		{path: "/v1alpha:listExperiments", body: `{}`},
+		{method: http.MethodGet, path: "/oauth2/v2/userinfo", userAgent: "Go-http-client/1.1"},
+	}
+	used := map[string]map[string]bool{} // instance -> tokens
+	for _, instance := range []string{"one", "two"} {
+		used[instance] = map[string]bool{}
+		for round := 0; round < 2; round++ {
+			for _, call := range calls {
+				before := len(upstream.snapshot())
+				call.path = "/agy/" + instance + call.path
+				if resp, body := rt.agy(t, call); resp.StatusCode != http.StatusOK {
+					t.Fatalf("%s: %d %s", call.path, resp.StatusCode, body)
+				}
+				for _, seen := range upstream.snapshot()[before:] {
+					used[instance][seen.Token] = true
+				}
+			}
+		}
+	}
+	if len(used["one"]) != 1 || len(used["two"]) != 1 {
+		t.Fatalf("tokens per instance = %v, want one account each for control and generate calls", used)
+	}
+	for token := range used["one"] {
+		if used["two"][token] {
+			t.Fatalf("both instances use %s, want them spread over the two accounts", token)
+		}
+	}
+
+	var view struct {
+		Sessions []map[string]any `json:"sessions"`
+	}
+	raw := rt.management(t, "/v8/management/antigravity/relay/sessions")
+	if err := json.Unmarshal([]byte(raw), &view); err != nil || len(view.Sessions) != 2 {
+		t.Fatalf("sessions view: %v %s", err, raw)
+	}
+	if strings.Contains(raw, relayToken) || strings.Contains(raw, "token-1") || strings.Contains(raw, "token-2") {
+		t.Fatalf("sessions view shows a token: %s", raw)
+	}
+	emails := map[string]string{"token-1": "one@example.com", "token-2": "two@example.com"}
+	for i, instance := range []string{"one", "two"} {
+		session := view.Sessions[i]
+		if len(session) != 6 || session["instance"] != instance || session["auth_index"] == "" {
+			t.Fatalf("session %d = %v", i, session)
+		}
+		var token string
+		for tok := range used[instance] {
+			token = tok
+		}
+		if session["email"] != emails[token] || session["auth_name"] != map[string]string{"token-1": "ag-1.json", "token-2": "ag-2.json"}[token] {
+			t.Fatalf("session %s = %v, want the account of %s", instance, session, token)
+		}
+		lastUsed, errLast := time.Parse(time.RFC3339, fmt.Sprint(session["last_used_at"]))
+		expires, errExpires := time.Parse(time.RFC3339, fmt.Sprint(session["expires_at"]))
+		if errLast != nil || errExpires != nil || !expires.After(lastUsed) || time.Since(lastUsed) > time.Minute {
+			t.Fatalf("session %s times = %v / %v", instance, session["last_used_at"], session["expires_at"])
+		}
+	}
+}
+
+// --- Failover and 429 -------------------------------------------------------
+
+const relayQuota429 = `{"error":{"code":429,"message":"You have exhausted your capacity on this model. Your quota will reset after 3h0m0s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","domain":"cloudcode-pa.googleapis.com","metadata":{"model":"gemini-3-flash","quotaResetDelay":"3h0m0s"}},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"10800s"}]}}`
+
+const relayFingerprint429 = `{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}`
+
+func answer429For(body string, tokens ...string) func(http.ResponseWriter, upstreamCall) {
+	return func(w http.ResponseWriter, call upstreamCall) {
+		for _, token := range tokens {
+			if call.Token == token && (strings.HasSuffix(call.Path, ":generateContent") || strings.HasSuffix(call.Path, ":streamGenerateContent")) {
+				w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, body)
+				return
+			}
+		}
+		answerOK(w, call)
+	}
+}
+
+func TestAntigravityRelayFailsOverOnQuota429(t *testing.T) {
+	upstream := newFakeCloudCode(t, answer429For(relayQuota429, "token-1"))
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{credentials: []*auth.Auth{
+		withPriority(relayCredential("ag-1", "one@example.com", "token-1"), "10"),
+		relayCredential("ag-2", "two@example.com", "token-2"),
+	}})
+
+	generate := relayRequest{path: "/agy/one/v1internal:generateContent", body: `{"model":"` + relayModel + `","request":{}}`}
+	resp, body := rt.agy(t, generate)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "ok from token-2") {
+		t.Fatalf("answer: %d %s, want the other account's 200", resp.StatusCode, body)
+	}
+	if got := upstream.tokens(); strings.Join(got, ",") != "token-1,token-2" {
+		t.Fatalf("upstream tokens = %v, want the exhausted account once, then the other", got)
+	}
+	if !cooled(rt.credential(t, "ag-1"), relayModel) {
+		t.Fatalf("ag-1 is not cooling down after its quota 429: %+v", rt.credential(t, "ag-1"))
+	}
+	if cooled(rt.credential(t, "ag-2"), relayModel) {
+		t.Fatal("ag-2 is cooling down")
+	}
+
+	// The session moved with the failover: its next calls, control calls
+	// included, go to the other account without trying the exhausted one.
+	for _, call := range []relayRequest{generate, {path: "/agy/one/v1internal:loadCodeAssist", body: `{}`}} {
+		if resp, body := rt.agy(t, call); resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d %s", call.path, resp.StatusCode, body)
+		}
+	}
+	if got := upstream.tokens(); strings.Join(got, ",") != "token-1,token-2,token-2,token-2" {
+		t.Fatalf("upstream tokens = %v", got)
+	}
+}
+
+func TestAntigravityRelayPassesAFingerprint429OnceWithoutRotation(t *testing.T) {
+	upstream := newFakeCloudCode(t, answer429For(relayFingerprint429, "token-1", "token-2"))
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{
+		credentials: []*auth.Auth{
+			relayCredential("ag-1", "one@example.com", "token-1"),
+			relayCredential("ag-2", "two@example.com", "token-2"),
+		},
+		configure: func(cfg *proxyconfig.Config) { cfg.Antigravity.RiskGuards.StopOnFingerprint429 = true },
+	})
+
+	resp, body := rt.agy(t, relayRequest{path: "/agy/one/v1internal:generateContent", body: `{"model":"` + relayModel + `","request":{}}`})
+	if resp.StatusCode != http.StatusTooManyRequests || body != relayFingerprint429 {
+		t.Fatalf("answer: %d %s, want the upstream's 429 unchanged", resp.StatusCode, body)
+	}
+	if got := upstream.tokens(); len(got) != 1 {
+		t.Fatalf("upstream tokens = %v, want one call and no rotation", got)
+	}
+	for _, id := range []string{"ag-1", "ag-2"} {
+		if cooled(rt.credential(t, id), relayModel) {
+			t.Fatalf("%s is cooling down after a fingerprint-like 429", id)
+		}
+	}
+	used := map[string]string{"token-1": "ag-1", "token-2": "ag-2"}[upstream.tokens()[0]]
+	if events := riskguard.DefaultEvents().Snapshot(used); events[string(riskguard.ClassFingerprint)].Count != 1 {
+		t.Fatalf("risk events = %v, want one %s", events, riskguard.ClassFingerprint)
+	}
+}
+
+func TestAntigravityRelayPassesA429WhenEveryAccountIsExhausted(t *testing.T) {
+	upstream := newFakeCloudCode(t, answer429For(relayQuota429, "token-1", "token-2"))
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{credentials: []*auth.Auth{
+		relayCredential("ag-1", "one@example.com", "token-1"),
+		relayCredential("ag-2", "two@example.com", "token-2"),
+	}})
+
+	generate := relayRequest{path: "/agy/one/v1internal:generateContent", body: `{"model":"` + relayModel + `","request":{}}`}
+	resp, body := rt.agy(t, generate)
+	if resp.StatusCode != http.StatusTooManyRequests || body != relayQuota429 {
+		t.Fatalf("answer: %d %s, want Google's 429", resp.StatusCode, body)
+	}
+	if got := upstream.tokens(); len(got) != 2 || got[0] == got[1] {
+		t.Fatalf("upstream tokens = %v, want each account once", got)
+	}
+	for _, id := range []string{"ag-1", "ag-2"} {
+		if !cooled(rt.credential(t, id), relayModel) {
+			t.Fatalf("%s is not cooling down", id)
+		}
+	}
+
+	// While both cool down the proxy answers in Google's shape itself.
+	resp, body = rt.agy(t, generate)
+	if resp.StatusCode != http.StatusTooManyRequests || !strings.Contains(body, `"RESOURCE_EXHAUSTED"`) || !strings.Contains(body, "google.rpc.RetryInfo") {
+		t.Fatalf("answer while cooling: %d %s", resp.StatusCode, body)
+	}
+	if got := upstream.tokens(); len(got) != 2 {
+		t.Fatalf("upstream tokens = %v, want no call while every account cools down", got)
+	}
+}
+
+// --- Terminal account errors --------------------------------------------------
+
+const relayTOSViolationBody = `{"error":{"code":403,"message":"This service has been disabled in this account for violation of Terms of Service.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com","metadata":{"appeal_url":"https://support.google.com/appeal","appeal_url_link_text":"Appeal"}}]},"traceId":"trace-tos-1"}`
+
+const relayValidationRequiredBody = `{"error":{"code":403,"message":"Verify your account to continue.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","domain":"cloudcode-pa.googleapis.com","metadata":{"validation_url":"https://accounts.google.com/validate"}}]}}`
+
+func TestAntigravityRelayKeepsASuspendedSessionOnItsAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, reason, link, status, google string
+	}{
+		{"tos violation", relayTOSViolationBody, "TOS_VIOLATION", "https://support.google.com/appeal", "tos_violation", "This service has been disabled in this account for violation of Terms of Service."},
+		{"validation required", relayValidationRequiredBody, "VALIDATION_REQUIRED", "https://accounts.google.com/validate", "validation_required", "Verify your account to continue."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+				if call.Token == "token-1" && strings.HasSuffix(call.Path, ":generateContent") {
+					w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = io.WriteString(w, tc.body)
+					return
+				}
+				answerOK(w, call)
+			})
+			rt := newRelayFixture(t, upstream, relayFixtureOptions{credentials: []*auth.Auth{
+				withPriority(relayCredential("ag-1", "one@example.com", "token-1"), "10"),
+				relayCredential("ag-2", "two@example.com", "token-2"),
+			}})
+
+			// The session binds to ag-1 and works until Google suspends it.
+			if resp, body := rt.agy(t, relayRequest{path: "/agy/one/v1internal:loadCodeAssist", body: `{}`}); resp.StatusCode != http.StatusOK {
+				t.Fatalf("loadCodeAssist: %d %s", resp.StatusCode, body)
+			}
+			resp, body := rt.agy(t, relayRequest{path: "/agy/one/v1internal:generateContent", body: `{"model":"` + relayModel + `"}`})
+			if resp.StatusCode != http.StatusForbidden || body != tc.body {
+				t.Fatalf("suspension answer: %d %s, want Google's 403 unchanged", resp.StatusCode, body)
+			}
+			if got := upstream.tokens(); strings.Join(got, ",") != "token-1,token-1" {
+				t.Fatalf("upstream tokens = %v, want the call to stay on the suspended account", got)
+			}
+			suspended := rt.credential(t, "ag-1")
+			if !suspended.Disabled || suspended.StatusMessage != tc.status || !auth.HasTerminalAccountSuspension(suspended) {
+				t.Fatalf("ag-1 after %s: disabled=%v status=%q", tc.reason, suspended.Disabled, suspended.StatusMessage)
+			}
+			if saved := rt.store.get("ag-1"); saved == nil || !saved.Disabled || saved.Metadata[auth.TerminalReasonMetadataKey] != tc.status {
+				t.Fatalf("the suspension was not persisted: %+v", saved)
+			}
+			if sibling := rt.credential(t, "ag-2"); sibling.Disabled || cooled(sibling, relayModel) {
+				t.Fatalf("ag-2 was touched: %+v", sibling)
+			}
+
+			// Its later calls, control calls included, are refused locally and
+			// never move to ag-2.
+			for _, call := range []relayRequest{
+				{path: "/agy/one/v1internal:generateContent", body: `{"model":"` + relayModel + `"}`},
+				{path: "/agy/one/v1internal:streamGenerateContent?alt=sse", body: `{"model":"` + relayModel + `"}`},
+				{path: "/agy/one/v1internal:loadCodeAssist", body: `{}`},
+				{method: http.MethodGet, path: "/agy/one/oauth2/v2/userinfo", userAgent: "Go-http-client/1.1"},
+			} {
+				resp, body := rt.agy(t, call)
+				// The refusal names the reason, Google's own message, the
+				// account and the appeal or validation link.
+				if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, `"PERMISSION_DENIED"`) ||
+					!strings.Contains(body, tc.reason) || !strings.Contains(body, tc.link) || !strings.Contains(body, "one@example.com") ||
+					!strings.Contains(body, tc.google) {
+					t.Fatalf("%s after the suspension: %d %s", call.path, resp.StatusCode, body)
+				}
+			}
+			if got := upstream.tokens(); len(got) != 2 {
+				t.Fatalf("upstream tokens = %v, want no call for the suspended session", got)
+			}
+			raw := rt.management(t, "/v8/management/antigravity/relay/sessions")
+			if !strings.Contains(raw, `"instance":"one"`) || !strings.Contains(raw, `"email":"one@example.com"`) {
+				t.Fatalf("the suspended session lost its binding: %s", raw)
+			}
+
+			// A new session goes to the healthy account.
+			if resp, body := rt.agy(t, relayRequest{path: "/agy/two/v1internal:generateContent", body: `{"model":"` + relayModel + `"}`}); resp.StatusCode != http.StatusOK || !strings.Contains(body, "ok from token-2") {
+				t.Fatalf("new session: %d %s", resp.StatusCode, body)
+			}
+		})
+	}
+}
+
+// Google may also send the suspension as an error frame inside an HTTP 200
+// answer. agy gets the answer as sent; the account is disabled and the
+// session stays on it all the same.
+func TestAntigravityRelayHandlesASuspensionInsideA200Answer(t *testing.T) {
+	const stream = "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}]}}\n\n" +
+		"data: " + relayValidationRequiredBody + "\n\n"
+	for _, tc := range []struct {
+		name, path, answer, contentType, reason, link string
+	}{
+		{"stream frame", "/agy/one/v1internal:streamGenerateContent?alt=sse", stream, "text/event-stream", "VALIDATION_REQUIRED", "https://accounts.google.com/validate"},
+		{"json body", "/agy/one/v1internal:generateContent", relayTOSViolationBody, "application/json; charset=UTF-8", "TOS_VIOLATION", "https://support.google.com/appeal"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+				if call.Token == "token-1" {
+					w.Header().Set("Content-Type", tc.contentType)
+					_, _ = io.WriteString(w, tc.answer)
+					return
+				}
+				answerOK(w, call)
+			})
+			rt := newRelayFixture(t, upstream, relayFixtureOptions{credentials: []*auth.Auth{
+				withPriority(relayCredential("ag-1", "one@example.com", "token-1"), "10"),
+				relayCredential("ag-2", "two@example.com", "token-2"),
+			}})
+
+			resp, body := rt.agy(t, relayRequest{path: tc.path, body: `{"model":"` + relayModel + `","request":{}}`})
+			if resp.StatusCode != http.StatusOK || body != tc.answer {
+				t.Fatalf("answer: %d %q, want Google's 200 unchanged", resp.StatusCode, body)
+			}
+			waitForRelay(t, "the suspension to disable ag-1", func() bool {
+				return auth.HasTerminalAccountSuspension(rt.credential(t, "ag-1"))
+			})
+			if sibling := rt.credential(t, "ag-2"); sibling.Disabled {
+				t.Fatal("ag-2 was disabled")
+			}
+			resp, body = rt.agy(t, relayRequest{path: "/agy/one/v1internal:generateContent", body: `{"model":"` + relayModel + `"}`})
+			if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, tc.reason) || !strings.Contains(body, tc.link) {
+				t.Fatalf("call after the suspension: %d %s", resp.StatusCode, body)
+			}
+			if got := upstream.tokens(); len(got) != 1 {
+				t.Fatalf("upstream tokens = %v, want only the first call", got)
+			}
+		})
+	}
+}
+
+// --- 401 and authentication ---------------------------------------------------
+
+func TestAntigravityRelayRefreshesAfterA401AndRetries(t *testing.T) {
+	var refreshes atomic.Int32
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshes.Add(1)
+		_ = r.ParseForm()
+		if r.Form.Get("grant_type") != "refresh_token" || r.Form.Get("refresh_token") != "refresh-1" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":"invalid_grant"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"fresh-token","expires_in":3600,"token_type":"Bearer"}`)
+	}))
+	defer tokenServer.Close()
+	tokenURL, _ := url.Parse(tokenServer.URL)
+	transport := &relayGoogleTransport{tokenURL: tokenURL}
+
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		if call.Token != "fresh-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error":{"code":401,"message":"Request had invalid authentication credentials.","status":"UNAUTHENTICATED"}}`)
+			return
+		}
+		answerOK(w, call)
+	})
+	credential := relayCredential("ag-1", "one@example.com", "stale-token")
+	credential.Metadata["refresh_token"] = "refresh-1"
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{credentials: []*auth.Auth{credential}, transport: transport})
+
+	resp, body := rt.agy(t, relayRequest{path: "/agy/one/v1internal:generateContent", body: `{"model":"` + relayModel + `"}`})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "ok from fresh-token") {
+		t.Fatalf("answer: %d %s, want the retried call's 200", resp.StatusCode, body)
+	}
+	if got := upstream.tokens(); strings.Join(got, ",") != "stale-token,fresh-token" {
+		t.Fatalf("upstream tokens = %v", got)
+	}
+	if refreshes.Load() != 1 {
+		t.Fatalf("token refreshes = %d, want 1", refreshes.Load())
+	}
+	// The refresh is the only Google call the proxy made itself: no project,
+	// credits or model lookups follow it while the relay is on.
+	for _, seen := range transport.seen() {
+		if strings.Contains(seen, "googleapis.com") && seen != "oauth2.googleapis.com/token" {
+			t.Fatalf("the proxy called %s on its own", seen)
+		}
+	}
+
+	// A credential Google keeps refusing never shows agy a 401.
+	upstream.answer = func(w http.ResponseWriter, call upstreamCall) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":{"code":401,"status":"UNAUTHENTICATED"}}`)
+	}
+	for _, call := range []relayRequest{
+		{path: "/agy/one/v1internal:loadCodeAssist", body: `{}`},
+		{method: http.MethodGet, path: "/agy/one/oauth2/v2/userinfo", userAgent: "Go-http-client/1.1"},
+	} {
+		resp, body := rt.agy(t, call)
+		if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "PERMISSION_DENIED") {
+			t.Fatalf("%s with a refused credential: %d %s, want 403", call.path, resp.StatusCode, body)
+		}
+	}
+}
+
+func TestAntigravityRelayAnswersAnUnknownTokenWith403(t *testing.T) {
+	upstream := newFakeCloudCode(t, nil)
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{})
+	for _, token := range []string{"wrong-token", "main-key"} {
+		for _, call := range []relayRequest{
+			{path: "/agy/one/v1internal:loadCodeAssist", body: `{}`, token: token},
+			{method: http.MethodGet, path: "/agy/one/oauth2/v2/userinfo", token: token, userAgent: "Go-http-client/1.1"},
+		} {
+			resp, body := rt.agy(t, call)
+			if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "PERMISSION_DENIED") {
+				t.Fatalf("%s with %s: %d %s", call.path, token, resp.StatusCode, body)
+			}
+		}
+	}
+	if calls := upstream.snapshot(); len(calls) != 0 {
+		t.Fatalf("upstream calls = %d, want 0", len(calls))
+	}
+}
+
+// --- Client gate ----------------------------------------------------------------
+
+func TestAntigravityRelayAcceptsOnlyTheOfficialClient(t *testing.T) {
+	upstream := newFakeCloudCode(t, nil)
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{})
+
+	for _, userAgent := range []string{
+		"antigravity/cli/1.5.17 (aidev_client; os_type=linux)",
+		"antigravity/cli/1.5.19 (aidev_client; os_type=linux)",
+		"antigravity/1.5.18 (aidev_client)",
+		"curl/8.5.0",
+		"GeminiCLI/0.1.0",
+		"Go-http-client/1.1",
+	} {
+		for _, path := range []string{"/agy/one/v1internal:loadCodeAssist", "/agy/one/v1internal:streamGenerateContent?alt=sse", "/agy/one/v1alpha:listExperiments"} {
+			resp, body := rt.agy(t, relayRequest{path: path, body: `{}`, userAgent: userAgent})
+			if resp.StatusCode != http.StatusForbidden || body != relayRejectBody {
+				t.Fatalf("%s with %q: %d %s", path, userAgent, resp.StatusCode, body)
+			}
+		}
+	}
+	if calls := upstream.snapshot(); len(calls) != 0 {
+		t.Fatalf("upstream calls = %d, want 0", len(calls))
+	}
+
+	// agy sends its userinfo call with Go's default user agent; the relay
+	// token authenticates it.
+	resp, body := rt.agy(t, relayRequest{method: http.MethodGet, path: "/agy/one/oauth2/v2/userinfo", userAgent: "Go-http-client/1.1"})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "user@example.com") {
+		t.Fatalf("userinfo: %d %s", resp.StatusCode, body)
+	}
+	if calls := upstream.snapshot(); len(calls) != 1 || calls[0].Path != "/oauth2/v2/userinfo" || calls[0].Token != "token-1" {
+		t.Fatalf("upstream calls = %+v, want userinfo with the credential's token", calls)
+	}
+}
+
+// --- Block other clients ----------------------------------------------------------
+
+// relayOtherProviderExecutor serves a second provider without any network.
+type relayOtherProviderExecutor struct{ calls atomic.Int32 }
+
+func (e *relayOtherProviderExecutor) Identifier() string { return "gemini" }
+func (e *relayOtherProviderExecutor) Execute(context.Context, *auth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	e.calls.Add(1)
+	return cliproxyexecutor.Response{Payload: []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"served by gemini"}]},"finishReason":"STOP"}]}`)}, nil
+}
+func (e *relayOtherProviderExecutor) ExecuteStream(context.Context, *auth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	return nil, fmt.Errorf("not supported")
+}
+func (e *relayOtherProviderExecutor) Refresh(_ context.Context, a *auth.Auth) (*auth.Auth, error) {
+	return a, nil
+}
+func (e *relayOtherProviderExecutor) CountTokens(context.Context, *auth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, fmt.Errorf("not supported")
+}
+func (e *relayOtherProviderExecutor) HttpRequest(context.Context, *auth.Auth, *http.Request) (*http.Response, error) {
+	return nil, fmt.Errorf("not supported")
+}
+
+func TestAntigravityRelayBlocksOtherClientsWhileOtherProvidersServe(t *testing.T) {
+	upstream := newFakeCloudCode(t, nil)
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{})
+	other := &relayOtherProviderExecutor{}
+	rt.manager.RegisterExecutor(other)
+	if _, err := rt.manager.Register(context.Background(), &auth.Auth{ID: "gm-1", Provider: "gemini", Attributes: map[string]string{"api_key": "gemini-key"}}); err != nil {
+		t.Fatal(err)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient("ag-1", "antigravity", []*registry.ModelInfo{{ID: "relay-ag-only-model"}, {ID: "relay-shared-model"}})
+	reg.RegisterClient("gm-1", "gemini", []*registry.ModelInfo{{ID: "relay-shared-model"}})
+	t.Cleanup(func() { reg.UnregisterClient("ag-1"); reg.UnregisterClient("gm-1") })
+
+	generate := func(model string) (int, string) {
+		req, _ := http.NewRequest(http.MethodPost, rt.proxy.URL+"/v1beta/models/"+model+":generateContent", strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+		req.Header.Set("Authorization", "Bearer main-key")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body)
+	}
+
+	status, body := generate("relay-ag-only-model")
+	if status != http.StatusForbidden || !strings.Contains(body, "Make sure you use the official Antigravity client, latest supported version 1.5.18.") {
+		t.Fatalf("Antigravity-only model: %d %s", status, body)
+	}
+	status, body = generate("relay-shared-model")
+	if status != http.StatusOK || !strings.Contains(body, "served by gemini") || other.calls.Load() != 1 {
+		t.Fatalf("shared model: %d %s (gemini calls %d), want the other provider to serve it", status, body, other.calls.Load())
+	}
+	if calls := upstream.snapshot(); len(calls) != 0 {
+		t.Fatalf("Cloud Code calls = %d, want 0", len(calls))
+	}
+
+	// agy itself still reaches its account.
+	if resp, body := rt.agy(t, relayRequest{path: "/agy/one/v1internal:generateContent", body: `{"model":"relay-ag-only-model"}`}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("relayed call: %d %s", resp.StatusCode, body)
+	}
+}
+
+// --- No proxy-own Google calls ------------------------------------------------
+
+func TestAntigravityRelayMakesNoGoogleCallsOfItsOwn(t *testing.T) {
+	var refreshes atomic.Int32
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshes.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"fresh-token","expires_in":3600,"token_type":"Bearer"}`)
+	}))
+	defer tokenServer.Close()
+	tokenURL, _ := url.Parse(tokenServer.URL)
+	transport := &relayGoogleTransport{tokenURL: tokenURL}
+	upstream := newFakeCloudCode(t, nil)
+	credential := relayCredential("ag-1", "one@example.com", "token-1")
+	credential.Metadata["refresh_token"] = "refresh-1"
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{credentials: []*auth.Auth{credential}, transport: transport})
+	ag := executor.NewAntigravityExecutor(rt.cfg)
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(transport))
+
+	// Preparing a credential without a project looks up nothing.
+	if _, err := ag.PrepareRequestAuth(ctx, rt.credential(t, "ag-1")); err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	// A refresh renews the token and nothing else.
+	refreshed, err := ag.Refresh(ctx, rt.credential(t, "ag-1"))
+	if err != nil || refreshed.Metadata["access_token"] != "fresh-token" {
+		t.Fatalf("refresh: %v", err)
+	}
+	// Direct HTTP use of the credential (management api-call, plugins) is refused.
+	req, _ := http.NewRequest(http.MethodPost, upstream.URL+"/v1internal:fetchAvailableModels", strings.NewReader(`{}`))
+	if _, err := rt.manager.HttpRequest(context.Background(), rt.credential(t, "ag-1"), req); err == nil || !strings.Contains(err.Error(), "official Antigravity client") {
+		t.Fatalf("HttpRequest with an Antigravity credential: %v, want the relay refusal", err)
+	}
+
+	if refreshes.Load() != 1 {
+		t.Fatalf("token refreshes = %d, want 1", refreshes.Load())
+	}
+	for _, seen := range transport.seen() {
+		if seen != "oauth2.googleapis.com/token" {
+			t.Fatalf("the proxy called %s on its own", seen)
+		}
+	}
+	if calls := upstream.snapshot(); len(calls) != 0 {
+		t.Fatalf("Cloud Code calls = %d, want 0", len(calls))
+	}
+}
+
+// --- Quota capture --------------------------------------------------------------
+
+func TestAntigravityRelayCapturesQuotaForTheManagementEndpoint(t *testing.T) {
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		switch {
+		case strings.HasSuffix(call.Path, ":fetchAvailableModels"):
+			_, _ = io.WriteString(w, `{"models":{"gemini-3-flash":{"displayName":"Gemini 3 Flash","quotaInfo":{"remainingFraction":0.25,"resetTime":"2026-11-30T01:02:03.456Z"}},"tab_flash_lite":{"displayName":"Tab"}}}`)
+		case strings.HasSuffix(call.Path, ":retrieveUserQuotaSummary"):
+			_, _ = io.WriteString(w, `{"groups":[{"displayName":"Gemini","description":"Gemini models","buckets":[{"bucketId":"gemini-5h","displayName":"5 hours","window":"FIVE_HOURS","remainingFraction":"0.5","remainingAmount":{"value":"12"},"resetTime":"2026-11-30T05:00:00Z","disabled":false}]}]}`)
+		case strings.HasSuffix(call.Path, ":loadCodeAssist"):
+			_, _ = io.WriteString(w, `{"cloudaicompanionProject":"p-1","currentTier":{"id":"free-tier"},"paidTier":{"id":"g1-pro-tier","availableCredits":[{"creditType":"GOOGLE_ONE_AI","creditAmount":"7"}]}}`)
+		default:
+			answerOK(w, call)
+		}
+	})
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{credentials: []*auth.Auth{
+		relayCredential("ag-1", "one@example.com", "token-1"),
+		relayCredential("ag-2", "two@example.com", "token-2"),
+	}})
+	restore := antigravityrelay.SetQuotaClockForTest(func() time.Time { return time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC) })
+	t.Cleanup(restore)
+
+	var view struct {
+		Credentials []map[string]json.RawMessage `json:"credentials"`
+	}
+	raw := rt.management(t, "/v8/management/antigravity/quota")
+	if err := json.Unmarshal([]byte(raw), &view); err != nil || len(view.Credentials) != 2 {
+		t.Fatalf("quota view before any capture: %v %s", err, raw)
+	}
+	wantEmpty := `"models":{"queried_at":null,"items":[]},"summary":{"queried_at":null,"groups":[]},"credits":{"queried_at":null,"tier":null,"available_credits":null}`
+	if strings.Count(raw, wantEmpty) != 2 {
+		t.Fatalf("quota view before any capture = %s", raw)
+	}
+
+	for _, method := range []string{"fetchAvailableModels", "retrieveUserQuotaSummary", "loadCodeAssist"} {
+		if resp, body := rt.agy(t, relayRequest{path: "/agy/one/v1internal:" + method, body: `{}`}); resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d %s", method, resp.StatusCode, body)
+		}
+	}
+	used := map[string]string{"token-1": "ag-1", "token-2": "ag-2"}[upstream.tokens()[0]]
+	wantCaptured := `{"auth_index":"` + rt.credential(t, used).EnsureIndex() + `","auth_name":"` + used + `.json","email":"` + map[string]string{"ag-1": "one@example.com", "ag-2": "two@example.com"}[used] + `",` +
+		`"models":{"queried_at":"2026-11-29T12:00:00Z","items":[{"model":"gemini-3-flash","display_name":"Gemini 3 Flash","remaining_fraction":0.25,"reset_time":"2026-11-30T01:02:03Z"}]},` +
+		`"summary":{"queried_at":"2026-11-29T12:00:00Z","groups":[{"display_name":"Gemini","description":"Gemini models","buckets":[{"bucket_id":"gemini-5h","display_name":"5 hours","window":"FIVE_HOURS","remaining_fraction":0.5,"remaining_amount":{"value":"12"},"reset_time":"2026-11-30T05:00:00Z","disabled":false}]}]},` +
+		`"credits":{"queried_at":"2026-11-29T12:00:00Z","tier":"g1-pro-tier","available_credits":[{"creditType":"GOOGLE_ONE_AI","creditAmount":"7"}]}}`
+	waitForRelay(t, "the quota capture", func() bool {
+		return strings.Contains(rt.management(t, "/v8/management/antigravity/quota"), wantCaptured)
+	})
+	if raw = rt.management(t, "/v8/management/antigravity/quota"); strings.Count(raw, wantEmpty) != 1 {
+		t.Fatalf("the other credential's quota changed: %s", raw)
+	}
+	if got := antigravityrelay.Project(used); got != "p-1" {
+		t.Fatalf("captured project = %q, want p-1", got)
+	}
+}
+
+// --- Project ------------------------------------------------------------------------
+
+func TestAntigravityRelayReplacesTheProjectOnlyWhenKnownAndDifferent(t *testing.T) {
+	upstream := newFakeCloudCode(t, nil)
+	known := relayCredential("ag-1", "one@example.com", "token-1")
+	known.Metadata["project_id"] = "p-own"
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{credentials: []*auth.Auth{known}})
+
+	for _, tc := range []struct{ name, body, want string }{
+		{"different", `{"project":"p-agy", "model":"m","request":{"x":1}}`, `{"project":"p-own", "model":"m","request":{"x":1}}`},
+		{"same", `{"project":"p-own" , "model":"m"}`, `{"project":"p-own" , "model":"m"}`},
+		{"absent", `{"model":"m" , "request":{}}`, `{"model":"m" , "request":{}}`},
+	} {
+		before := len(upstream.snapshot())
+		if resp, body := rt.agy(t, relayRequest{path: "/agy/one/v1internal:generateContent", body: tc.body}); resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d %s", tc.name, resp.StatusCode, body)
+		}
+		if got := upstream.snapshot()[before].Body; got != tc.want {
+			t.Fatalf("%s: upstream body = %s, want %s", tc.name, got, tc.want)
+		}
+	}
+
+	// A credential without a known project sends agy's project unchanged; a
+	// project captured from its own loadCodeAssist answer is used once known.
+	upstream2 := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		if strings.HasSuffix(call.Path, ":loadCodeAssist") {
+			_, _ = io.WriteString(w, `{"cloudaicompanionProject":{"id":"p-captured"}}`)
+			return
+		}
+		answerOK(w, call)
+	})
+	rt2 := newRelayFixture(t, upstream2, relayFixtureOptions{credentials: []*auth.Auth{relayCredential("ag-9", "nine@example.com", "token-9")}})
+	body := `{"project":"p-agy","model":"m"}`
+	rt2.agy(t, relayRequest{path: "/agy/one/v1internal:generateContent", body: body})
+	if got := upstream2.snapshot()[0].Body; got != body {
+		t.Fatalf("unknown project: upstream body = %s, want agy's", got)
+	}
+	rt2.agy(t, relayRequest{path: "/agy/one/v1internal:loadCodeAssist", body: `{}`})
+	waitForRelay(t, "the project capture", func() bool { return antigravityrelay.Project("ag-9") == "p-captured" })
+	rt2.agy(t, relayRequest{path: "/agy/one/v1internal:generateContent", body: body})
+	if got := upstream2.snapshot()[2].Body; got != `{"project":"p-captured","model":"m"}` {
+		t.Fatalf("captured project: upstream body = %s", got)
+	}
+}
+
+// --- Pin --------------------------------------------------------------------------------
+
+func TestAntigravityRelayPinSendsEverySessionToOneCredential(t *testing.T) {
+	upstream := newFakeCloudCode(t, nil)
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{
+		credentials: []*auth.Auth{
+			relayCredential("ag-1", "one@example.com", "token-1"),
+			relayCredential("ag-2", "two@example.com", "token-2"),
+		},
+		configure: func(cfg *proxyconfig.Config) { cfg.Antigravity.Relay.Credential = "two@example.com" },
+	})
+	for _, instance := range []string{"one", "two", "three"} {
+		for _, call := range []relayRequest{
+			{path: "/agy/" + instance + "/v1internal:loadCodeAssist", body: `{}`},
+			{path: "/agy/" + instance + "/v1internal:generateContent", body: `{"model":"` + relayModel + `"}`},
+		} {
+			if resp, body := rt.agy(t, call); resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s: %d %s", call.path, resp.StatusCode, body)
+			}
+		}
+	}
+	for _, token := range upstream.tokens() {
+		if token != "token-2" {
+			t.Fatalf("upstream tokens = %v, want only the pinned credential", upstream.tokens())
+		}
+	}
+
+	// A pin that names no Antigravity credential refuses without calling Google.
+	rt.cfg.Antigravity.Relay.Credential = "nobody@example.com"
+	before := len(upstream.snapshot())
+	if resp, body := rt.agy(t, relayRequest{path: "/agy/one/v1internal:loadCodeAssist", body: `{}`}); resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "PERMISSION_DENIED") {
+		t.Fatalf("unknown pin: %d %s", resp.StatusCode, body)
+	}
+	if len(upstream.snapshot()) != before {
+		t.Fatal("an unknown pin reached the upstream")
+	}
+}
+
+// --- Payload config ------------------------------------------------------------------
+
+func TestAntigravityRelayDoesNotApplyPayloadConfig(t *testing.T) {
+	upstream := newFakeCloudCode(t, nil)
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{configure: func(cfg *proxyconfig.Config) {
+		all := []proxyconfig.PayloadModelRule{{Name: "*"}}
+		cfg.Payload.Override = []proxyconfig.PayloadRule{{Models: all, Params: map[string]any{"request.generationConfig.temperature": 0.1}}}
+		cfg.Payload.Default = []proxyconfig.PayloadRule{{Models: all, Params: map[string]any{"request.generationConfig.topK": 5}}}
+		cfg.Payload.Filter = []proxyconfig.PayloadFilterRule{{Models: all, Params: []string{"request.tools"}}}
+	}})
+	body := `{"model":"` + relayModel + `","request":{"generationConfig":{"temperature":0.9},"tools":[{"functionDeclarations":[]}]}}`
+	for _, path := range []string{"/agy/one/v1internal:generateContent", "/agy/one/v1internal:streamGenerateContent?alt=sse"} {
+		if resp, got := rt.agy(t, relayRequest{path: path, body: body}); resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, resp.StatusCode, got)
+		}
+	}
+	for _, call := range upstream.snapshot() {
+		if call.Body != body {
+			t.Fatalf("upstream body = %s, want agy's unchanged", call.Body)
+		}
+	}
+}
+
+func TestAntigravityRelayRoutesAreAbsentWhileDisabled(t *testing.T) {
+	upstream := newFakeCloudCode(t, nil)
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{})
+	rt.cfg.Antigravity.Relay.Enabled = false
+	if resp, _ := rt.agy(t, relayRequest{path: "/agy/one/v1internal:loadCodeAssist", body: `{}`}); resp.StatusCode != http.StatusNotFound || len(upstream.snapshot()) != 0 {
+		t.Fatalf("disabled relay: %d, upstream calls %d", resp.StatusCode, len(upstream.snapshot()))
+	}
+}
