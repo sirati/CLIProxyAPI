@@ -664,10 +664,10 @@ const relayValidationRequiredBody = `{"error":{"code":403,"message":"Verify your
 
 func TestAntigravityRelayKeepsASuspendedSessionOnItsAccount(t *testing.T) {
 	for _, tc := range []struct {
-		name, body, reason, link, status string
+		name, body, reason, link, status, google string
 	}{
-		{"tos violation", relayTOSViolationBody, "TOS_VIOLATION", "https://support.google.com/appeal", "tos_violation"},
-		{"validation required", relayValidationRequiredBody, "VALIDATION_REQUIRED", "https://accounts.google.com/validate", "validation_required"},
+		{"tos violation", relayTOSViolationBody, "TOS_VIOLATION", "https://support.google.com/appeal", "tos_violation", "This service has been disabled in this account for violation of Terms of Service."},
+		{"validation required", relayValidationRequiredBody, "VALIDATION_REQUIRED", "https://accounts.google.com/validate", "validation_required", "Verify your account to continue."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
@@ -715,8 +715,11 @@ func TestAntigravityRelayKeepsASuspendedSessionOnItsAccount(t *testing.T) {
 				{method: http.MethodGet, path: "/agy/one/oauth2/v2/userinfo", userAgent: "Go-http-client/1.1"},
 			} {
 				resp, body := rt.agy(t, call)
+				// The refusal names the reason, Google's own message, the
+				// account and the appeal or validation link.
 				if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, `"PERMISSION_DENIED"`) ||
-					!strings.Contains(body, tc.reason) || !strings.Contains(body, tc.link) || !strings.Contains(body, "one@example.com") {
+					!strings.Contains(body, tc.reason) || !strings.Contains(body, tc.link) || !strings.Contains(body, "one@example.com") ||
+					!strings.Contains(body, tc.google) {
 					t.Fatalf("%s after the suspension: %d %s", call.path, resp.StatusCode, body)
 				}
 			}
