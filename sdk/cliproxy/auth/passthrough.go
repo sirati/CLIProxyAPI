@@ -146,6 +146,9 @@ func suspendedSessionMessage(auth *Auth) string {
 			b.WriteString(" Appeal at " + link + ".")
 		}
 	}
+	if message := authMetadataString(auth, terminalMessageMetadataKey); message != "" {
+		b.WriteString(" Google said: \"" + message + "\".")
+	}
 	b.WriteString(" The proxy does not move this session to another account; re-enable the credential in the proxy once the account is cleared.")
 	return b.String()
 }
