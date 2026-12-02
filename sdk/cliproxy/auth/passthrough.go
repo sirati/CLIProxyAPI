@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -30,9 +31,24 @@ import (
 //     model) stays on one credential and moves together on failover;
 //   - a terminal account error (TOS_VIOLATION, VALIDATION_REQUIRED) does not
 //     move the session: its binding stays on the suspended credential and its
-//     later calls are refused locally (refuseSuspendedPassthroughSession).
+//     later calls are refused locally (refuseSuspendedPassthroughSession);
+//   - a quota 429 (QUOTA_EXHAUSTED) fails the call over to another credential
+//     and moves the session, as often as quota runs out. For translated
+//     Antigravity requests the proxy stops the request on such a 429 and
+//     refuses a second move of a session, because it ties thought signatures
+//     to one account; the client keeps its own conversation state, so neither
+//     applies to its calls (isRelayedQuotaAnswer and the session-affinity
+//     selector's bound-credential branch).
 
 type passthroughContextKey struct{}
+
+// isRelayedQuotaAnswer reports whether err is the upstream answer of a
+// passthrough call, which fails over on a quota 429 instead of stopping the
+// request like a translated Antigravity request.
+func isRelayedQuotaAnswer(err error) bool {
+	var relayed cliproxyexecutor.UpstreamResponseError
+	return errors.As(err, &relayed) && statusCodeFromError(err) == http.StatusTooManyRequests
+}
 
 func withPassthrough(ctx context.Context, opts cliproxyexecutor.Options) context.Context {
 	if opts.Passthrough == nil {
