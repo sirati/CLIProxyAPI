@@ -352,7 +352,8 @@ type AntigravityRiskGuardsConfig struct {
 	// RESOURCE_EXHAUSTED (no ErrorInfo reason, RetryInfo, quota detail or
 	// Retry-After). The request makes one upstream attempt, never rotates to
 	// another credential, never retries the payload and cools nothing.
-	// Defaults to false (legacy soft-retry rotation).
+	// Defaults to false: upstream's handling, which also ends the request on
+	// the usual "(e.g. check quota)" wording but cools the credential.
 	StopOnFingerprint429 bool `yaml:"stop-on-fingerprint-429,omitempty" json:"stop-on-fingerprint-429,omitempty"`
 
 	// RefreshSuspendedCredentials keeps background OAuth token refresh running
