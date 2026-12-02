@@ -20,6 +20,7 @@ import (
 	"github.com/MoeForge/moego/regexp"
 	log "github.com/sirupsen/logrus"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -1972,6 +1973,16 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				}
 				break
 			}
+		}
+	}
+	if !cacheHit && opts.Passthrough != nil {
+		persistedAuthID := antigravityrelay.LookupSessionBinding(primaryID)
+		if persistedAuthID == "" {
+			persistedAuthID = antigravityrelay.LookupConversationBinding(opts.Passthrough.Body)
+		}
+		if persistedAuthID != "" {
+			cachedAuthID = persistedAuthID
+			cacheHit = true
 		}
 	}
 	if cacheHit {
