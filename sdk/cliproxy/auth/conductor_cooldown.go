@@ -4117,6 +4117,7 @@ func (m *Manager) updateSessionAffinity(result Result) {
 	if m == nil {
 		return
 	}
+	m.recordPassthroughSessionState(result)
 	m.mu.RLock()
 	sel := m.selector
 	selGen := m.selectorGeneration.Load()

@@ -13,18 +13,22 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 )
 
-// The relay reads quota from three Cloud Code responses as they pass through
-// to the Antigravity CLI. It never asks for them itself.
+// The relay reads quota and catalog metadata passively from Cloud Code and
+// AICode responses as they pass through to the Antigravity CLI. It never asks
+// for them itself.
 const (
 	MethodFetchAvailableModels     = "fetchAvailableModels"
 	MethodRetrieveUserQuotaSummary = "retrieveUserQuotaSummary"
 	MethodLoadCodeAssist           = "loadCodeAssist"
+	MethodFetchConfig              = "fetchConfig"
+	MethodFetchLicenses            = "fetchLicenses"
+	MethodFetchQuotaStatus         = "fetchQuotaStatus"
 )
 
 // QuotaMethod reports whether a successful response of method carries quota.
 func QuotaMethod(method string) bool {
 	switch method {
-	case MethodFetchAvailableModels, MethodRetrieveUserQuotaSummary, MethodLoadCodeAssist:
+	case MethodFetchAvailableModels, MethodRetrieveUserQuotaSummary, MethodLoadCodeAssist, MethodFetchLicenses, MethodFetchQuotaStatus:
 		return true
 	}
 	return false
@@ -183,6 +187,27 @@ func CaptureQuota(authID, method string, body []byte) bool {
 		credits := parseCredits(root)
 		credits.QueriedAt = &queriedAt
 		apply = func(s *QuotaSnapshot) { s.Credits = credits }
+	case MethodFetchLicenses:
+		credits := parseLicensesCredits(root)
+		if credits.Tier == nil && len(credits.AvailableCredits) == 0 {
+			return false
+		}
+		credits.QueriedAt = &queriedAt
+		apply = func(s *QuotaSnapshot) { s.Credits = credits }
+	case MethodFetchQuotaStatus:
+		groups := parseQuotaSummary(root)
+		items := parseModelQuota(root.Get("models"))
+		if len(groups) == 0 && len(items) == 0 {
+			return false
+		}
+		apply = func(s *QuotaSnapshot) {
+			if len(groups) > 0 {
+				s.Summary = SummaryQuota{QueriedAt: &queriedAt, Groups: groups}
+			}
+			if len(items) > 0 {
+				s.Models = ModelsQuota{QueriedAt: &queriedAt, Items: items}
+			}
+		}
 	default:
 		return false
 	}
@@ -201,6 +226,7 @@ func ResetQuotaForTest() {
 	quotaEntries = map[string]*quotaEntry{}
 	projectEntries = map[string]*projectEntry{}
 	quotaMu.Unlock()
+	ResetIsolationForTest()
 }
 
 // SetQuotaClockForTest replaces the clock behind queried_at; it returns a
@@ -322,6 +348,24 @@ func parseCredits(root ojson.Result) CreditsQuota {
 	return credits
 }
 
+// parseLicensesCredits reads tier and credit info from v1alpha:fetchLicenses.
+func parseLicensesCredits(root ojson.Result) CreditsQuota {
+	var credits CreditsQuota
+	for _, path := range []string{"userTier.id", "userTier", "tier.id", "tier", "paidTier.id", "currentTier.id", "licenses.0.tier", "licenses.0.id"} {
+		if tier := optionalString(root.Get(path)); tier != nil {
+			credits.Tier = tier
+			break
+		}
+	}
+	for _, path := range []string{"availableCredits", "paidTier.availableCredits", "credits"} {
+		if raw := rawValue(root.Get(path)); len(raw) > 0 {
+			credits.AvailableCredits = raw
+			break
+		}
+	}
+	return credits
+}
+
 func optionalString(v ojson.Result) *string {
 	if v.Type != ojson.String || strings.TrimSpace(v.Str) == "" {
 		return nil
@@ -426,6 +470,7 @@ func CaptureProject(authID string, body []byte) bool {
 	if project == "" {
 		return false
 	}
+	RecordProjectOwner(project, authID)
 	quotaMu.Lock()
 	defer quotaMu.Unlock()
 	entry := projectEntryLocked(authID)
@@ -438,9 +483,13 @@ func CaptureProject(authID string, body []byte) bool {
 }
 
 // CaptureResponse parses a copy of a successful relayed answer of method for
-// authID: quota from fetchAvailableModels, retrieveUserQuotaSummary and
-// loadCodeAssist, and the project from loadCodeAssist.
+// authID: quota from fetchAvailableModels, retrieveUserQuotaSummary,
+// loadCodeAssist, fetchLicenses and fetchQuotaStatus, catalog mappings from
+// fetchConfig and fetchAvailableModels, and the project from loadCodeAssist.
 func CaptureResponse(authID, method string, body []byte) {
+	if method == MethodFetchConfig || method == MethodFetchAvailableModels {
+		CaptureCatalog(method, body)
+	}
 	if !QuotaMethod(method) {
 		return
 	}

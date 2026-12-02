@@ -4,13 +4,23 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
+	"errors"
 	"io"
+	"net/http"
 	"strings"
 	"sync"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
+
+// ErrAntigravityRelayUnverifiedSignature is returned when a relayed generate
+// request still carries a thoughtSignature not owned by the target credential
+// after scrubbing.
+var ErrAntigravityRelayUnverifiedSignature = errors.New("Antigravity thought signature ownership could not be verified")
 
 // relayCopyLimit bounds the copy of a relayed response kept for parsing; a
 // larger response is passed through without being parsed.
@@ -141,4 +151,558 @@ func relayPayloadHasError(payload []byte) bool {
 	}
 	errorResult := ojson.GetBytesNoCopy(payload, "error")
 	return errorResult.Exists() && errorResult.Type != ojson.Null
+}
+
+// RecordRelayResponseThoughtSignatures records every non-sentinel thought
+// signature emitted in a relayed generateContent or streamGenerateContent
+// response under scope (persisted via the signature ownership cache).
+func RecordRelayResponseThoughtSignatures(ctx context.Context, scope string, body []byte, stream bool) {
+	scope = strings.TrimSpace(scope)
+	if scope == "" || len(body) == 0 {
+		return
+	}
+	if !stream {
+		RecordAntigravityResponseThoughtSignaturesForScope(ctx, scope, body)
+		return
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(body))
+	scanner.Buffer(make([]byte, 0, 64<<10), relayCopyLimit)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if !bytes.HasPrefix(line, []byte("data:")) {
+			continue
+		}
+		payload := bytes.TrimSpace(line[len("data:"):])
+		if len(payload) == 0 || !ojson.ValidBytes(payload) {
+			continue
+		}
+		RecordAntigravityResponseThoughtSignaturesForScope(ctx, scope, payload)
+	}
+}
+
+// AntigravityRelayPrepareParams configures credential isolation for one
+// relayed Cloud Code (v1internal) or AICode (v1alpha) request.
+type AntigravityRelayPrepareParams struct {
+	API                   string
+	Call                  string
+	AuthID                string
+	Scope                 string
+	TargetProject         string
+	Model                 string
+	CrossAccount          bool
+	Generate              bool
+	Header                http.Header
+	OmitUserProjectHeader bool
+}
+
+// PrepareAntigravityRelayRequest isolates a relayed request body and headers
+// to the target credential:
+//   - replaces or removes foreign personal Cloud Code project IDs and
+//     X-Goog-User-Project headers;
+//   - tracks ownership of conversation IDs (cascade_id, root_cascade_id,
+//     parent_cascade_id, trajectory_id, last_execution_id, request_id,
+//     requestId, sessionId, and X-Aicode-* headers) and deterministically
+//     remaps foreign IDs to credential-scoped UUIDv4 / FNV-1a values;
+//   - scrubs foreign or unverified thoughtSignatures (Claude- and Gemini-aware)
+//     and refuses to forward if any unowned signature remains.
+//
+// When no field needs changing (ordinary same-account turns), the original body
+// bytes are returned unchanged without re-serialization.
+func PrepareAntigravityRelayRequest(ctx context.Context, body []byte, params AntigravityRelayPrepareParams) ([]byte, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	targetProject := strings.TrimSpace(params.TargetProject)
+	authID := strings.TrimSpace(params.AuthID)
+	scope := strings.TrimSpace(params.Scope)
+	scopeHash := ""
+	if scope != "" {
+		scopeHash = kvstore.HashKeyPart(scope)
+	}
+	if targetProject != "" && authID != "" {
+		antigravityrelay.RecordProjectOwner(targetProject, authID)
+	}
+
+	sanitizeRelayProjectHeader(params.Header, authID, targetProject, params.CrossAccount, params.OmitUserProjectHeader)
+
+	if len(body) == 0 || !ojson.ValidBytes(body) {
+		if scopeHash != "" && params.Header != nil {
+			isolateRelayAICodeHeaders(params.Header, scopeHash, params.CrossAccount, "", "")
+		}
+		return body, false, nil
+	}
+
+	doc := ojson.NewDoc(body)
+	mutated := false
+
+	// Stage 1: Project isolation on Cloud Code requests.
+	if params.API == antigravityrelay.APICloudCode {
+		for _, field := range []string{"project", "cloudaicompanionProject"} {
+			sentRes := doc.Get(field)
+			if sentRes.Type != ojson.String {
+				continue
+			}
+			sent := strings.TrimSpace(sentRes.Str)
+			if sent == "" {
+				continue
+			}
+			if targetProject != "" {
+				if sent != targetProject {
+					if errSet := doc.Set(field, targetProject); errSet == nil {
+						mutated = true
+					}
+				}
+				continue
+			}
+			if antigravityrelay.IsSharedProject(sent) {
+				continue
+			}
+			owner := antigravityrelay.ProjectOwner(sent)
+			if (owner != "" && owner != authID) || params.CrossAccount {
+				if errDel := doc.Delete(field); errDel == nil {
+					mutated = true
+				}
+			} else if owner == "" && authID != "" {
+				antigravityrelay.RecordProjectOwner(sent, authID)
+			}
+		}
+	}
+
+	// Stage 2: Conversation, trajectory, execution, request and session ID isolation.
+	if scopeHash != "" {
+		if isolateRelayConversationIDsDoc(ctx, doc, params, scope, scopeHash) {
+			mutated = true
+		}
+	}
+
+	// Stage 3: Thought-signature scrubbing and hard ownership verification.
+	if params.Generate && scope != "" {
+		owned := AntigravityRequestSignaturesOwned(ctx, doc, scope)
+		if !owned || (params.CrossAccount && antigravityDocHasAnyThoughtSignature(doc)) {
+			ScrubForeignAntigravityThoughtSignaturesForScopeDoc(ctx, doc, scope, params.Model, params.CrossAccount)
+			mutated = true
+		}
+		if !AntigravityRequestSignaturesOwned(ctx, doc, scope) {
+			if ctx.Err() != nil {
+				return nil, false, ctx.Err()
+			}
+			return nil, false, ErrAntigravityRelayUnverifiedSignature
+		}
+	}
+
+	if !mutated {
+		return body, false, nil
+	}
+	return doc.Bytes(), true, nil
+}
+
+func sanitizeRelayProjectHeader(header http.Header, authID, targetProject string, crossAccount, omit bool) {
+	if header == nil {
+		return
+	}
+	if omit {
+		header.Del("X-Goog-User-Project")
+		return
+	}
+	hdrProj := strings.TrimSpace(header.Get("X-Goog-User-Project"))
+	if hdrProj == "" {
+		return
+	}
+	if targetProject != "" {
+		if hdrProj != targetProject {
+			header.Set("X-Goog-User-Project", targetProject)
+		}
+		return
+	}
+	if antigravityrelay.IsSharedProject(hdrProj) {
+		return
+	}
+	owner := antigravityrelay.ProjectOwner(hdrProj)
+	if (owner != "" && owner != authID) || crossAccount {
+		header.Del("X-Goog-User-Project")
+	} else if owner == "" && authID != "" {
+		antigravityrelay.RecordProjectOwner(hdrProj, authID)
+	}
+}
+
+func isolateRelayAICodeHeaders(header http.Header, scopeHash string, crossAccount bool, rawTraj, effTraj string) {
+	if header == nil || scopeHash == "" {
+		return
+	}
+	hdrTraj := strings.TrimSpace(header.Get("X-Aicode-Trajectory-Id"))
+	hdrReq := strings.TrimSpace(header.Get("X-Aicode-Request-Id"))
+	if hdrTraj == "" && hdrReq == "" {
+		return
+	}
+	resolvedTraj := effTraj
+	sourceTraj := rawTraj
+	if hdrTraj != "" {
+		sourceTraj = hdrTraj
+		if hdrTraj == rawTraj && effTraj != "" {
+			resolvedTraj = effTraj
+		} else {
+			owner := antigravityrelay.OwnerForID("trajectory", hdrTraj)
+			if (owner != "" && owner != scopeHash) || (owner == "" && crossAccount) {
+				resolvedTraj = antigravityrelay.RemapUUIDForScope(scopeHash, "trajectory", hdrTraj)
+			} else {
+				winner := antigravityrelay.ClaimIDOwner("trajectory", hdrTraj, scopeHash)
+				if winner != "" && winner != scopeHash {
+					resolvedTraj = antigravityrelay.RemapUUIDForScope(scopeHash, "trajectory", hdrTraj)
+				} else {
+					resolvedTraj = hdrTraj
+				}
+			}
+		}
+		if resolvedTraj != "" && resolvedTraj != hdrTraj {
+			header.Set("X-Aicode-Trajectory-Id", resolvedTraj)
+		}
+	}
+	if hdrReq != "" && sourceTraj != "" && resolvedTraj != "" && resolvedTraj != sourceTraj {
+		header.Set("X-Aicode-Request-Id", rewriteRelayTrajectoryRequestID(hdrReq, sourceTraj, resolvedTraj))
+	}
+}
+
+func rewriteRelayTrajectoryRequestID(rawReqID, rawTraj, effTraj string) string {
+	if rawReqID == "" || rawTraj == "" || effTraj == "" || rawTraj == effTraj {
+		return rawReqID
+	}
+	if strings.HasPrefix(rawReqID, rawTraj+"-") {
+		return effTraj + rawReqID[len(rawTraj):]
+	}
+	if rawReqID == rawTraj {
+		return effTraj
+	}
+	if strings.Contains(rawReqID, rawTraj) {
+		return strings.ReplaceAll(rawReqID, rawTraj, effTraj)
+	}
+	return effTraj + "-0"
+}
+
+func relayContentsHasModelTurn(contents ojson.Result) bool {
+	if !contents.IsArray() {
+		return false
+	}
+	found := false
+	contents.ForEach(func(_, turn ojson.Result) bool {
+		if strings.EqualFold(strings.TrimSpace(turn.Get("role").String()), "model") {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func antigravityDocHasAnyThoughtSignature(doc *ojson.Doc) bool {
+	if doc == nil {
+		return false
+	}
+	found := false
+	checkContent := func(content ojson.Result) bool {
+		if !content.IsObject() {
+			return true
+		}
+		content.ForEach(func(key, parts ojson.Result) bool {
+			if key.Str != "parts" || !parts.IsArray() {
+				return true
+			}
+			parts.ForEach(func(_, part ojson.Result) bool {
+				sigs, hasAnyKey, _ := collectAntigravityPartThoughtSignatures(part)
+				if hasAnyKey || len(sigs) > 0 {
+					found = true
+					return false
+				}
+				return true
+			})
+			return !found
+		})
+		return !found
+	}
+	checkField := func(key, value ojson.Result) bool {
+		switch key.Str {
+		case "contents":
+			if value.IsArray() {
+				value.ForEach(func(_, content ojson.Result) bool { return checkContent(content) })
+			}
+		case "systemInstruction", "system_instruction":
+			return checkContent(value)
+		}
+		return !found
+	}
+	doc.Get("@this").ForEach(func(key, value ojson.Result) bool {
+		if key.Str == "request" && value.IsObject() {
+			value.ForEach(checkField)
+			return !found
+		}
+		return checkField(key, value)
+	})
+	return found
+}
+
+func docTrimmedString(doc *ojson.Doc, path string) string {
+	res := doc.Get(path)
+	if res.Type != ojson.String {
+		return ""
+	}
+	return strings.Clone(strings.TrimSpace(res.Str))
+}
+
+func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params AntigravityRelayPrepareParams, scope, scopeHash string) bool {
+	labelsPath := "labels"
+	sessionIDPath := "sessionId"
+	contentsPath := "contents"
+	if doc.Get("request").IsObject() {
+		labelsPath = "request.labels"
+		sessionIDPath = "request.sessionId"
+		contentsPath = "request.contents"
+	}
+
+	rawCascade := docTrimmedString(doc, labelsPath+".cascade_id")
+	rawRoot := docTrimmedString(doc, labelsPath+".root_cascade_id")
+	rawParent := docTrimmedString(doc, labelsPath+".parent_cascade_id")
+	rawTrajectory := docTrimmedString(doc, labelsPath+".trajectory_id")
+	rawLastExec := docTrimmedString(doc, labelsPath+".last_execution_id")
+	rawLabelReqID := docTrimmedString(doc, labelsPath+".request_id")
+	rawSessionID := docTrimmedString(doc, sessionIDPath)
+	rawTopRequestID := docTrimmedString(doc, "requestId")
+
+	var reqIDParts []string
+	var reqIDCascade, reqIDTrajectory, reqIDCheckpointUID string
+	if rawTopRequestID != "" {
+		reqIDParts = strings.Split(rawTopRequestID, "/")
+		switch len(reqIDParts) {
+		case 5:
+			reqIDCascade = strings.TrimSpace(reqIDParts[1])
+			reqIDTrajectory = strings.TrimSpace(reqIDParts[3])
+		case 2:
+			reqIDCheckpointUID = strings.TrimSpace(reqIDParts[1])
+		}
+	}
+
+	hdrTrajectory := ""
+	if params.Header != nil {
+		hdrTrajectory = strings.TrimSpace(params.Header.Get("X-Aicode-Trajectory-Id"))
+	}
+
+	cascadeKey := rawCascade
+	if cascadeKey == "" {
+		cascadeKey = reqIDCascade
+	}
+	trajectoryKey := rawTrajectory
+	if trajectoryKey == "" {
+		trajectoryKey = reqIDTrajectory
+	}
+	if trajectoryKey == "" {
+		trajectoryKey = hdrTrajectory
+	}
+
+	if cascadeKey == "" && rawRoot == "" && rawParent == "" && trajectoryKey == "" && rawLastExec == "" && rawSessionID == "" && reqIDCheckpointUID == "" {
+		isolateRelayAICodeHeaders(params.Header, scopeHash, params.CrossAccount, "", "")
+		return false
+	}
+
+	// If a generate request arrives with pre-existing model history (for example
+	// a thread resumed after running directly against Google before cutover to
+	// the proxy) and none of its primary IDs have recorded provenance yet, mark
+	// them as external so no pooled account reuses another account's raw IDs.
+	if params.Generate {
+		primaryOwned := antigravityrelay.OwnerForID("cascade", cascadeKey) != "" ||
+			antigravityrelay.OwnerForID("trajectory", trajectoryKey) != "" ||
+			antigravityrelay.OwnerForID("session_id", rawSessionID) != ""
+		if !primaryOwned {
+			hasPriorHistory := relayContentsHasModelTurn(doc.Get(contentsPath)) ||
+				rawLastExec != "" ||
+				!AntigravityRequestSignaturesOwned(ctx, doc, scope)
+			if hasPriorHistory {
+				for _, pair := range [][2]string{
+					{"cascade", cascadeKey},
+					{"cascade", rawRoot},
+					{"cascade", rawParent},
+					{"trajectory", trajectoryKey},
+					{"exec", rawLastExec},
+					{"session_id", rawSessionID},
+					{"checkpoint", reqIDCheckpointUID},
+				} {
+					if pair[1] != "" {
+						antigravityrelay.ClaimIDOwner(pair[0], pair[1], antigravityrelay.ExternalIDOwnerSentinel)
+					}
+				}
+			}
+		}
+	}
+
+	hasForeignOwner := false
+	ownedBySelf := false
+	checkOwner := func(kind, id string, primary bool) {
+		if id == "" {
+			return
+		}
+		owner := antigravityrelay.OwnerForID(kind, id)
+		if owner == "" {
+			return
+		}
+		if owner != scopeHash {
+			hasForeignOwner = true
+		} else if primary {
+			ownedBySelf = true
+		}
+	}
+	checkOwner("cascade", cascadeKey, true)
+	checkOwner("cascade", rawRoot, false)
+	checkOwner("cascade", rawParent, false)
+	checkOwner("trajectory", trajectoryKey, true)
+	checkOwner("exec", rawLastExec, false)
+	checkOwner("session_id", rawSessionID, true)
+	checkOwner("checkpoint", reqIDCheckpointUID, false)
+
+	idConflict := hasForeignOwner || (params.CrossAccount && !ownedBySelf)
+
+	resolveUUID := func(kind, rawID string, avoid ...string) string {
+		if rawID == "" {
+			return ""
+		}
+		owner := antigravityrelay.OwnerForID(kind, rawID)
+		if owner != "" && owner != scopeHash {
+			return antigravityrelay.RemapUUIDForScope(scopeHash, kind, rawID, avoid...)
+		}
+		if owner == "" && (idConflict || params.CrossAccount) {
+			return antigravityrelay.RemapUUIDForScope(scopeHash, kind, rawID, avoid...)
+		}
+		winner := antigravityrelay.ClaimIDOwner(kind, rawID, scopeHash)
+		if winner != "" && winner != scopeHash {
+			return antigravityrelay.RemapUUIDForScope(scopeHash, kind, rawID, avoid...)
+		}
+		return rawID
+	}
+
+	effCascade := resolveUUID("cascade", cascadeKey)
+	effRoot := ""
+	if rawRoot != "" {
+		if rawRoot == cascadeKey && effCascade != "" {
+			effRoot = effCascade
+		} else {
+			effRoot = resolveUUID("cascade", rawRoot, effCascade)
+		}
+	}
+	effParent := ""
+	if rawParent != "" {
+		switch rawParent {
+		case cascadeKey:
+			effParent = effCascade
+		case rawRoot:
+			effParent = effRoot
+		default:
+			effParent = resolveUUID("cascade", rawParent, effCascade)
+		}
+	}
+	effTrajectory := resolveUUID("trajectory", trajectoryKey)
+	effLastExec := resolveUUID("exec", rawLastExec)
+	effCheckpointUID := resolveUUID("checkpoint", reqIDCheckpointUID)
+
+	mutated := false
+	setIfChanged := func(path, rawVal, effVal string) {
+		if rawVal != "" && effVal != "" && effVal != rawVal {
+			if errSet := doc.Set(path, effVal); errSet == nil {
+				mutated = true
+			}
+		}
+	}
+
+	setIfChanged(labelsPath+".cascade_id", rawCascade, effCascade)
+	setIfChanged(labelsPath+".root_cascade_id", rawRoot, effRoot)
+	setIfChanged(labelsPath+".parent_cascade_id", rawParent, effParent)
+	setIfChanged(labelsPath+".trajectory_id", rawTrajectory, effTrajectory)
+	setIfChanged(labelsPath+".last_execution_id", rawLastExec, effLastExec)
+	if rawLabelReqID != "" && trajectoryKey != "" && effTrajectory != "" && effTrajectory != trajectoryKey {
+		newLabelReqID := rewriteRelayTrajectoryRequestID(rawLabelReqID, trajectoryKey, effTrajectory)
+		if newLabelReqID != rawLabelReqID {
+			if errSet := doc.Set(labelsPath+".request_id", newLabelReqID); errSet == nil {
+				mutated = true
+			}
+		}
+	}
+
+	isolateRelayAICodeHeaders(params.Header, scopeHash, idConflict || params.CrossAccount, trajectoryKey, effTrajectory)
+
+	if rawTopRequestID != "" {
+		newTopRequestID := rawTopRequestID
+		switch len(reqIDParts) {
+		case 5:
+			newCID := reqIDCascade
+			if reqIDCascade != "" {
+				if reqIDCascade == cascadeKey && effCascade != "" {
+					newCID = effCascade
+				} else {
+					newCID = resolveUUID("cascade", reqIDCascade)
+				}
+			}
+			newTID := reqIDTrajectory
+			if reqIDTrajectory != "" {
+				if reqIDTrajectory == trajectoryKey && effTrajectory != "" {
+					newTID = effTrajectory
+				} else {
+					newTID = resolveUUID("trajectory", reqIDTrajectory)
+				}
+			}
+			if newCID != reqIDCascade || newTID != reqIDTrajectory {
+				rebuilt := append([]string(nil), reqIDParts...)
+				rebuilt[1] = newCID
+				rebuilt[3] = newTID
+				newTopRequestID = strings.Join(rebuilt, "/")
+			}
+		case 2:
+			if effCheckpointUID != "" && effCheckpointUID != reqIDCheckpointUID {
+				newTopRequestID = reqIDParts[0] + "/" + effCheckpointUID
+			}
+		default:
+			if cascadeKey != "" && effCascade != "" && effCascade != cascadeKey {
+				newTopRequestID = strings.ReplaceAll(newTopRequestID, cascadeKey, effCascade)
+			}
+			if trajectoryKey != "" && effTrajectory != "" && effTrajectory != trajectoryKey {
+				newTopRequestID = strings.ReplaceAll(newTopRequestID, trajectoryKey, effTrajectory)
+			}
+		}
+		if newTopRequestID != rawTopRequestID {
+			if errSet := doc.Set("requestId", newTopRequestID); errSet == nil {
+				mutated = true
+			}
+		}
+	}
+
+	if rawSessionID != "" {
+		effSessionID := rawSessionID
+		if effCascade != "" && effCascade != cascadeKey {
+			effSessionID = HashAntigravitySessionID([]byte(effCascade))
+			antigravityrelay.RecordIDRemap(scopeHash, "session_id", rawSessionID, effSessionID)
+			antigravityrelay.ClaimIDOwner("session_id", effSessionID, scopeHash)
+		} else if effCascade == "" {
+			remapSessionID := func() string {
+				mapped := antigravityrelay.LookupIDRemap(scopeHash, "session_id", rawSessionID)
+				if mapped == "" || mapped == rawSessionID {
+					mapped = ScopeAntigravitySessionIDForAuth(scope, rawSessionID)
+					antigravityrelay.RecordIDRemap(scopeHash, "session_id", rawSessionID, mapped)
+				}
+				antigravityrelay.ClaimIDOwner("session_id", mapped, scopeHash)
+				return mapped
+			}
+			owner := antigravityrelay.OwnerForID("session_id", rawSessionID)
+			if (owner != "" && owner != scopeHash) || (owner == "" && (idConflict || params.CrossAccount)) {
+				effSessionID = remapSessionID()
+			} else {
+				winner := antigravityrelay.ClaimIDOwner("session_id", rawSessionID, scopeHash)
+				if winner != "" && winner != scopeHash {
+					effSessionID = remapSessionID()
+				}
+			}
+		} else {
+			antigravityrelay.ClaimIDOwner("session_id", rawSessionID, scopeHash)
+		}
+		if effSessionID != "" && effSessionID != rawSessionID {
+			if errSet := doc.Set(sessionIDPath, effSessionID); errSet == nil {
+				mutated = true
+			}
+		}
+	}
+
+	return mutated
 }
