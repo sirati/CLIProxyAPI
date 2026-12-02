@@ -42,12 +42,26 @@ import (
 
 type passthroughContextKey struct{}
 
-// isRelayedQuotaAnswer reports whether err is the upstream answer of a
-// passthrough call, which fails over on a quota 429 instead of stopping the
-// request like a translated Antigravity request.
+// isRelayedQuotaAnswer reports whether err is a genuine quota 429 answer of a
+// passthrough call, which fails over to another credential instead of stopping
+// the request like a translated Antigravity request. Fingerprint-like bare 429s,
+// local limits, network quarantines and explicit request stops never fail over.
 func isRelayedQuotaAnswer(err error) bool {
 	var relayed cliproxyexecutor.UpstreamResponseError
-	return errors.As(err, &relayed) && statusCodeFromError(err) == http.StatusTooManyRequests
+	if !errors.As(err, &relayed) || statusCodeFromError(err) != http.StatusTooManyRequests {
+		return false
+	}
+	if IsRequestStopError(err) {
+		return false
+	}
+	var classified interface{ RiskClass() string }
+	if errors.As(err, &classified) {
+		switch classified.RiskClass() {
+		case "fingerprint_429", "local_limit", "network_quarantine", "network_location":
+			return false
+		}
+	}
+	return true
 }
 
 func withPassthrough(ctx context.Context, opts cliproxyexecutor.Options) context.Context {
@@ -109,28 +123,87 @@ func (e *passthroughSuspendedSessionError) ErrorCode() string {
 	return "session_credential_suspended"
 }
 
+// passthroughSessionKey returns the bounded explicit session identity of a
+// passthrough request, or "".
+func passthroughSessionKey(opts cliproxyexecutor.Options) string {
+	primaryID, _, _ := extractExplicitSessionIDsWithAliases(opts.Headers, nil, nil)
+	if primaryID == "" {
+		return ""
+	}
+	return cliproxysession.BoundSessionIdentity(primaryID)
+}
+
+// recordPassthroughSessionState persists active passthrough session bindings
+// and terminal-ban tombstones in KV so proxy restarts and restarted agy
+// processes keep active sessions sticky and never move a suspended session or
+// conversation onto a healthy account.
+func (m *Manager) recordPassthroughSessionState(res Result) {
+	if res.Options.Passthrough == nil || strings.TrimSpace(res.AuthID) == "" {
+		return
+	}
+	sessionKey := passthroughSessionKey(res.Options)
+	if res.Success {
+		if sessionKey != "" {
+			antigravityrelay.RecordSessionBinding(sessionKey, res.AuthID)
+		}
+		antigravityrelay.RecordConversationBinding(res.Options.Passthrough.Body, res.AuthID)
+		return
+	}
+	if keepsPassthroughBinding(res) {
+		if sessionKey != "" {
+			antigravityrelay.RecordSessionBinding(sessionKey, res.AuthID)
+		}
+		antigravityrelay.RecordSuspendedSession(sessionKey, res.Options.Passthrough.Body, res.AuthID)
+	}
+}
+
 // refuseSuspendedPassthroughSession returns a passthroughSuspendedSessionError
-// when the credential of this passthrough request's session, or its pinned
-// credential, is terminally suspended. Other requests are never refused here.
+// when the credential of this passthrough request's session, its pinned
+// credential, or a persisted ban tombstone for its session or conversation IDs
+// is terminally suspended. Other requests are never refused here.
 func (m *Manager) refuseSuspendedPassthroughSession(ctx context.Context, providers []string, opts cliproxyexecutor.Options) error {
 	if m == nil || !isPassthroughRequest(ctx) {
 		return nil
 	}
-	authID := pinnedAuthIDFromMetadata(opts.Metadata)
-	if authID == "" {
-		affinity, ok := m.Selector().(*SessionAffinitySelector)
-		if !ok || affinity == nil {
-			return nil
+	candidates := make([]string, 0, 4)
+	addCandidate := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || slices.Contains(candidates, id) {
+			return
 		}
-		if authID, ok = affinity.passthroughBoundAuth(providers, opts); !ok {
-			return nil
+		candidates = append(candidates, id)
+	}
+	if pinned := pinnedAuthIDFromMetadata(opts.Metadata); pinned != "" {
+		addCandidate(pinned)
+	} else {
+		if affinity, ok := m.Selector().(*SessionAffinitySelector); ok && affinity != nil {
+			if boundID, found := affinity.passthroughBoundAuth(providers, opts); found {
+				addCandidate(boundID)
+			}
+		}
+		sessionKey := passthroughSessionKey(opts)
+		if sessionKey != "" {
+			addCandidate(antigravityrelay.LookupSessionBinding(sessionKey))
+		}
+		var body []byte
+		if opts.Passthrough != nil {
+			body = opts.Passthrough.Body
+		}
+		for _, tombstoned := range antigravityrelay.LookupSuspendedAuths(sessionKey, body) {
+			addCandidate(tombstoned)
 		}
 	}
+	if len(candidates) == 0 {
+		return nil
+	}
 	m.mu.RLock()
-	auth := m.auths[authID]
 	message := ""
-	if auth != nil && hasTerminalAccountSuspension(auth) {
-		message = suspendedSessionMessage(auth)
+	for _, authID := range candidates {
+		auth := m.auths[authID]
+		if auth != nil && hasTerminalAccountSuspension(auth) {
+			message = suspendedSessionMessage(auth)
+			break
+		}
 	}
 	m.mu.RUnlock()
 	if message == "" {
