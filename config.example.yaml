@@ -1389,6 +1389,58 @@ oauth:
       # skip-refresh-on-tos-violation: false # optional: when true, skip periodic background OAuth /token refresh for Antigravity
                                              # credentials suspended with 403 TOS_VIOLATION to avoid flagged accounts refreshing over shared proxy IPs
                                              # (default false preserves self-healing refresh; explicit manual force-refresh still works)
+                                             # In this fork risk-guards.refresh-suspended-credentials (below) already skips that refresh by
+                                             # default, so this key only matters once refresh-suspended-credentials is true.
+      # Credential risk guards (all optional; every guard below defaults off).
+      # A terminal 403 (TOS_VIOLATION or VALIDATION_REQUIRED) always disables only the affected
+      # credential, persists the reason, appeal/validation link and upstream trace in its auth file,
+      # and stops all its background traffic (credits/loadCodeAssist, model probes, onboarding).
+      # Healthy sibling credentials are never swept unless tos-pause-window or network-breaker says so.
+      # risk-guards:
+      #   # Stop a request after a detail-free 429 RESOURCE_EXHAUSTED (no ErrorInfo reason, RetryInfo,
+      #   # quota detail or Retry-After). The request makes exactly one upstream attempt, never rotates
+      #   # to another credential, never retries the payload and cools nothing. Genuine quota 429s keep
+      #   # the normal Retry-After cooldown; upstream then ends the request and the next one goes to
+      #   # another credential. Default false: upstream handling, which also ends the request on the
+      #   # usual "(e.g. check quota)" wording but cools the credential.
+      #   stop-on-fingerprint-429: true
+      #   # Keep background OAuth token refresh running for credentials disabled by a terminal 403.
+      #   # Default false: a suspended credential makes no background calls at all until an operator
+      #   # re-enables it. Google keeps accepting token refreshes after a service-scoped suspension
+      #   # (#7296), so refreshing only keeps a flagged account talking to Google from your IP every
+      #   # hour. Set true for upstream's self-healing refresh; skip-refresh-on-tos-violation then
+      #   # still skips TOS_VIOLATION credentials.
+      #   refresh-suspended-credentials: false
+      #   # Cap Antigravity upstream attempts for one client request across credentials and retry
+      #   # rounds (0 = unlimited). The refused attempt makes no upstream call. Upstream's same-credential
+      #   # micro-retries of transient TPU errors and continuation legs belong to the attempt they follow.
+      #   max-attempts-per-request: 2
+      #   # Per-credential admission limits, checked before each upstream attempt. A saturated
+      #   # credential is skipped without cooldown and without an upstream call; when every
+      #   # credential is saturated the request gets a local 429 with Retry-After.
+      #   limits:
+      #     max-concurrent: 2           # in-flight requests per credential
+      #     requests-per-10s: 5
+      #     requests-per-minute: 20
+      #     requests-per-hour: 600
+      #     input-tokens-per-minute: 0  # estimated as final payload bytes / 4
+      #   # Stricter limits for credentials younger than max-age, dated by the first_seen_at
+      #   # field that new logins write into the auth file. Credentials without it count as old.
+      #   warmup:
+      #     max-age: "72h"
+      #     limits:
+      #       max-concurrent: 1
+      #       requests-per-minute: 5
+      #       requests-per-hour: 60
+      #   # Quarantine every credential sharing the same proxy identity (proxy scheme, user and host;
+      #   # all direct credentials share one identity) after a terminal 403 or repeated
+      #   # fingerprint-like 429s. Quarantined credentials are refused locally (HTTP 503) and logged;
+      #   # the v8 credential listing shows the quarantine under risk.network_quarantine.
+      #   network-breaker:
+      #     enabled: false
+      #     quarantine: "30m"
+      #     fingerprint-429-threshold: 3
+      #     window: "10m"
       # Use credits as a last resort after free-tier Claude quota is exhausted.
       antigravity-credits: true
 
