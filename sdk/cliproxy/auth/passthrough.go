@@ -1,0 +1,300 @@
+package auth
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+)
+
+// A passthrough request (Options.Passthrough) is a raw client request that the
+// selected executor forwards unchanged. It runs through Execute or
+// ExecuteStream like any other request: credential selection with the
+// configured strategy and weights, session affinity, cooldowns and
+// MarkResult, retry rounds and failover, the outage gate, refresh after a
+// 401, and usage records. The differences are few and all follow from the
+// client speaking the upstream protocol itself:
+//
+//   - the requested model is not checked against the model registry, because
+//     the client, not the proxy's catalog, decides which models exist;
+//   - model aliases, model pools and the credits fallback, which would change
+//     the request, do not apply;
+//   - the session-affinity binding is kept per session, not per session and
+//     model, so every call of one client session (including calls that name no
+//     model) stays on one credential and moves together on failover;
+//   - a terminal account error (TOS_VIOLATION, VALIDATION_REQUIRED) does not
+//     move the session: its binding stays on the suspended credential and its
+//     later calls are refused locally (refuseSuspendedPassthroughSession);
+//   - a quota 429 (QUOTA_EXHAUSTED) fails the call over to another credential
+//     and moves the session, as often as quota runs out. For translated
+//     Antigravity requests the proxy stops the request on such a 429 and
+//     refuses a second move of a session, because it ties thought signatures
+//     to one account; the client keeps its own conversation state, so neither
+//     applies to its calls (isRelayedQuotaAnswer and the session-affinity
+//     selector's bound-credential branch).
+
+type passthroughContextKey struct{}
+
+// isRelayedQuotaAnswer reports whether err is the upstream answer of a
+// passthrough call, which fails over on a quota 429 instead of stopping the
+// request like a translated Antigravity request.
+func isRelayedQuotaAnswer(err error) bool {
+	var relayed cliproxyexecutor.UpstreamResponseError
+	return errors.As(err, &relayed) && statusCodeFromError(err) == http.StatusTooManyRequests
+}
+
+func withPassthrough(ctx context.Context, opts cliproxyexecutor.Options) context.Context {
+	if opts.Passthrough == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, passthroughContextKey{}, true)
+}
+
+// isPassthroughRequest reports whether ctx belongs to a passthrough request.
+func isPassthroughRequest(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	passthrough, _ := ctx.Value(passthroughContextKey{}).(bool)
+	return passthrough
+}
+
+// authServesRouteModel is authSupportsRouteModel for a request: a passthrough
+// request may name any model, so every credential of the provider serves it.
+func (m *Manager) authServesRouteModel(ctx context.Context, registryRef *registry.ModelRegistry, auth *Auth, routeModel string) bool {
+	if isPassthroughRequest(ctx) {
+		return true
+	}
+	return m.authSupportsRouteModel(registryRef, auth, routeModel)
+}
+
+// passthroughExecutionModels is the single execution model of a passthrough
+// attempt: the routed model as the client named it, without aliases or pools.
+func passthroughExecutionModels(routeModel string) ([]string, bool, OAuthModelAliasResult) {
+	return []string{routeModel}, false, OAuthModelAliasResult{}
+}
+
+// sessionAffinityModelKey is the model part of a session-affinity binding
+// key. A passthrough session binds once for all of its calls, whatever model
+// they name; availability still honors model-level cooldowns of the model.
+func sessionAffinityModelKey(model string, opts cliproxyexecutor.Options) string {
+	if opts.Passthrough != nil {
+		return ""
+	}
+	return canonicalModelKey(model)
+}
+
+// passthroughSuspendedSessionError refuses a call of a passthrough session
+// whose credential a terminal account error (TOS_VIOLATION or
+// VALIDATION_REQUIRED) disabled. Moving the session to another account would
+// spread the traffic pattern that got the first one suspended across the pool
+// (issue #7768), so the session stays bound to its credential and its calls
+// stop here, without an upstream call, until an operator re-enables the
+// credential or the binding lapses.
+type passthroughSuspendedSessionError struct{ message string }
+
+func (e *passthroughSuspendedSessionError) Error() string            { return e.message }
+func (e *passthroughSuspendedSessionError) StatusCode() int          { return http.StatusForbidden }
+func (e *passthroughSuspendedSessionError) IsRequestStop() bool      { return true }
+func (e *passthroughSuspendedSessionError) IsRequestScoped() bool    { return true }
+func (e *passthroughSuspendedSessionError) IsCredentialScoped() bool { return false }
+func (e *passthroughSuspendedSessionError) ErrorCode() string {
+	return "session_credential_suspended"
+}
+
+// refuseSuspendedPassthroughSession returns a passthroughSuspendedSessionError
+// when the credential of this passthrough request's session, or its pinned
+// credential, is terminally suspended. Other requests are never refused here.
+func (m *Manager) refuseSuspendedPassthroughSession(ctx context.Context, providers []string, opts cliproxyexecutor.Options) error {
+	if m == nil || !isPassthroughRequest(ctx) {
+		return nil
+	}
+	authID := pinnedAuthIDFromMetadata(opts.Metadata)
+	if authID == "" {
+		affinity, ok := m.Selector().(*SessionAffinitySelector)
+		if !ok || affinity == nil {
+			return nil
+		}
+		if authID, ok = affinity.passthroughBoundAuth(providers, opts); !ok {
+			return nil
+		}
+	}
+	m.mu.RLock()
+	auth := m.auths[authID]
+	message := ""
+	if auth != nil && hasTerminalAccountSuspension(auth) {
+		message = suspendedSessionMessage(auth)
+	}
+	m.mu.RUnlock()
+	if message == "" {
+		return nil
+	}
+	return &passthroughSuspendedSessionError{message: message}
+}
+
+// suspendedSessionMessage tells the client why its account no longer serves
+// it: the reason Google gave and the appeal or validation link it sent.
+func suspendedSessionMessage(auth *Auth) string {
+	account := "this session's Antigravity account"
+	if email := authMetadataString(auth, "email"); email != "" {
+		account += " " + email
+	}
+	reason := strings.ToLower(authMetadataString(auth, TerminalReasonMetadataKey))
+	if reason == "" {
+		reason = strings.ToLower(strings.TrimSpace(auth.StatusMessage))
+	}
+	var b strings.Builder
+	if reason == "validation_required" {
+		b.WriteString("Google requires validation of " + account + ": VALIDATION_REQUIRED.")
+		if link := authMetadataString(auth, "validation_url"); link != "" {
+			b.WriteString(" Validate the account at " + link + ".")
+		}
+	} else {
+		b.WriteString("Google suspended " + account + ": TOS_VIOLATION.")
+		if link := authMetadataString(auth, antigravityTOSAppealURLMetaKey); link != "" {
+			b.WriteString(" Appeal at " + link + ".")
+		}
+	}
+	if message := authMetadataString(auth, terminalMessageMetadataKey); message != "" {
+		b.WriteString(" Google said: \"" + message + "\".")
+	}
+	b.WriteString(" The proxy does not move this session to another account; re-enable the credential in the proxy once the account is cleared.")
+	return b.String()
+}
+
+// passthroughBoundAuth returns the credential the session of a passthrough
+// request is bound to and refreshes the binding, so a refused session keeps
+// its binding while it is in use. Passthrough bindings carry no model.
+func (s *SessionAffinitySelector) passthroughBoundAuth(providers []string, opts cliproxyexecutor.Options) (string, bool) {
+	if s == nil || s.cache == nil {
+		return "", false
+	}
+	primaryID, _, _ := extractExplicitSessionIDsWithAliases(opts.Headers, nil, nil)
+	if primaryID == "" {
+		return "", false
+	}
+	primaryID = cliproxysession.BoundSessionIdentity(primaryID)
+	for _, provider := range append([]string{"mixed"}, providers...) {
+		if authID, ok := s.cache.GetAndRefresh(provider + "::" + primaryID + "::"); ok && authID != "" {
+			return authID, true
+		}
+	}
+	return "", false
+}
+
+// keepsPassthroughBinding reports whether a failed passthrough result leaves
+// its session bound to the credential: a terminal account error does, so the
+// session's next calls are refused instead of moving to another account.
+func keepsPassthroughBinding(res Result) bool {
+	return res.Options.Passthrough != nil && !res.Success && isTerminalAccountResultError(res.Error)
+}
+
+const antigravityRelayProvider = "antigravity"
+
+// antigravityRelayOnlyError refuses a request that is not from the Antigravity
+// relay but would need an Antigravity credential while the relay reserves them
+// for the official Antigravity CLI. It stops the request: no rotation,
+// cooldown or retry.
+type antigravityRelayOnlyError struct{ message string }
+
+func (e *antigravityRelayOnlyError) Error() string            { return e.message }
+func (e *antigravityRelayOnlyError) StatusCode() int          { return http.StatusForbidden }
+func (e *antigravityRelayOnlyError) IsRequestStop() bool      { return true }
+func (e *antigravityRelayOnlyError) IsRequestScoped() bool    { return true }
+func (e *antigravityRelayOnlyError) ErrorCode() string        { return "antigravity_relay_only" }
+func (e *antigravityRelayOnlyError) IsCredentialScoped() bool { return false }
+
+func newAntigravityRelayOnlyError() error {
+	return &antigravityRelayOnlyError{message: antigravityrelay.CurrentRejectMessage()}
+}
+
+// withoutRelayReservedProviders drops Antigravity from the providers of a
+// request that is not a relay passthrough while the relay reserves Antigravity
+// credentials for the official CLI. A model that another provider also serves
+// keeps that provider; one that only Antigravity serves fails at once.
+func withoutRelayReservedProviders(providers []string, opts cliproxyexecutor.Options) ([]string, error) {
+	if opts.Passthrough != nil || !antigravityrelay.BlocksOtherClients() || !slices.Contains(providers, antigravityRelayProvider) {
+		return providers, nil
+	}
+	filtered := slices.DeleteFunc(slices.Clone(providers), func(p string) bool { return p == antigravityRelayProvider })
+	if len(filtered) == 0 {
+		return nil, newAntigravityRelayOnlyError()
+	}
+	return filtered, nil
+}
+
+// passthroughProviders applies the relay reservation to the providers of a
+// request and refuses a passthrough request where it cannot run: Home
+// dispatch selects remotely and has no passthrough contract.
+func (m *Manager) passthroughProviders(providers []string, opts cliproxyexecutor.Options) ([]string, error) {
+	if opts.Passthrough != nil && m.HomeEnabled() {
+		return nil, &Error{Code: "not_supported", Message: "passthrough requests need local credential selection; Home dispatch is enabled", HTTPStatus: http.StatusServiceUnavailable}
+	}
+	return withoutRelayReservedProviders(providers, opts)
+}
+
+// antigravityReservedForRelay reports whether a direct HTTP request on auth
+// (management API calls, plugins) must be refused: while the relay is on, only
+// the official Antigravity CLI calls Google with Antigravity credentials.
+func antigravityReservedForRelay(auth *Auth) bool {
+	return auth != nil && antigravityrelay.Enabled() && strings.EqualFold(strings.TrimSpace(auth.Provider), antigravityRelayProvider)
+}
+
+// antigravityRelayOwnsRefresh reports whether the proactive refresh loop must
+// leave auth alone: while the relay is on, Antigravity tokens are refreshed
+// only on demand, when a relayed call needs one.
+func antigravityRelayOwnsRefresh(auth *Auth) bool {
+	return antigravityReservedForRelay(auth)
+}
+
+// RescheduleAutoRefresh re-evaluates the refresh schedule of every
+// credential, for example after the relay was switched on or off.
+func (m *Manager) RescheduleAutoRefresh() {
+	if m == nil {
+		return
+	}
+	m.mu.RLock()
+	ids := make([]string, 0, len(m.auths))
+	for id := range m.auths {
+		ids = append(ids, id)
+	}
+	m.mu.RUnlock()
+	for _, id := range ids {
+		m.queueRefreshReschedule(id)
+	}
+}
+
+// SessionAffinityBinding is one live session-affinity binding.
+type SessionAffinityBinding struct {
+	// SessionID is the bound session identity, for example
+	// "header:agy-relay:<scope>:<instance>".
+	SessionID string
+	// AuthID is the credential the session is bound to.
+	AuthID string
+	// LastUsedAt is when the binding was last selected or refreshed by a
+	// successful result.
+	LastUsedAt time.Time
+	// ExpiresAt is when the binding lapses unless it is used again.
+	ExpiresAt time.Time
+}
+
+// SessionAffinityBindings lists the live bindings whose session identity
+// starts with prefix, one per session (its newest binding). It returns nil
+// when session affinity is off.
+func (m *Manager) SessionAffinityBindings(prefix string) []SessionAffinityBinding {
+	if m == nil {
+		return nil
+	}
+	affinity, ok := m.Selector().(*SessionAffinitySelector)
+	if !ok || affinity == nil || affinity.cache == nil {
+		return nil
+	}
+	return affinity.cache.liveBindings(prefix)
+}

@@ -1852,7 +1852,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	}
 	fallbackAuths := highestPriorityAuths(available)
 
-	modelKey := canonicalModelKey(model)
+	modelKey := sessionAffinityModelKey(model, opts)
 	callerScope := sessionMetadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
 	canonicalID := primaryID
 	cacheKey := sessionAffinityCacheKey(provider, primaryID, modelKey, callerScope)
@@ -1993,7 +1993,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				return s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
 			}
 		}
-		if s.rebindNeverForModel(model) || (isAG && cachedCrossAccount && !aliasAffinityOnly) {
+		if s.rebindNeverForModel(model) || (isAG && cachedCrossAccount && !aliasAffinityOnly && opts.Passthrough == nil) {
 			bind(cachedAuthID, false, cachedCrossAccount)
 			errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, cachedAuthID, now)
 			entry.Infof("session-affinity: cache hit but bound auth unavailable, refusing failover | session=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, errBound.Code, provider, model)
@@ -3315,6 +3315,12 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 	nsModel := canonicalModelKey(res.Model)
 	if raw, ok := res.Options.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey].(string); ok && raw != "" {
 		nsModel = canonicalModelKey(raw)
+	}
+	if res.Options.Passthrough != nil {
+		nsModel = ""
+	}
+	if keepsPassthroughBinding(res) {
+		return
 	}
 
 	if res.Error != nil && shouldSkipCredentialCooldown(res.Error) {
