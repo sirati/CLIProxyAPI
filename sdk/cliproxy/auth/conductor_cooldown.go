@@ -178,7 +178,8 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 		m.homeSessionAliases.clear()
 	}
 	m.runtimeConfig.Store(cfg)
-	if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) {
+	if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) ||
+		refreshSuspendedCredentialsEnabled(previousCfg) != refreshSuspendedCredentialsEnabled(cfg) {
 		m.rescheduleAntigravityRefreshLoop()
 	}
 	clearedCooldowns := m.clearDisabledCooldownStates(cfg)
@@ -1969,14 +1970,14 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 						}
 						state.NextRetryAfter = next
 						state.Unavailable = !next.IsZero()
-					} else if isTOSViolationResultError(result.Error) {
-						// Terminal TOS suspension: keep the model state blocked
-						// without a retry deadline; the auth-level terminal state
-						// is finalized below.
+					} else if isTerminalAccountResultError(result.Error) {
+						// Terminal account state (TOS suspension or validation
+						// challenge): keep the model state blocked without a retry
+						// deadline; the auth-level terminal state is finalized below.
 						state.NextRetryAfter = time.Time{}
 						state.Unavailable = true
 						state.Status = StatusDisabled
-						state.StatusMessage = "tos_violation"
+						state.StatusMessage = terminalAccountStatusMessage(result.Error)
 					} else {
 						switch statusCode {
 						case 401, 402, 403:
@@ -2155,7 +2156,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 						}
 					}
 
-					if disableCooling && !isTOSViolationResultError(result.Error) && state.NextRetryAfter.IsZero() && state.Quota.NextRecoverAt.IsZero() {
+					if disableCooling && !isTerminalAccountResultError(result.Error) && state.NextRetryAfter.IsZero() && state.Quota.NextRecoverAt.IsZero() {
 						state.Unavailable = false
 						state.Quota.Exceeded = false
 					}
@@ -2283,7 +2284,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 							}
 						}
 					}
-					if result.CredentialScope && !disableCooling && !appliedCredQuotaWrap && !isTOSViolationResultError(result.Error) && !wasTerminalUnauthorized && ownModelNonQuotaDeadline.After(now) {
+					if result.CredentialScope && !disableCooling && !appliedCredQuotaWrap && !isTerminalAccountResultError(result.Error) && !wasTerminalUnauthorized && ownModelNonQuotaDeadline.After(now) {
 						if ownModelNonQuotaDeadline.After(auth.credentialRetryAfter) {
 							auth.credentialRetryAfter = ownModelNonQuotaDeadline
 						}
@@ -2306,8 +2307,8 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 						}
 						auth.cooldownRecordedSeq = cooldownSeq
 					}
-					if isTOSViolationResultError(result.Error) {
-						auth.StatusMessage = "tos_violation"
+					if isTerminalAccountResultError(result.Error) {
+						auth.StatusMessage = terminalAccountStatusMessage(result.Error)
 						auth.Status = StatusDisabled
 						auth.Disabled = true
 						auth.Unavailable = true
@@ -2413,7 +2414,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 								}
 							}
 						}
-						if isolatedModelAgg && !isCloudflareChallengeResultError(result.Error) && !isTOSViolationResultError(result.Error) {
+						if isolatedModelAgg && !isCloudflareChallengeResultError(result.Error) && !isTerminalAccountResultError(result.Error) {
 							savedModelAggQuota.Signals = mergeQuotaObservation(auth.Quota, savedModelAggQuota).Signals
 							applyCooldownFields(&auth.Quota, savedModelAggQuota)
 							updateAggregatedAvailability(auth, now)
@@ -4293,6 +4294,10 @@ func skipAntigravityTOSRefreshEnabled(cfg *internalconfig.Config) bool {
 	return cfg != nil && cfg.Antigravity.SkipRefreshOnTOSViolation
 }
 
+func refreshSuspendedCredentialsEnabled(cfg *internalconfig.Config) bool {
+	return cfg != nil && cfg.Antigravity.RiskGuards.RefreshSuspendedCredentials
+}
+
 func (m *Manager) skipAntigravityTOSRefresh() bool {
 	if m == nil {
 		return false
@@ -4430,7 +4435,29 @@ func hasAntigravityTOSViolation(auth *Auth) bool {
 	return false
 }
 
+// isTerminalAccountResultError reports a terminal account state that must
+// durably disable the credential: a TOS_VIOLATION suspension or an executor-
+// classified VALIDATION_REQUIRED challenge (error code validation_required).
+// Neither clears by waiting, refreshing or probing; only an operator re-enable
+// (after an appeal or account validation) restores the credential. Both must
+// arrive as HTTP 403, like isTOSViolationResultError requires.
+func isTerminalAccountResultError(err *Error) bool {
+	if isTOSViolationResultError(err) {
+		return true
+	}
+	return err != nil && statusCodeFromResult(err) == http.StatusForbidden &&
+		strings.EqualFold(strings.TrimSpace(err.Code), "validation_required")
+}
+
+// shouldSkipAntigravityTOSRefresh reports whether background OAuth refresh
+// must skip auth. A terminally suspended credential (TOS or
+// VALIDATION_REQUIRED) is skipped unless risk-guards.refresh-suspended-credentials
+// is set; upstream's skip-refresh-on-tos-violation additionally skips TOS
+// credentials when the risk guard lets them refresh.
 func (m *Manager) shouldSkipAntigravityTOSRefresh(auth *Auth) bool {
+	if m.skipBackgroundRefreshForTerminalSuspension(auth) {
+		return true
+	}
 	if !m.skipAntigravityTOSRefresh() {
 		return false
 	}
@@ -4459,9 +4486,27 @@ func (m *Manager) rescheduleAntigravityRefreshLoop() {
 	}
 }
 
-// persistTOSViolationMetadata persists an explicit disabled_reason=TOS_VIOLATION
-// marker on the credential record so process restarts preserve TOS state even
-// when Google omits appeal_url metadata, and copies any appeal metadata from err.
+// terminalAccountStatusMessage is the credential status message for a
+// terminal account error.
+func terminalAccountStatusMessage(err *Error) string {
+	if err != nil && strings.EqualFold(strings.TrimSpace(err.Code), "validation_required") {
+		return "validation_required"
+	}
+	return "tos_violation"
+}
+
+// TerminalReasonMetadataKey is the credential metadata key that records why a
+// credential was durably disabled by a terminal account error.
+const TerminalReasonMetadataKey = "terminal_reason"
+
+// terminalAtMetadataKey records when the terminal account error disabled the credential.
+const terminalAtMetadataKey = "terminal_at"
+
+// persistTOSViolationMetadata persists the terminal account state on the
+// credential record so process restarts preserve it even when Google omits
+// appeal_url metadata: disabled_reason=TOS_VIOLATION for a TOS suspension,
+// terminal_reason and terminal_at for every terminal account error, and the
+// appeal or validation link and upstream trace carried on err.
 func persistTOSViolationMetadata(auth *Auth, err *Error) {
 	if auth == nil {
 		return
@@ -4469,7 +4514,15 @@ func persistTOSViolationMetadata(auth *Auth, err *Error) {
 	if auth.Metadata == nil {
 		auth.Metadata = make(map[string]any)
 	}
-	auth.Metadata[antigravityTOSDisabledReasonKey] = antigravityTOSDisabledReason
+	if terminalAccountStatusMessage(err) == "tos_violation" {
+		auth.Metadata[antigravityTOSDisabledReasonKey] = antigravityTOSDisabledReason
+	}
+	if isTerminalAccountResultError(err) {
+		auth.Metadata[TerminalReasonMetadataKey] = terminalAccountStatusMessage(err)
+		if _, exists := auth.Metadata[terminalAtMetadataKey]; !exists {
+			auth.Metadata[terminalAtMetadataKey] = time.Now().UTC().Format(time.RFC3339)
+		}
+	}
 	if err == nil || len(err.Metadata) == 0 {
 		return
 	}
@@ -4478,6 +4531,49 @@ func persistTOSViolationMetadata(auth *Auth, err *Error) {
 			auth.Metadata[key] = trimmed
 		}
 	}
+}
+
+// hasTerminalAccountSuspension reports a credential that a terminal account
+// error disabled and that no operator re-enabled since.
+func hasTerminalAccountSuspension(auth *Auth) bool {
+	if auth == nil || (!auth.Disabled && auth.Status != StatusDisabled) {
+		return false
+	}
+	if isTerminalAccountResultError(auth.LastError) {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(auth.StatusMessage)) {
+	case "tos_violation", "validation_required":
+		return true
+	}
+	return authMetadataString(auth, TerminalReasonMetadataKey) != ""
+}
+
+// HasTerminalAccountSuspension reports whether a terminal account error
+// (TOS_VIOLATION or VALIDATION_REQUIRED) durably disabled auth.
+func HasTerminalAccountSuspension(auth *Auth) bool {
+	return hasTerminalAccountSuspension(auth)
+}
+
+// ClearTerminalAccountState removes the terminal reason markers when an
+// operator re-enables a credential, so a later manual disable does not count
+// as a terminal suspension. Appeal and validation links stay for reference.
+func ClearTerminalAccountState(auth *Auth) {
+	if auth == nil || auth.Metadata == nil {
+		return
+	}
+	delete(auth.Metadata, TerminalReasonMetadataKey)
+	delete(auth.Metadata, terminalAtMetadataKey)
+}
+
+// skipBackgroundRefreshForTerminalSuspension reports whether background OAuth
+// refresh must skip auth: it is terminally suspended and the operator did not
+// opt back into refreshing suspended credentials (issues #7715, #7668).
+func (m *Manager) skipBackgroundRefreshForTerminalSuspension(auth *Auth) bool {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") || !hasTerminalAccountSuspension(auth) {
+		return false
+	}
+	return !refreshSuspendedCredentialsEnabled(m.runtimeConfigSnapshot())
 }
 
 // clearTOSViolationMetadata removes persisted TOS deactivation metadata when a
@@ -4491,7 +4587,7 @@ func clearTOSViolationMetadata(auth *Auth) bool {
 		delete(auth.Metadata, antigravityTOSDisabledReasonKey)
 		changed = true
 	}
-	for _, key := range []string{antigravityTOSViolationMetaKey, antigravityTOSAppealURLMetaKey, antigravityTOSAppealTextMetaKey} {
+	for _, key := range []string{antigravityTOSViolationMetaKey, antigravityTOSAppealURLMetaKey, antigravityTOSAppealTextMetaKey, TerminalReasonMetadataKey, terminalAtMetadataKey} {
 		if _, exists := auth.Metadata[key]; exists {
 			delete(auth.Metadata, key)
 			changed = true
@@ -4877,11 +4973,11 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 	var ownAuthForceDeadline time.Time
 	var ownAuthNonQuotaDeadline time.Time
 	isForceAuth := isForceCooldownError(resultErr)
-	if !isTOSViolationResultError(resultErr) && shouldSkipCredentialCooldown(resultErr) {
+	if !isTerminalAccountResultError(resultErr) && shouldSkipCredentialCooldown(resultErr) {
 		return time.Time{}, time.Time{}
 	}
 	defer func() {
-		if disableCooling && !isTOSViolationResultError(resultErr) && auth.NextRetryAfter.IsZero() && auth.Quota.NextRecoverAt.IsZero() {
+		if disableCooling && !isTerminalAccountResultError(resultErr) && auth.NextRetryAfter.IsZero() && auth.Quota.NextRecoverAt.IsZero() {
 			auth.Unavailable = false
 			auth.Quota.Exceeded = false
 		}
@@ -4896,14 +4992,14 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 		}
 	}
 	statusCode := statusCodeFromResult(resultErr)
-	if isTOSViolationResultError(resultErr) {
-		// Terminal credential suspension: deactivate so the credential is
-		// excluded from selection/rotation, but keep OAuth refresh intact
-		// (the suspension is service-scoped per issue #7515; the token and
-		// model catalog keep working) so operator tooling can verify
-		// account liveness. The appeal detail travels on the result error's
-		// Metadata and is persisted onto the credential record below.
-		auth.StatusMessage = "tos_violation"
+	if isTerminalAccountResultError(resultErr) {
+		// Terminal credential suspension (TOS_VIOLATION or VALIDATION_REQUIRED):
+		// deactivate so the credential is excluded from selection/rotation.
+		// Background OAuth refresh stops too unless
+		// antigravity.risk-guards.refresh-suspended-credentials keeps it
+		// (issues #7715, #7668). The appeal detail travels on the result
+		// error's Metadata and is persisted onto the credential record below.
+		auth.StatusMessage = terminalAccountStatusMessage(resultErr)
 		auth.Status = StatusDisabled
 		auth.Disabled = true
 		auth.Unavailable = true
