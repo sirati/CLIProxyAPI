@@ -186,3 +186,24 @@ func CurrentKVClient() (KVClient, bool, error) {
 	}
 	return localStore, true, nil
 }
+
+// LocalKVClient returns the local BoltStore client when local persistence is
+// active and Home mode is not handling KV. Node-local state (such as exit-IP
+// network quarantines) uses this so it persists across local restarts without
+// publishing node-specific state into a shared Home KV cluster.
+func LocalKVClient() (KVClient, bool) {
+	controllerMu.RLock()
+	provider := homeProvider
+	controllerMu.RUnlock()
+	if provider != nil {
+		if _, homeMode, _ := provider(); homeMode {
+			return nil, false
+		}
+	}
+	controllerMu.RLock()
+	defer controllerMu.RUnlock()
+	if !localEnabled || localWaiting || localErr != nil || localStore == nil {
+		return nil, false
+	}
+	return localStore, true
+}
