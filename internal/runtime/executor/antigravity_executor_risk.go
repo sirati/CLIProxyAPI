@@ -41,6 +41,23 @@ func (e *AntigravityExecutor) antigravityRiskIdentity(ctx context.Context, auth 
 	}
 }
 
+// checkAntigravityNetworkQuarantine refuses a call locally when the network
+// identity behind auth is quarantined by the risk-guard breaker.
+func (e *AntigravityExecutor) checkAntigravityNetworkQuarantine(ctx context.Context, auth *cliproxyauth.Auth, clientHeaders http.Header) error {
+	identity := e.antigravityRiskIdentity(ctx, auth, clientHeaders)
+	if quarantine, quarantined := riskguard.DefaultBreaker().Quarantined(identity.networkHash); quarantined {
+		retryAfter := quarantine.Until.Sub(riskguard.Now())
+		return statusErr{
+			code:               http.StatusServiceUnavailable,
+			msg:                fmt.Sprintf("antigravity: network identity %s quarantined until %s after %s", identity.networkHash, quarantine.Until.UTC().Format(time.RFC3339), quarantine.Reason),
+			retryAfter:         &retryAfter,
+			transientTransport: true,
+			riskClass:          riskguard.ClassNetworkQuarantine,
+		}
+	}
+	return nil
+}
+
 // admitAntigravityRiskAttempt runs the local risk admission for one upstream
 // attempt, after the final payload is built and before any upstream traffic:
 // the per-request attempt cap, the network breaker, and the per-credential
@@ -66,15 +83,8 @@ func (e *AntigravityExecutor) admitAntigravityRiskAttempt(ctx context.Context, a
 		}
 	}
 
-	if quarantine, quarantined := riskguard.DefaultBreaker().Quarantined(identity.networkHash); quarantined {
-		retryAfter := quarantine.Until.Sub(riskguard.Now())
-		return noop, statusErr{
-			code:               http.StatusServiceUnavailable,
-			msg:                fmt.Sprintf("antigravity: network identity %s quarantined until %s after %s", identity.networkHash, quarantine.Until.UTC().Format(time.RFC3339), quarantine.Reason),
-			retryAfter:         &retryAfter,
-			transientTransport: true,
-			riskClass:          riskguard.ClassNetworkQuarantine,
-		}
+	if errQuarantine := e.checkAntigravityNetworkQuarantine(ctx, auth, clientHeaders); errQuarantine != nil {
+		return noop, errQuarantine
 	}
 
 	firstSeen, knownAge := time.Time{}, false

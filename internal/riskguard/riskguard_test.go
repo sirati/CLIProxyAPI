@@ -2,12 +2,14 @@ package riskguard
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 )
 
 // fakeClock is a controllable time source for deterministic window tests.
@@ -168,6 +170,56 @@ func TestBreakerTripsOnTerminalAndRepeatedFingerprints(t *testing.T) {
 	}
 	if !b.RecordTerminal("net2", "cred2", ClassValidationRequired, settings) {
 		t.Fatal("terminal error did not trip the breaker")
+	}
+}
+
+func TestBreakerPersistsQuarantineAcrossRestart(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "kv.db")
+	if err := kvstore.ConfigureLocal(true, dbPath); err != nil {
+		t.Fatalf("ConfigureLocal: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = kvstore.ShutdownLocal()
+		Reset()
+	})
+
+	clk := useFakeClock(t)
+	settings := BreakerSettings{Enabled: true, Quarantine: 30 * time.Minute, Threshold: 3, Window: 10 * time.Minute}
+	netHash := NetworkHash("direct")
+
+	if !DefaultBreaker().RecordTerminal(netHash, "cred-hash", ClassTOSViolation, settings) {
+		t.Fatal("DefaultBreaker().RecordTerminal did not trip")
+	}
+
+	// Simulate a proxy restart by clearing in-memory breaker state and reopening kv.db.
+	Reset()
+	if err := kvstore.ShutdownLocal(); err != nil {
+		t.Fatalf("ShutdownLocal: %v", err)
+	}
+	if err := kvstore.ConfigureLocal(true, dbPath); err != nil {
+		t.Fatalf("reopen ConfigureLocal: %v", err)
+	}
+
+	q, ok := DefaultBreaker().Quarantined(netHash)
+	if !ok || q.Reason != string(ClassTOSViolation) || q.CredentialHash != "cred-hash" {
+		t.Fatalf("Quarantined after restart = %+v %v, want persisted quarantine", q, ok)
+	}
+
+	// Snapshot also reloads persisted quarantines on a fresh process before any call checks them.
+	Reset()
+	snap := DefaultBreaker().Snapshot()
+	if len(snap) != 1 || snap[0].NetworkHash != netHash || snap[0].Reason != string(ClassTOSViolation) {
+		t.Fatalf("Snapshot after restart = %+v, want persisted quarantine", snap)
+	}
+
+	// Expiry clears both in-memory and persisted state.
+	clk.Advance(31 * time.Minute)
+	if _, still := DefaultBreaker().Quarantined(netHash); still {
+		t.Fatal("quarantine stayed active after expiry")
+	}
+	Reset()
+	if _, still := DefaultBreaker().Quarantined(netHash); still {
+		t.Fatal("expired quarantine came back after restart")
 	}
 }
 
