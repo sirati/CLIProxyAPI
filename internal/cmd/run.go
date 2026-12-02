@@ -61,6 +61,7 @@ func StartServiceWithPluginHost(cfg *config.Config, configPath string, localPass
 		log.Errorf("failed to build proxy service: %v", err)
 		return err
 	}
+	service.EnableHandoff(handoffConfig)
 
 	err = service.Run(runCtx)
 	if err != nil && !errors.Is(err, context.Canceled) {
