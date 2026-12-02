@@ -1,11 +1,13 @@
 package riskguard
 
 import (
+	"context"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -13,6 +15,9 @@ const (
 	defaultBreakerQuarantine = 30 * time.Minute
 	defaultBreakerThreshold  = 3
 	defaultBreakerWindow     = 10 * time.Minute
+
+	breakerKVPrefix   = "cpa:riskguard:quarantine:"
+	breakerKVIndexKey = "cpa:riskguard:quarantine:index"
 )
 
 // BreakerSettings is the parsed network breaker configuration.
@@ -55,11 +60,14 @@ type Quarantine struct {
 // fingerprint-like failures.
 type Breaker struct {
 	mu           sync.Mutex
+	persist      bool
 	quarantined  map[string]Quarantine
 	fingerprints map[string][]time.Time
+	loaded       map[string]bool
+	indexLoaded  bool
 }
 
-var defaultBreaker = &Breaker{}
+var defaultBreaker = &Breaker{persist: true}
 
 // DefaultBreaker returns the process-wide network breaker.
 func DefaultBreaker() *Breaker { return defaultBreaker }
@@ -68,7 +76,109 @@ func (b *Breaker) reset() {
 	b.mu.Lock()
 	b.quarantined = nil
 	b.fingerprints = nil
+	b.loaded = nil
+	b.indexLoaded = false
 	b.mu.Unlock()
+}
+
+func breakerKVKey(networkHash string) string { return breakerKVPrefix + networkHash }
+
+func (b *Breaker) persistQuarantineLocked(q Quarantine, ttl time.Duration) {
+	if !b.persist || q.NetworkHash == "" {
+		return
+	}
+	if _, ok := kvstore.LocalKVClient(); !ok {
+		return
+	}
+	if ttl <= 0 {
+		ttl = time.Until(q.Until)
+	}
+	if ttl < time.Second {
+		ttl = time.Second
+	}
+	ctx := context.Background()
+	if !kvstore.KVSetJSONBestEffort(ctx, breakerKVKey(q.NetworkHash), q, ttl) {
+		return
+	}
+	var index []string
+	_, _ = kvstore.KVGetJSONBestEffort(ctx, breakerKVIndexKey, &index)
+	seen := make(map[string]struct{}, len(index)+1)
+	updated := make([]string, 0, len(index)+1)
+	for _, hash := range index {
+		if hash == "" {
+			continue
+		}
+		if _, ok := seen[hash]; !ok {
+			seen[hash] = struct{}{}
+			updated = append(updated, hash)
+		}
+	}
+	if _, ok := seen[q.NetworkHash]; !ok {
+		updated = append(updated, q.NetworkHash)
+		kvstore.KVSetJSONBestEffort(ctx, breakerKVIndexKey, updated, 0)
+	}
+}
+
+func (b *Breaker) loadOneLocked(networkHash string, at time.Time) {
+	if !b.persist || networkHash == "" {
+		return
+	}
+	if b.loaded != nil && b.loaded[networkHash] {
+		return
+	}
+	if _, ok := kvstore.LocalKVClient(); !ok {
+		return
+	}
+	var persisted Quarantine
+	kvMode, found := kvstore.KVGetJSONBestEffort(context.Background(), breakerKVKey(networkHash), &persisted)
+	if !kvMode {
+		return
+	}
+	if b.loaded == nil {
+		b.loaded = make(map[string]bool)
+	}
+	b.loaded[networkHash] = true
+	if !found || persisted.NetworkHash == "" {
+		return
+	}
+	if !persisted.Until.After(at) {
+		kvstore.KVDelBestEffort(context.Background(), breakerKVKey(networkHash))
+		return
+	}
+	if b.quarantined == nil {
+		b.quarantined = make(map[string]Quarantine)
+	}
+	if existing, ok := b.quarantined[networkHash]; !ok || persisted.Until.After(existing.Until) {
+		b.quarantined[networkHash] = persisted
+	}
+}
+
+func (b *Breaker) loadIndexLocked(at time.Time) {
+	if !b.persist || b.indexLoaded {
+		return
+	}
+	if _, ok := kvstore.LocalKVClient(); !ok {
+		return
+	}
+	var index []string
+	kvMode, found := kvstore.KVGetJSONBestEffort(context.Background(), breakerKVIndexKey, &index)
+	if !kvMode {
+		return
+	}
+	b.indexLoaded = true
+	if !found || len(index) == 0 {
+		return
+	}
+	live := make([]string, 0, len(index))
+	for _, hash := range index {
+		b.loadOneLocked(hash, at)
+		if q, ok := b.quarantined[hash]; ok && q.Until.After(at) {
+			live = append(live, hash)
+		}
+	}
+	if len(live) != len(index) {
+		kvstore.KVSetJSONBestEffort(context.Background(), breakerKVIndexKey, live, 0)
+	}
 }
 
 // RecordTerminal trips the breaker for networkHash after a terminal account
@@ -130,7 +240,13 @@ func (b *Breaker) tripLocked(networkHash, credentialHash, reason string, s Break
 	if existing, ok := b.quarantined[networkHash]; ok && !existing.Until.Before(until) {
 		return false
 	}
-	b.quarantined[networkHash] = Quarantine{NetworkHash: networkHash, Until: until, Reason: reason, CredentialHash: credentialHash}
+	q := Quarantine{NetworkHash: networkHash, Until: until, Reason: reason, CredentialHash: credentialHash}
+	b.quarantined[networkHash] = q
+	if b.loaded == nil {
+		b.loaded = make(map[string]bool)
+	}
+	b.loaded[networkHash] = true
+	b.persistQuarantineLocked(q, s.Quarantine)
 	log.Warnf("antigravity risk guard: network identity %s quarantined until %s (reason=%s, trigger credential=%s); every credential behind it is refused locally until then",
 		networkHash, until.UTC().Format(time.RFC3339), reason, credentialHash)
 	return true
@@ -144,12 +260,18 @@ func (b *Breaker) Quarantined(networkHash string) (Quarantine, bool) {
 	at := now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.loadOneLocked(networkHash, at)
 	q, ok := b.quarantined[networkHash]
 	if !ok {
 		return Quarantine{}, false
 	}
 	if !q.Until.After(at) {
 		delete(b.quarantined, networkHash)
+		if b.persist {
+			if _, okLocal := kvstore.LocalKVClient(); okLocal {
+				kvstore.KVDelBestEffort(context.Background(), breakerKVKey(networkHash))
+			}
+		}
 		return Quarantine{}, false
 	}
 	return q, true
@@ -163,10 +285,16 @@ func (b *Breaker) Snapshot() []Quarantine {
 	at := now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.loadIndexLocked(at)
 	out := make([]Quarantine, 0, len(b.quarantined))
 	for key, q := range b.quarantined {
 		if !q.Until.After(at) {
 			delete(b.quarantined, key)
+			if b.persist {
+				if _, okLocal := kvstore.LocalKVClient(); okLocal {
+					kvstore.KVDelBestEffort(context.Background(), breakerKVKey(key))
+				}
+			}
 			continue
 		}
 		out = append(out, q)

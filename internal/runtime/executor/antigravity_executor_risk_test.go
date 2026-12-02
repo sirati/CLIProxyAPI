@@ -742,3 +742,42 @@ func TestAntigravityRiskGuardsLeaveUpstreamMicroRetriesAlone(t *testing.T) {
 		t.Fatalf("credential events = %+v, want no fingerprint_429 event", events)
 	}
 }
+
+// TestAntigravityRiskQuarantineDoesNotLoopUnderOutageHold verifies that a
+// local network quarantine (HTTP 503) is never mistaken for an upstream outage
+// by WithOutageHold: the call fails immediately without retrying or hitting
+// upstream.
+func TestAntigravityRiskQuarantineDoesNotLoopUnderOutageHold(t *testing.T) {
+	restoreTiming := cliproxyauth.SetOutageGateTimingForTest(5*time.Millisecond, 20*time.Millisecond)
+	t.Cleanup(restoreTiming)
+
+	upstream, srv := newRiskUpstream(t, func(w http.ResponseWriter, _ *http.Request, _ string) {
+		writeRiskJSON(w, http.StatusOK, riskGeminiOKBody)
+	})
+	cfg := &config.Config{}
+	cfg.Antigravity.RiskGuards.NetworkBreaker.Enabled = true
+	manager, _ := newRiskManager(t, cfg, srv.URL, riskGeminiModel, 2)
+
+	riskguard.DefaultBreaker().RecordTerminal(
+		riskguard.NetworkHash(""),
+		"trigger-cred",
+		riskguard.ClassTOSViolation,
+		riskguard.BreakerSettingsFromConfig(cfg.Antigravity.RiskGuards.NetworkBreaker),
+	)
+
+	ctx, cancel := context.WithTimeout(cliproxyauth.WithOutageHold(context.Background()), 2*time.Second)
+	defer cancel()
+	_, errRun := manager.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{Model: riskGeminiModel, Payload: riskRequestPayload}, riskOptions())
+	if errRun == nil {
+		t.Fatal("request succeeded while network is quarantined")
+	}
+	if errors.Is(errRun, context.DeadlineExceeded) {
+		t.Fatal("WithOutageHold looped on local network quarantine until deadline exceeded")
+	}
+	if got := upstream.totalCalls(); got != 0 {
+		t.Fatalf("upstream attempts = %d, want 0 while quarantined", got)
+	}
+	if class := riskClassOf(errRun); class != riskguard.ClassNetworkQuarantine {
+		t.Fatalf("risk class = %q (%v), want %q", class, errRun, riskguard.ClassNetworkQuarantine)
+	}
+}
