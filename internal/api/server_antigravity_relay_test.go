@@ -597,6 +597,49 @@ func TestAntigravityRelayFailsOverOnQuota429(t *testing.T) {
 	}
 }
 
+// A relay session keeps quota failover after its first move. Upstream refuses
+// a second move for translated Antigravity sessions, whose thought signatures
+// the proxy ties to one account; agy keeps its own conversation state, so its
+// session moves on every quota exhaustion like any other.
+func TestAntigravityRelayFailsOverAgainAfterTheFirstMove(t *testing.T) {
+	var mu sync.Mutex
+	exhausted := map[string]bool{"token-1": true}
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		mu.Lock()
+		out := exhausted[call.Token]
+		mu.Unlock()
+		if out {
+			answer429For(relayQuota429, call.Token)(w, call)
+			return
+		}
+		answerOK(w, call)
+	})
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{credentials: []*auth.Auth{
+		withPriority(relayCredential("ag-1", "one@example.com", "token-1"), "10"),
+		relayCredential("ag-2", "two@example.com", "token-2"),
+	}})
+
+	generate := relayRequest{path: "/agy/one/v1internal:generateContent", body: `{"model":"` + relayModel + `","request":{}}`}
+	if resp, body := rt.agy(t, generate); resp.StatusCode != http.StatusOK || !strings.Contains(body, "ok from token-2") {
+		t.Fatalf("first move: %d %s, want the other account's 200", resp.StatusCode, body)
+	}
+
+	// ag-1's window resets and ag-2 runs out.
+	mu.Lock()
+	exhausted = map[string]bool{"token-2": true}
+	mu.Unlock()
+	if _, _, errReset := rt.manager.ResetQuota(context.Background(), "ag-1"); errReset != nil {
+		t.Fatalf("reset ag-1: %v", errReset)
+	}
+
+	if resp, body := rt.agy(t, generate); resp.StatusCode != http.StatusOK || !strings.Contains(body, "ok from token-1") {
+		t.Fatalf("second move: %d %s, want the recovered account's 200", resp.StatusCode, body)
+	}
+	if got := upstream.tokens(); strings.Join(got, ",") != "token-1,token-2,token-2,token-1" {
+		t.Fatalf("upstream tokens = %v, want the session to move back to the recovered account", got)
+	}
+}
+
 func TestAntigravityRelayPassesAFingerprint429OnceWithoutRotation(t *testing.T) {
 	upstream := newFakeCloudCode(t, answer429For(relayFingerprint429, "token-1", "token-2"))
 	rt := newRelayFixture(t, upstream, relayFixtureOptions{
