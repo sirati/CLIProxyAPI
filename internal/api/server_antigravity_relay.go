@@ -1,0 +1,486 @@
+package api
+
+import (
+	"context"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/MoeForge/moego/json"
+	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	log "github.com/sirupsen/logrus"
+)
+
+// The Antigravity relay lets the official Antigravity CLI (agy) run in
+// Google-account mode against this proxy:
+//
+//	CLOUD_CODE_URL=http://<proxy>/agy/<instance>  USER_INFO_OVERRIDE_URL=http://<proxy>/agy/<instance>/oauth2/v2/userinfo
+//
+// agy authenticates with a relay token (relay.client-tokens) or, when none is
+// configured, one of the proxy's client API keys. Each call becomes a
+// passthrough request of the auth manager (Options.Passthrough), so it is
+// routed like any other request: credential selection over every usable
+// Antigravity credential, session affinity keyed by the instance, cooldowns,
+// failover, the outage gate and the risk guards. The Antigravity executor
+// forwards it with the selected credential's token.
+//
+// agy must never see a 401: it would refresh against Google with its
+// placeholder refresh token and lose its session. Every refusal here is
+// therefore a 403 (or a 429 or 5xx), never a 401.
+
+const (
+	antigravityRelayMaxInstanceLength = 128
+	antigravityRelayMaxMethodLength   = 64
+)
+
+func (s *Server) registerAntigravityRelayRoutes() {
+	s.engine.POST("/v1internal:method", s.handleAntigravityRelay(antigravityrelay.APICloudCode))
+	s.engine.POST("/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
+	s.engine.GET("/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
+	s.engine.GET("/oauth2/v2/userinfo", s.handleAntigravityRelay(antigravityrelay.APIUserinfo))
+	s.engine.POST("/agy/:instance/v1internal:method", s.handleAntigravityRelay(antigravityrelay.APICloudCode))
+	s.engine.POST("/agy/:instance/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
+	s.engine.GET("/agy/:instance/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
+	s.engine.GET("/agy/:instance/oauth2/v2/userinfo", s.handleAntigravityRelay(antigravityrelay.APIUserinfo))
+}
+
+// isAntigravityRelayPath reports whether path is one of the relay routes.
+func isAntigravityRelayPath(path string) bool {
+	return strings.HasPrefix(path, "/v1internal:") || strings.HasPrefix(path, "/v1alpha:") ||
+		path == "/oauth2/v2/userinfo" || strings.HasPrefix(path, "/agy/")
+}
+
+// antigravityRelayCallName returns the method of a v1internal or v1alpha path,
+// the text after the colon of its last segment.
+func antigravityRelayCallName(path, api string) (string, bool) {
+	segment := path[strings.LastIndex(path, "/")+1:]
+	method, found := strings.CutPrefix(segment, api+":")
+	if !found || method == "" || len(method) > antigravityRelayMaxMethodLength {
+		return "", false
+	}
+	for _, r := range method {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') {
+			return "", false
+		}
+	}
+	return method, true
+}
+
+func validAntigravityRelayInstance(instance string) bool {
+	if len(instance) > antigravityRelayMaxInstanceLength {
+		return false
+	}
+	for _, r := range instance {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		cfg := s.getConfig()
+		if cfg == nil || !cfg.Antigravity.Relay.Enabled {
+			closeUnconsumedRequestOnAbort(c)
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+		relayCfg := cfg.Antigravity.Relay
+		instance := c.Param("instance")
+		call := ""
+		if api != antigravityrelay.APIUserinfo {
+			var ok bool
+			call, ok = antigravityRelayCallName(c.Request.URL.Path, api)
+			if !ok {
+				closeUnconsumedRequestOnAbort(c)
+				c.AbortWithStatus(http.StatusNotFound)
+				return
+			}
+		}
+		if !validAntigravityRelayInstance(instance) {
+			closeUnconsumedRequestOnAbort(c)
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+
+		principal, ok := s.authenticateAntigravityRelay(c, relayCfg)
+		if !ok {
+			return
+		}
+		versions := relayCfg.EffectiveSupportedClientVersions()
+		// agy makes its userinfo call with Go's default user agent, so only the
+		// Cloud Code and aicode calls are checked for the official client; the
+		// relay token already authenticated userinfo.
+		if userAgent := c.GetHeader("User-Agent"); api != antigravityrelay.APIUserinfo && !antigravityrelay.ClientAllowed(userAgent, versions) {
+			log.Infof("antigravity relay: rejected client with user agent %q", userAgent)
+			closeUnconsumedRequestOnAbort(c)
+			writeAntigravityRelayBody(c, http.StatusForbidden, antigravityrelay.RejectBody(versions))
+			return
+		}
+
+		body, errRead := io.ReadAll(c.Request.Body)
+		if errRead != nil {
+			status := http.StatusBadRequest
+			var maxErr *http.MaxBytesError
+			if errors.As(errRead, &maxErr) {
+				status = http.StatusRequestEntityTooLarge
+			}
+			writeAntigravityRelayError(c, status, "INVALID_ARGUMENT", "The proxy could not read the request body.")
+			return
+		}
+		manager := s.relayAuthManager()
+		if manager == nil {
+			writeAntigravityRelayError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "The proxy has no credential manager.")
+			return
+		}
+		metadata := map[string]any{cliproxyexecutor.RequestPathMetadataKey: c.Request.URL.Path}
+		if want := strings.TrimSpace(relayCfg.Credential); want != "" {
+			pinned := antigravityRelayPinnedCredential(manager, want)
+			if pinned == "" {
+				log.Warnf("antigravity relay: configured credential %q is not an Antigravity credential", want)
+				writeAntigravityRelayError(c, http.StatusForbidden, "PERMISSION_DENIED", "The proxy's configured Antigravity credential is not available.")
+				return
+			}
+			metadata[cliproxyexecutor.PinnedAuthMetadataKey] = pinned
+		}
+
+		model := antigravityrelay.ExtractRequestModel(api, body)
+		stream := call == "streamGenerateContent" || strings.Contains(c.Request.URL.RawQuery, "alt=sse")
+
+		var answerMu sync.Mutex
+		answerStatus := http.StatusOK
+		pt := &cliproxyexecutor.PassthroughRequest{
+			Method:   c.Request.Method,
+			API:      api,
+			Call:     call,
+			RawQuery: antigravityrelay.ForwardQuery(c.Request.URL.RawQuery),
+			Header:   c.Request.Header.Clone(),
+			Body:     body,
+			Response: func(status int, _ http.Header) {
+				answerMu.Lock()
+				answerStatus = status
+				answerMu.Unlock()
+			},
+		}
+		opts := cliproxyexecutor.Options{
+			Stream:       stream,
+			SourceFormat: sdktranslator.FromString("antigravity"),
+			// The instance is the session's explicit identity: every call of one
+			// agy process is routed to one credential (session affinity).
+			Headers:     http.Header{"X-Session-Id": {antigravityRelaySessionKey(principal, instance)}},
+			Metadata:    metadata,
+			Passthrough: pt,
+		}
+		req := cliproxyexecutor.Request{Model: model, Format: sdktranslator.FromString("antigravity")}
+		// agy cannot wait out an outage itself; the proxy holds its call.
+		ctx := coreauth.WithOutageHold(c.Request.Context())
+		status := func() int {
+			answerMu.Lock()
+			defer answerMu.Unlock()
+			return answerStatus
+		}
+
+		if !stream {
+			resp, errExec := manager.Execute(ctx, []string{"antigravity"}, req, opts)
+			if errExec != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				writeAntigravityRelayFailure(c, errExec)
+				return
+			}
+			writeAntigravityRelayHeaders(c, resp.Headers, status())
+			if _, errWrite := c.Writer.Write(resp.Payload); errWrite != nil {
+				log.Debugf("antigravity relay: write answer: %v", errWrite)
+			}
+			return
+		}
+
+		result, errExec := manager.ExecuteStream(ctx, []string{"antigravity"}, req, opts)
+		if errExec != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			writeAntigravityRelayFailure(c, errExec)
+			return
+		}
+		writeAntigravityRelayHeaders(c, result.Headers, status())
+		flusher, _ := c.Writer.(http.Flusher)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		for chunk := range result.Chunks {
+			if chunk.Err != nil {
+				if ctx.Err() == nil {
+					// A read error cut the stream short, or Google suspended the
+					// account in an error frame agy has already received.
+					log.Warnf("antigravity relay: stream of %s failed: %v", call, chunk.Err)
+				}
+				continue
+			}
+			if _, errWrite := c.Writer.Write(chunk.Payload); errWrite != nil {
+				continue
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}
+}
+
+// antigravityRelaySessionKey is the explicit session identity of an agy
+// process: the instance from its URL, scoped by the relay token (or client
+// key) it authenticates with. The bare routes form the instance "".
+func antigravityRelaySessionKey(principal, instance string) string {
+	return antigravityrelay.SessionKey(kvstore.HashKeyPart(principal)[:12], instance)
+}
+
+func (s *Server) relayAuthManager() *coreauth.Manager {
+	if s == nil || s.handlers == nil {
+		return nil
+	}
+	return s.handlers.AuthManager
+}
+
+// antigravityRelayPinnedCredential resolves relay.credential (auth ID, file
+// name, auth index or email) to the ID of an Antigravity credential.
+func antigravityRelayPinnedCredential(manager *coreauth.Manager, want string) string {
+	for _, auth := range manager.List() {
+		if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+			continue
+		}
+		if auth.ID == want || auth.FileName == want || auth.EnsureIndex() == want {
+			return auth.ID
+		}
+		if email, _ := auth.Metadata["email"].(string); email != "" && strings.EqualFold(strings.TrimSpace(email), want) {
+			return auth.ID
+		}
+	}
+	return ""
+}
+
+// authenticateAntigravityRelay checks the client's Bearer token: a relay token
+// when relay.client-tokens is set, otherwise a client API key like the normal
+// access middleware. It refuses with 403 instead of 401.
+func (s *Server) authenticateAntigravityRelay(c *gin.Context, relayCfg config.AntigravityRelayConfig) (string, bool) {
+	if tokens := relayCfg.EffectiveClientTokens(); len(tokens) > 0 {
+		return authenticateAntigravityRelayToken(c, tokens)
+	}
+	if s.accessManager == nil {
+		middleware.CaptureAuthenticatedRequestBody(c)
+		return "", true
+	}
+	result, errAuth := s.accessManager.Authenticate(c.Request.Context(), c.Request)
+	if errAuth != nil {
+		closeUnconsumedRequestOnAbort(c)
+		if errAuth.HTTPStatusCode() >= http.StatusInternalServerError {
+			log.Errorf("antigravity relay: authentication error: %v", errAuth)
+			writeAntigravityRelayError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "The proxy could not check the client API key.")
+			return "", false
+		}
+		writeAntigravityRelayError(c, http.StatusForbidden, "PERMISSION_DENIED", "The proxy does not accept this client API key.")
+		return "", false
+	}
+	principal := ""
+	if result != nil {
+		principal = result.Principal
+		c.Set("userApiKey", result.Principal)
+		c.Set("accessProvider", result.Provider)
+		if len(result.Metadata) > 0 {
+			c.Set("accessMetadata", result.Metadata)
+		}
+		reqCtx := coreusage.WithAPIKey(c.Request.Context(), result.Principal)
+		reqCtx = coreusage.WithAccessProvider(reqCtx, result.Provider)
+		reqCtx = coreusage.WithIsNativeKey(reqCtx, coreusage.IsNativeAccessProvider(result.Provider))
+		c.Request = c.Request.WithContext(reqCtx)
+	}
+	middleware.CaptureAuthenticatedRequestBody(c)
+	return principal, !c.IsAborted()
+}
+
+// antigravityRelayTokenProvider names the access provider of relay tokens in
+// usage records.
+const antigravityRelayTokenProvider = "antigravity-relay-token"
+
+// authenticateAntigravityRelayToken accepts only the configured relay tokens,
+// so the main API keys never travel with agy (which also sends its token to
+// Google's userinfo endpoint). The principal is a hash of the token: it scopes
+// the session keys of different tokens without putting the token itself into
+// usage records. Tokens are never logged.
+func authenticateAntigravityRelayToken(c *gin.Context, tokens []string) (string, bool) {
+	presented := relayBearerToken(c.GetHeader("Authorization"))
+	matched := false
+	for _, token := range tokens {
+		// Compare against every token so the time taken does not tell which matched.
+		if presented != "" && subtle.ConstantTimeCompare([]byte(presented), []byte(token)) == 1 {
+			matched = true
+		}
+	}
+	if !matched {
+		closeUnconsumedRequestOnAbort(c)
+		writeAntigravityRelayError(c, http.StatusForbidden, "PERMISSION_DENIED", "The proxy does not accept this client API key.")
+		return "", false
+	}
+	principal := "relay-token:" + kvstore.HashKeyPart(presented)[:16]
+	c.Set("userApiKey", principal)
+	c.Set("accessProvider", antigravityRelayTokenProvider)
+	reqCtx := coreusage.WithAPIKey(c.Request.Context(), principal)
+	reqCtx = coreusage.WithAccessProvider(reqCtx, antigravityRelayTokenProvider)
+	reqCtx = coreusage.WithIsNativeKey(reqCtx, false)
+	c.Request = c.Request.WithContext(reqCtx)
+	middleware.CaptureAuthenticatedRequestBody(c)
+	return principal, !c.IsAborted()
+}
+
+// relayBearerToken returns the token of an "Authorization: Bearer <token>"
+// header, or "".
+func relayBearerToken(header string) string {
+	scheme, token, found := strings.Cut(strings.TrimSpace(header), " ")
+	if !found || !strings.EqualFold(scheme, "Bearer") {
+		return ""
+	}
+	return strings.TrimSpace(token)
+}
+
+// writeAntigravityRelayHeaders writes the upstream answer's status and
+// headers. The body is copied as it arrives, so its length is not known here.
+func writeAntigravityRelayHeaders(c *gin.Context, header http.Header, status int) {
+	antigravityrelay.CopyResponseHeaders(c.Writer.Header(), header)
+	c.Writer.Header().Del("Content-Length")
+	c.Writer.WriteHeader(status)
+	c.Writer.WriteHeaderNow()
+}
+
+// writeAntigravityRelayFailure answers a call no credential completed. An
+// upstream answer is passed on as it was sent, except a 401: agy would then
+// refresh its placeholder login and lose its session, so it becomes a 403.
+func writeAntigravityRelayFailure(c *gin.Context, err error) {
+	if errors.Is(err, handoff.ErrFrozen) {
+		// The handoff re-runs the call in the new process and drops this answer.
+		writeAntigravityRelayError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "The proxy is restarting.")
+		return
+	}
+	var upstream cliproxyexecutor.UpstreamResponseError
+	if errors.As(err, &upstream) {
+		status, header, body := upstream.UpstreamResponse()
+		if status == http.StatusUnauthorized {
+			log.Warn("antigravity relay: Cloud Code rejects the proxy's credential even after a refresh")
+			writeAntigravityRelayError(c, http.StatusForbidden, "PERMISSION_DENIED", "Cloud Code rejects the proxy's Antigravity credential even after a token refresh. Sign in again in the proxy.")
+			return
+		}
+		antigravityrelay.CopyResponseHeaders(c.Writer.Header(), header)
+		c.Writer.Header().Del("Content-Length")
+		c.Abort()
+		c.Data(status, header.Get("Content-Type"), body)
+		return
+	}
+	status := 0
+	var coder interface{ StatusCode() int }
+	if errors.As(err, &coder) {
+		status = coder.StatusCode()
+	}
+	var authErr *coreauth.Error
+	if status == 0 && errors.As(err, &authErr) && authErr != nil && (authErr.Code == "auth_not_found" || authErr.Code == "auth_unavailable") {
+		// No credential is left to try: every one is disabled or refused.
+		status = http.StatusForbidden
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		writeAntigravityRelayError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "Cloud Code did not answer in time.")
+	case status == http.StatusTooManyRequests:
+		writeAntigravityRelayExhausted(c, err)
+	case status == http.StatusBadRequest:
+		writeAntigravityRelayError(c, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
+	case status == http.StatusNotFound:
+		writeAntigravityRelayError(c, http.StatusNotFound, "NOT_FOUND", err.Error())
+	case status >= http.StatusBadRequest && status < http.StatusInternalServerError:
+		// 401 included: the proxy's credentials are refused, never agy's login.
+		writeAntigravityRelayError(c, http.StatusForbidden, "PERMISSION_DENIED", antigravityRelayRefusal(err))
+	case status >= http.StatusInternalServerError:
+		writeAntigravityRelayError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "Cloud Code is unavailable.")
+	default:
+		log.Warnf("antigravity relay: call failed: %v", err)
+		writeAntigravityRelayError(c, http.StatusBadGateway, "UNAVAILABLE", "The proxy could not complete the Cloud Code call.")
+	}
+}
+
+func antigravityRelayRefusal(err error) string {
+	var authErr *coreauth.Error
+	if errors.As(err, &authErr) && authErr != nil && (authErr.Code == "auth_not_found" || authErr.Code == "auth_unavailable") {
+		return "The proxy has no usable Antigravity credential."
+	}
+	if message := strings.TrimSpace(err.Error()); message != "" {
+		return message
+	}
+	return "The proxy refuses this call."
+}
+
+// writeAntigravityRelayExhausted answers a call that found every credential
+// cooling down, in Google's shape for an exhausted quota, so agy waits as it
+// would for Cloud Code's own answer.
+func writeAntigravityRelayExhausted(c *gin.Context, err error) {
+	retryAfter := time.Duration(0)
+	var hinted interface{ RetryAfter() *time.Duration }
+	if errors.As(err, &hinted) {
+		if d := hinted.RetryAfter(); d != nil && *d > 0 {
+			retryAfter = *d
+		}
+	}
+	// A local cooldown carries its wait as a Retry-After header instead.
+	var cooldown interface{ SafeResponseHeaders() http.Header }
+	if retryAfter == 0 && errors.As(err, &cooldown) {
+		if seconds, errParse := strconv.Atoi(cooldown.SafeResponseHeaders().Get("Retry-After")); errParse == nil && seconds > 0 {
+			retryAfter = time.Duration(seconds) * time.Second
+		}
+	}
+	errObj := map[string]any{
+		"code":    http.StatusTooManyRequests,
+		"message": "Every Antigravity credential of the proxy has exhausted its quota for this call.",
+		"status":  "RESOURCE_EXHAUSTED",
+	}
+	if retryAfter > 0 {
+		seconds := int64((retryAfter + time.Second - 1) / time.Second)
+		errObj["details"] = []any{map[string]any{
+			"@type":      "type.googleapis.com/google.rpc.RetryInfo",
+			"retryDelay": fmt.Sprintf("%ds", seconds),
+		}}
+		c.Header("Retry-After", fmt.Sprintf("%d", seconds))
+	}
+	writeAntigravityRelayJSON(c, http.StatusTooManyRequests, map[string]any{"error": errObj})
+}
+
+func writeAntigravityRelayError(c *gin.Context, status int, code, message string) {
+	writeAntigravityRelayBody(c, status, antigravityrelay.ErrorBody(status, code, message))
+}
+
+func writeAntigravityRelayJSON(c *gin.Context, status int, value any) {
+	body, errMarshal := json.Marshal(value)
+	if errMarshal != nil {
+		writeAntigravityRelayError(c, status, "INTERNAL", "The proxy could not render its answer.")
+		return
+	}
+	writeAntigravityRelayBody(c, status, body)
+}
+
+func writeAntigravityRelayBody(c *gin.Context, status int, body []byte) {
+	c.Abort()
+	c.Data(status, "application/json; charset=UTF-8", body)
+}
