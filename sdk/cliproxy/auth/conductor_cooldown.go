@@ -3451,6 +3451,9 @@ func isUnclassifiedUnauthorizedResultError(err *Error) bool {
 }
 
 func shouldSkipCredentialCooldown(err *Error) bool {
+	if isCodexPacedResult(err) {
+		return true
+	}
 	if err != nil {
 		switch err.Code {
 		case ErrorCodeForceCooldown:
