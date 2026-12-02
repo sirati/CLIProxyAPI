@@ -1479,9 +1479,11 @@ oauth:
       #
       # Pooling several credentials needs routing.session-affinity: true. Each <instance> is then
       # one session: all its calls (control and generate, whatever the model) stay on one account
-      # for routing.session-affinity-ttl after its last call. A quota 429 cools that account and
-      # moves the session to another one; a fingerprint-like 429 or a location refusal is passed
-      # to agy once, without rotation. A terminal 403 (TOS_VIOLATION or VALIDATION_REQUIRED, also
+      # for routing.session-affinity-ttl after its last call. A quota 429 cools that account, sends
+      # the same call to another one and moves the session there, every time quota runs out (agy
+      # does not see it unless every account is out); translated Antigravity requests instead end
+      # on a quota 429 and only their next request moves. A fingerprint-like 429 or a location
+      # refusal is passed to agy once, without rotation. A terminal 403 (TOS_VIOLATION or VALIDATION_REQUIRED, also
       # inside a 200 answer) disables only that account, and the session stays on it: its later
       # calls get a local 403 naming the reason and the appeal or validation link, without a call
       # to Google, until the credential is re-enabled or the session lapses. Without
