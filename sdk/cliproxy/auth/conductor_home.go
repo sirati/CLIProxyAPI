@@ -2049,6 +2049,10 @@ func isAntigravityTerminalPolicyStopError(provider string, err error) bool {
 	case http.StatusBadRequest:
 		return hasRPC && rpcErr.IsScopeInsufficientForHTTPStatus(status)
 	case http.StatusTooManyRequests:
+		if isRelayedQuotaAnswer(err) {
+			// A relayed client call fails over on quota (see passthrough.go).
+			return false
+		}
 		if hasRPC {
 			for _, reason := range rpcErr.ErrorInfoReasons {
 				switch reason {
