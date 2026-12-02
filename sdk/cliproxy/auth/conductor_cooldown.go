@@ -2702,6 +2702,7 @@ func (m *Manager) updateSessionAffinity(result Result) {
 	if m == nil {
 		return
 	}
+	m.recordPassthroughSessionState(result)
 	sel := m.Selector()
 	if affinity, ok := sel.(interface {
 		OnResult(Result)
