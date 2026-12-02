@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
-	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
@@ -52,9 +51,11 @@ const (
 func (s *Server) registerAntigravityRelayRoutes() {
 	s.engine.POST("/v1internal:method", s.handleAntigravityRelay(antigravityrelay.APICloudCode))
 	s.engine.POST("/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
+	s.engine.GET("/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
 	s.engine.GET("/oauth2/v2/userinfo", s.handleAntigravityRelay(antigravityrelay.APIUserinfo))
 	s.engine.POST("/agy/:instance/v1internal:method", s.handleAntigravityRelay(antigravityrelay.APICloudCode))
 	s.engine.POST("/agy/:instance/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
+	s.engine.GET("/agy/:instance/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
 	s.engine.GET("/agy/:instance/oauth2/v2/userinfo", s.handleAntigravityRelay(antigravityrelay.APIUserinfo))
 }
 
@@ -161,12 +162,7 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 			metadata[cliproxyexecutor.PinnedAuthMetadataKey] = pinned
 		}
 
-		model := ""
-		if api != antigravityrelay.APIUserinfo && len(body) > 0 {
-			if value := ojson.GetBytesNoCopy(body, "model"); value.Type == ojson.String {
-				model = strings.TrimSpace(strings.Clone(value.Str))
-			}
-		}
+		model := antigravityrelay.ExtractRequestModel(api, body)
 		stream := call == "streamGenerateContent" || strings.Contains(c.Request.URL.RawQuery, "alt=sse")
 
 		var answerMu sync.Mutex
