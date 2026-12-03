@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -213,5 +216,144 @@ func TestPacedHoldsACodexRequestThroughOverloads(t *testing.T) {
 	calls = 0
 	if _, err := paced(m, context.Background(), auth, opts, dispatch); err == nil || calls != 1 {
 		t.Fatalf("an unheld request: err = %v after %d calls, want the overload after 1", err, calls)
+	}
+}
+
+type outageStatsTestExecutor struct {
+	provider      string
+	execute       func(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error)
+	executeStream func(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error)
+}
+
+func (e *outageStatsTestExecutor) Identifier() string { return e.provider }
+
+func (e *outageStatsTestExecutor) Execute(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if e.execute == nil {
+		return cliproxyexecutor.Response{}, errors.New("not implemented")
+	}
+	return e.execute(ctx, auth, req, opts)
+}
+
+func (e *outageStatsTestExecutor) ExecuteStream(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	if e.executeStream == nil {
+		return nil, errors.New("not implemented")
+	}
+	return e.executeStream(ctx, auth, req, opts)
+}
+
+func (e *outageStatsTestExecutor) Refresh(_ context.Context, auth *Auth) (*Auth, error) {
+	return auth, nil
+}
+
+func (e *outageStatsTestExecutor) CountTokens(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, errors.New("not implemented")
+}
+
+func (e *outageStatsTestExecutor) HttpRequest(context.Context, *Auth, *http.Request) (*http.Response, error) {
+	return nil, errors.New("not implemented")
+}
+
+func TestOutageGateRecordsRetriedFailuresInCredentialStats(t *testing.T) {
+	restore := SetOutageGateTimingForTest(time.Millisecond, 4*time.Millisecond)
+	defer restore()
+
+	prevQueueEnabled := redisqueue.Enabled()
+	redisqueue.SetEnabled(true)
+	t.Cleanup(func() { redisqueue.SetEnabled(prevQueueEnabled) })
+	errCh, unsub := redisqueue.SubscribeErrors()
+	defer unsub()
+
+	m := NewManager(nil, nil, nil)
+	registered, errRegister := m.Register(WithSkipPersist(context.Background()), &Auth{
+		ID:       "codex-outage-stats",
+		Provider: "codex",
+		Status:   StatusActive,
+	})
+	if errRegister != nil {
+		t.Fatalf("register: %v", errRegister)
+	}
+	const model = "gpt-6.2-sol"
+	registry.GetGlobalRegistry().RegisterClient(registered.ID, registered.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(registered.ID) })
+
+	overloadErr := outageTestError{
+		status: http.StatusServiceUnavailable,
+		msg:    `{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}`,
+	}
+	streamAttempts := 0
+	var midFailed, midSuccess int64
+	var midCooled bool
+	m.RegisterExecutor(&outageStatsTestExecutor{
+		provider: "codex",
+		executeStream: func(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+			streamAttempts++
+			if streamAttempts <= 3 {
+				return nil, overloadErr
+			}
+			// Before the final attempt answers, all three failed attempts must
+			// already appear on the credential without cooling it down.
+			if live, ok := m.GetByID(registered.ID); ok && live != nil {
+				midSuccess = live.Success
+				midFailed = live.Failed
+				midCooled = live.Unavailable || live.Status != StatusActive || !live.NextRetryAfter.IsZero() || live.Quota.Exceeded || len(live.ModelStates) != 0
+			}
+			chunks := make(chan cliproxyexecutor.StreamChunk, 2)
+			chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.created\"}\n\n")}
+			chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.completed\"}\n\n")}
+			close(chunks)
+			return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	})
+
+	req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{}`)}
+	opts := cliproxyexecutor.Options{Stream: true, Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: model}}
+	streamRes, errExec := m.ExecuteStream(WithOutageHold(context.Background()), []string{"codex"}, req, opts)
+	if errExec != nil {
+		t.Fatalf("ExecuteStream returned error: %v", errExec)
+	}
+	for range streamRes.Chunks {
+	}
+	if streamAttempts != 4 {
+		t.Fatalf("streamAttempts = %d, want 4", streamAttempts)
+	}
+	if midSuccess != 0 || midFailed != 3 || midCooled {
+		t.Fatalf("mid-outage state = success=%d failed=%d cooled=%v, want 0/3/false", midSuccess, midFailed, midCooled)
+	}
+
+	gotAuth, ok := m.GetByID(registered.ID)
+	if !ok || gotAuth == nil {
+		t.Fatalf("GetByID(%q) = (%v, %v)", registered.ID, gotAuth, ok)
+	}
+	if gotAuth.Success != 1 || gotAuth.Failed != 3 {
+		t.Fatalf("totals = success=%d failed=%d, want 1/3", gotAuth.Success, gotAuth.Failed)
+	}
+	modelState := gotAuth.ModelStates[model]
+	modelCooled := modelState != nil && (modelState.Unavailable || modelState.Status != StatusActive || !modelState.NextRetryAfter.IsZero() || modelState.Quota.Exceeded)
+	if gotAuth.Unavailable || gotAuth.Status != StatusActive || !gotAuth.NextRetryAfter.IsZero() || gotAuth.Quota.Exceeded || modelCooled {
+		t.Fatalf("credential cooled after outage hold: unavailable=%v status=%v nextRetry=%v quota=%+v modelState=%+v",
+			gotAuth.Unavailable, gotAuth.Status, gotAuth.NextRetryAfter, gotAuth.Quota, modelState)
+	}
+
+	var bucketSuccess, bucketFailed int64
+	for _, b := range gotAuth.RecentRequestsSnapshot(time.Now()) {
+		bucketSuccess += b.Success
+		bucketFailed += b.Failed
+	}
+	if bucketSuccess != 1 || bucketFailed != 3 {
+		t.Fatalf("recent buckets = success=%d failed=%d, want 1/3", bucketSuccess, bucketFailed)
+	}
+
+	for i := range 3 {
+		select {
+		case payload := <-errCh:
+			if got := ojson.GetBytesNoCopy(payload, "status_code").Int(); got != http.StatusServiceUnavailable {
+				t.Fatalf("error event %d status_code = %d, want %d (%s)", i, got, http.StatusServiceUnavailable, string(payload))
+			}
+			if got := ojson.GetBytesNoCopy(payload, "model").String(); got != model {
+				t.Fatalf("error event %d model = %q, want %s", i, got, model)
+			}
+		default:
+			t.Fatalf("missing error event %d of 3", i+1)
+		}
 	}
 }
