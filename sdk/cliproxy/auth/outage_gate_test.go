@@ -183,13 +183,12 @@ func TestOutageBackoffsLeavesOutAGateThatHoldsNothingBack(t *testing.T) {
 	}
 }
 
-// A held request to a Codex account waits out overloads at the outage gate
-// and still goes through the account's 429 pacer.
-func TestPacedHoldsACodexRequestThroughOverloads(t *testing.T) {
+// Outage hold / backoff is temporarily disabled for Codex accounts, while
+// non-Codex accounts still wait out overloads at the outage gate.
+func TestPacedSkipsOutageGateForCodexAndHoldsOtherProviders(t *testing.T) {
 	restore := SetOutageGateTimingForTest(time.Millisecond, 4*time.Millisecond)
 	defer restore()
 	m := NewManager(nil, nil, nil)
-	auth := &Auth{ID: "paced-codex-auth", Provider: "codex", Status: StatusActive}
 	opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: "gpt-6.1-sol"}}
 	calls := 0
 	dispatch := func(context.Context) (string, error) {
@@ -200,7 +199,17 @@ func TestPacedHoldsACodexRequestThroughOverloads(t *testing.T) {
 		return "answer", nil
 	}
 
-	out, err := paced(m, WithOutageHold(context.Background()), auth, opts, dispatch)
+	codexAuth := &Auth{ID: "paced-codex-auth", Provider: "codex", Status: StatusActive}
+	if _, err := paced(m, WithOutageHold(context.Background()), codexAuth, opts, dispatch); err == nil || calls != 1 {
+		t.Fatalf("codex held request: err = %v after %d calls, want the overload after 1", err, calls)
+	}
+	if views := m.OutageBackoffs(time.Now()); len(views) != 0 {
+		t.Fatalf("codex outage backoffs = %+v, want none", views)
+	}
+
+	otherAuth := &Auth{ID: "paced-antigravity-auth", Provider: "antigravity", Status: StatusActive}
+	calls = 0
+	out, err := paced(m, WithOutageHold(context.Background()), otherAuth, opts, dispatch)
 	if err != nil || out != "answer" || calls != 4 {
 		t.Fatalf("out = %q err = %v after %d calls, want the answer after 4", out, err, calls)
 	}
@@ -213,7 +222,7 @@ func TestPacedHoldsACodexRequestThroughOverloads(t *testing.T) {
 		probes = append(probes, IsOutageProbe(ctx))
 		return dispatch(ctx)
 	}
-	if out, err := paced(m, WithOutageHold(context.Background()), auth, opts, marked); err != nil || out != "answer" {
+	if out, err := paced(m, WithOutageHold(context.Background()), otherAuth, opts, marked); err != nil || out != "answer" {
 		t.Fatalf("out = %q err = %v, want the answer", out, err)
 	}
 	if want := []bool{false, true, true, true}; len(probes) != len(want) || probes[0] || !probes[1] || !probes[2] || !probes[3] {
@@ -221,7 +230,7 @@ func TestPacedHoldsACodexRequestThroughOverloads(t *testing.T) {
 	}
 
 	calls = 0
-	if _, err := paced(m, context.Background(), auth, opts, dispatch); err == nil || calls != 1 {
+	if _, err := paced(m, context.Background(), otherAuth, opts, dispatch); err == nil || calls != 1 {
 		t.Fatalf("an unheld request: err = %v after %d calls, want the overload after 1", err, calls)
 	}
 }
@@ -272,14 +281,14 @@ func TestOutageGateRecordsRetriedFailuresInCredentialStats(t *testing.T) {
 
 	m := NewManager(nil, nil, nil)
 	registered, errRegister := m.Register(WithSkipPersist(context.Background()), &Auth{
-		ID:       "codex-outage-stats",
-		Provider: "codex",
+		ID:       "antigravity-outage-stats",
+		Provider: "antigravity",
 		Status:   StatusActive,
 	})
 	if errRegister != nil {
 		t.Fatalf("register: %v", errRegister)
 	}
-	const model = "gpt-6.2-sol"
+	const model = "gemini-4-neon-stats"
 	registry.GetGlobalRegistry().RegisterClient(registered.ID, registered.Provider, []*registry.ModelInfo{{ID: model}})
 	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(registered.ID) })
 
@@ -291,7 +300,7 @@ func TestOutageGateRecordsRetriedFailuresInCredentialStats(t *testing.T) {
 	var midFailed, midSuccess int64
 	var midCooled bool
 	m.RegisterExecutor(&outageStatsTestExecutor{
-		provider: "codex",
+		provider: "antigravity",
 		executeStream: func(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
 			streamAttempts++
 			if streamAttempts <= 3 {
@@ -314,7 +323,7 @@ func TestOutageGateRecordsRetriedFailuresInCredentialStats(t *testing.T) {
 
 	req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{}`)}
 	opts := cliproxyexecutor.Options{Stream: true, Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: model}}
-	streamRes, errExec := m.ExecuteStream(WithOutageHold(context.Background()), []string{"codex"}, req, opts)
+	streamRes, errExec := m.ExecuteStream(WithOutageHold(context.Background()), []string{"antigravity"}, req, opts)
 	if errExec != nil {
 		t.Fatalf("ExecuteStream returned error: %v", errExec)
 	}
@@ -409,10 +418,10 @@ func TestOutageHoldFailsOverToHealthyCredentialBeforeWaiting(t *testing.T) {
 	})
 	m := NewManager(nil, selector, nil)
 
-	const model = "gpt-6.2-sol-failover"
+	const model = "gemini-4-neon-failover"
 	authA, errA := m.Register(WithSkipPersist(context.Background()), &Auth{
-		ID:         "codex-primary-overloaded",
-		Provider:   "codex",
+		ID:         "gemini-primary-overloaded",
+		Provider:   "gemini",
 		Status:     StatusActive,
 		Attributes: map[string]string{"priority": "1"},
 	})
@@ -420,8 +429,8 @@ func TestOutageHoldFailsOverToHealthyCredentialBeforeWaiting(t *testing.T) {
 		t.Fatalf("register primary: %v", errA)
 	}
 	authB, errB := m.Register(WithSkipPersist(context.Background()), &Auth{
-		ID:       "codex-secondary-healthy",
-		Provider: "codex",
+		ID:       "gemini-secondary-healthy",
+		Provider: "gemini",
 		Status:   StatusActive,
 	})
 	if errB != nil {
@@ -442,7 +451,7 @@ func TestOutageHoldFailsOverToHealthyCredentialBeforeWaiting(t *testing.T) {
 	callsByAuth := map[string]int{}
 	primaryOverloaded := true
 	m.RegisterExecutor(&outageStatsTestExecutor{
-		provider: "codex",
+		provider: "gemini",
 		executeStream: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
 			mu.Lock()
 			callsByAuth[auth.ID]++
@@ -466,7 +475,7 @@ func TestOutageHoldFailsOverToHealthyCredentialBeforeWaiting(t *testing.T) {
 	}
 
 	// First request hits overloaded primary (1h gate), immediately fails over to secondary without waiting.
-	res1, err1 := m.ExecuteStream(WithOutageHold(context.Background()), []string{"codex"}, req, opts)
+	res1, err1 := m.ExecuteStream(WithOutageHold(context.Background()), []string{"gemini"}, req, opts)
 	if err1 != nil {
 		t.Fatalf("first ExecuteStream failed: %v", err1)
 	}
@@ -474,7 +483,7 @@ func TestOutageHoldFailsOverToHealthyCredentialBeforeWaiting(t *testing.T) {
 	}
 
 	// Second request sees primary's closed gate, skips it without sending an upstream call, and succeeds on secondary.
-	res2, err2 := m.ExecuteStream(WithOutageHold(context.Background()), []string{"codex"}, req, opts)
+	res2, err2 := m.ExecuteStream(WithOutageHold(context.Background()), []string{"gemini"}, req, opts)
 	if err2 != nil {
 		t.Fatalf("second ExecuteStream failed: %v", err2)
 	}
@@ -499,7 +508,7 @@ func TestOutageHoldFailsOverToHealthyCredentialBeforeWaiting(t *testing.T) {
 	primaryOverloaded = false
 	gates.mu.Unlock()
 
-	res3, err3 := m.ExecuteStream(WithOutageHold(context.Background()), []string{"codex"}, req, opts)
+	res3, err3 := m.ExecuteStream(WithOutageHold(context.Background()), []string{"gemini"}, req, opts)
 	if err3 != nil {
 		t.Fatalf("third ExecuteStream failed: %v", err3)
 	}
@@ -519,10 +528,10 @@ func TestOutageHoldWaitsAcrossAllCredentialsWhenAllOverloaded(t *testing.T) {
 	defer restore()
 
 	m := NewManager(nil, nil, nil)
-	const model = "gpt-6.2-sol-all-overloaded"
+	const model = "gemini-4-neon-all-overloaded"
 	authA, errA := m.Register(WithSkipPersist(context.Background()), &Auth{
-		ID:         "codex-all-a",
-		Provider:   "codex",
+		ID:         "gemini-all-a",
+		Provider:   "gemini",
 		Status:     StatusActive,
 		Attributes: map[string]string{"priority": "1"},
 	})
@@ -530,8 +539,8 @@ func TestOutageHoldWaitsAcrossAllCredentialsWhenAllOverloaded(t *testing.T) {
 		t.Fatalf("register a: %v", errA)
 	}
 	authB, errB := m.Register(WithSkipPersist(context.Background()), &Auth{
-		ID:       "codex-all-b",
-		Provider: "codex",
+		ID:       "gemini-all-b",
+		Provider: "gemini",
 		Status:   StatusActive,
 	})
 	if errB != nil {
@@ -551,7 +560,7 @@ func TestOutageHoldWaitsAcrossAllCredentialsWhenAllOverloaded(t *testing.T) {
 	var mu sync.Mutex
 	calls := map[string]int{}
 	m.RegisterExecutor(&outageStatsTestExecutor{
-		provider: "codex",
+		provider: "gemini",
 		execute: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 			mu.Lock()
 			calls[auth.ID]++
@@ -581,7 +590,7 @@ func TestOutageHoldWaitsAcrossAllCredentialsWhenAllOverloaded(t *testing.T) {
 
 	req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{}`)}
 	opts := cliproxyexecutor.Options{Stream: true, Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: model}}
-	res, errStream := m.ExecuteStream(WithOutageHold(context.Background()), []string{"codex"}, req, opts)
+	res, errStream := m.ExecuteStream(WithOutageHold(context.Background()), []string{"gemini"}, req, opts)
 	if errStream != nil {
 		t.Fatalf("ExecuteStream returned error while secondary recovered: %v", errStream)
 	}
@@ -594,7 +603,7 @@ func TestOutageHoldWaitsAcrossAllCredentialsWhenAllOverloaded(t *testing.T) {
 	calls[authB.ID] = 0
 	mu.Unlock()
 	execOpts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: model}}
-	if _, errExec := m.Execute(WithOutageHold(context.Background()), []string{"codex"}, req, execOpts); errExec != nil {
+	if _, errExec := m.Execute(WithOutageHold(context.Background()), []string{"gemini"}, req, execOpts); errExec != nil {
 		t.Fatalf("Execute returned error while secondary recovered: %v", errExec)
 	}
 }
