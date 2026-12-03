@@ -462,6 +462,8 @@ func isPreservedPointerBoolPath(path []string) bool {
 	switch path[len(path)-1] {
 	case "cache-user-id", "disable-cooling", "oauth-include-create-api-key":
 		return true
+	case "enabled":
+		return len(path) == 3 && path[0] == "routing" && path[1] == "outage-hold"
 	case "openapi":
 		switch len(path) {
 		case 2:
