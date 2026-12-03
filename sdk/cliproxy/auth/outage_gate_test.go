@@ -6,10 +6,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -36,37 +39,41 @@ func TestOutageGateBacksOffToFiveMinutesAndRampsBackUp(t *testing.T) {
 	if interval != time.Second {
 		t.Fatalf("first failure: wait %s, want 1s", interval)
 	}
-	// Doubling up to five minutes, one probe at a time, the oldest request first.
+	// Doubling up to five minutes, one probe at a time, rotating failed probes
+	// to the back of the queue so one failing request cannot starve the next.
+	front, back := a, b
 	for _, want := range []time.Duration{2, 4, 8, 16, 32, 64, 128, 256, 300, 300} {
-		if next := s.admit(key, b, now); next.dispatch {
+		if next := s.admit(key, back, now); next.dispatch {
 			t.Fatalf("a newer request got ahead of the waiting one: %+v", next)
 		}
-		if next := s.admit(key, a, now); next.dispatch || next.wait != interval {
+		if next := s.admit(key, front, now); next.dispatch || next.wait != interval {
 			t.Fatalf("before the wait: %+v, want to wait %s", next, interval)
 		}
 		now = now.Add(interval)
-		if next := s.admit(key, a, now); !next.dispatch || !next.probe {
+		if next := s.admit(key, front, now); !next.dispatch || !next.probe {
 			t.Fatalf("after the wait: %+v, want the probe", next)
 		}
-		if next := s.admit(key, b, now); next.dispatch {
+		if next := s.admit(key, back, now); next.dispatch {
 			t.Fatalf("a second request went out while the probe is out: %+v", next)
 		}
-		interval, _ = s.failed(key, a, true, now)
+		interval, _ = s.failed(key, front, true, now)
 		if interval != want*time.Second {
 			t.Fatalf("refused probe: wait %s, want %s", interval, want*time.Second)
 		}
+		front, back = back, front
 	}
 	// Each answered probe halves the wait; below a second the gate opens.
 	for _, want := range []time.Duration{150 * time.Second, 75 * time.Second, 37500 * time.Millisecond, 18750 * time.Millisecond, 9375 * time.Millisecond, 4687500 * time.Microsecond, 2343750 * time.Microsecond, 1171875 * time.Microsecond, 0} {
 		now = now.Add(interval)
-		if next := s.admit(key, a, now); !next.dispatch || !next.probe {
+		if next := s.admit(key, front, now); !next.dispatch || !next.probe {
 			t.Fatalf("after the wait: %+v, want the probe", next)
 		}
 		interval, _ = s.answered(key, true, now)
 		if interval != want {
 			t.Fatalf("answered probe: wait %s, want %s", interval, want)
 		}
-		s.failed(key, a, false, now) // put a back in line for the next round
+		s.failed(key, front, false, now) // put the ticket back at the tail for the next round
+		front, back = back, front
 		if want == 0 {
 			break
 		}
@@ -355,5 +362,297 @@ func TestOutageGateRecordsRetriedFailuresInCredentialStats(t *testing.T) {
 		default:
 			t.Fatalf("missing error event %d of 3", i+1)
 		}
+	}
+}
+
+func TestOutageGateRotatesFailedProbeBehindWaitingRequests(t *testing.T) {
+	s := &outageGates{gates: map[string]*outageGate{}}
+	const key = "auth\x00model"
+	now := time.Unix(100, 0)
+	a, b, c := s.newTicket(), s.newTicket(), s.newTicket()
+
+	s.admit(key, a, now)
+	s.failed(key, a, false, now) // closes gate for 1s, queue: [a]
+	s.admit(key, b, now)         // queue: [a, b]
+	s.admit(key, c, now)         // queue: [a, b, c]
+
+	now = now.Add(time.Second)
+	if next := s.admit(key, a, now); !next.dispatch || !next.probe {
+		t.Fatalf("first probe = %+v, want a to probe", next)
+	}
+	// a fails its probe and must move behind b and c.
+	s.failed(key, a, true, now)
+
+	now = now.Add(2 * time.Second)
+	if next := s.admit(key, a, now); next.dispatch {
+		t.Fatalf("a cut ahead of b after failing its probe: %+v", next)
+	}
+	if next := s.admit(key, b, now); !next.dispatch || !next.probe {
+		t.Fatalf("second probe = %+v, want b to probe next", next)
+	}
+	s.failed(key, b, true, now)
+
+	now = now.Add(4 * time.Second)
+	if next := s.admit(key, c, now); !next.dispatch || !next.probe {
+		t.Fatalf("third probe = %+v, want c to probe next", next)
+	}
+}
+
+func TestOutageHoldFailsOverToHealthyCredentialBeforeWaiting(t *testing.T) {
+	restore := SetOutageGateTimingForTest(time.Hour, time.Hour)
+	defer restore()
+
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		TTL:      time.Hour,
+		RebindOn: "quota",
+	})
+	m := NewManager(nil, selector, nil)
+
+	const model = "gpt-6.2-sol-failover"
+	authA, errA := m.Register(WithSkipPersist(context.Background()), &Auth{
+		ID:         "codex-primary-overloaded",
+		Provider:   "codex",
+		Status:     StatusActive,
+		Attributes: map[string]string{"priority": "1"},
+	})
+	if errA != nil {
+		t.Fatalf("register primary: %v", errA)
+	}
+	authB, errB := m.Register(WithSkipPersist(context.Background()), &Auth{
+		ID:       "codex-secondary-healthy",
+		Provider: "codex",
+		Status:   StatusActive,
+	})
+	if errB != nil {
+		t.Fatalf("register secondary: %v", errB)
+	}
+	registry.GetGlobalRegistry().RegisterClient(authA.ID, authA.Provider, []*registry.ModelInfo{{ID: model}})
+	registry.GetGlobalRegistry().RegisterClient(authB.ID, authB.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(authA.ID)
+		registry.GetGlobalRegistry().UnregisterClient(authB.ID)
+	})
+
+	overloadErr := outageTestError{
+		status: http.StatusServiceUnavailable,
+		msg:    `{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}`,
+	}
+	var mu sync.Mutex
+	callsByAuth := map[string]int{}
+	primaryOverloaded := true
+	m.RegisterExecutor(&outageStatsTestExecutor{
+		provider: "codex",
+		executeStream: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+			mu.Lock()
+			callsByAuth[auth.ID]++
+			failPrimary := primaryOverloaded && auth.ID == authA.ID
+			mu.Unlock()
+			if failPrimary {
+				return nil, overloadErr
+			}
+			chunks := make(chan cliproxyexecutor.StreamChunk, 1)
+			chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.completed\",\"auth\":\"" + auth.ID + "\"}\n\n")}
+			close(chunks)
+			return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	})
+
+	req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{"prompt_cache_key":"sess-failover-1"}`)}
+	opts := cliproxyexecutor.Options{
+		Stream:   true,
+		Headers:  http.Header{"Session_id": []string{"sess-failover-1"}},
+		Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: model},
+	}
+
+	// First request hits overloaded primary (1h gate), immediately fails over to secondary without waiting.
+	res1, err1 := m.ExecuteStream(WithOutageHold(context.Background()), []string{"codex"}, req, opts)
+	if err1 != nil {
+		t.Fatalf("first ExecuteStream failed: %v", err1)
+	}
+	for range res1.Chunks {
+	}
+
+	// Second request sees primary's closed gate, skips it without sending an upstream call, and succeeds on secondary.
+	res2, err2 := m.ExecuteStream(WithOutageHold(context.Background()), []string{"codex"}, req, opts)
+	if err2 != nil {
+		t.Fatalf("second ExecuteStream failed: %v", err2)
+	}
+	for range res2.Chunks {
+	}
+
+	mu.Lock()
+	gotPrimaryCalls := callsByAuth[authA.ID]
+	gotSecondaryCalls := callsByAuth[authB.ID]
+	mu.Unlock()
+	if gotPrimaryCalls != 1 || gotSecondaryCalls != 2 {
+		t.Fatalf("calls = primary:%d secondary:%d, want primary:1 secondary:2", gotPrimaryCalls, gotSecondaryCalls)
+	}
+	if liveA, ok := m.GetByID(authA.ID); !ok || liveA.Failed != 1 || liveA.Unavailable {
+		t.Fatalf("primary state = %+v, want Failed=1 and uncooled", liveA)
+	}
+
+	// Advance primary's gate past nextAt and heal primary: the next request probes primary and succeeds on it.
+	gates := m.outageGates()
+	gates.mu.Lock()
+	gates.gate(authA.ID + "\x00" + model).nextAt = time.Now().Add(-time.Second)
+	primaryOverloaded = false
+	gates.mu.Unlock()
+
+	res3, err3 := m.ExecuteStream(WithOutageHold(context.Background()), []string{"codex"}, req, opts)
+	if err3 != nil {
+		t.Fatalf("third ExecuteStream failed: %v", err3)
+	}
+	for range res3.Chunks {
+	}
+	mu.Lock()
+	gotPrimaryCalls = callsByAuth[authA.ID]
+	gotSecondaryCalls = callsByAuth[authB.ID]
+	mu.Unlock()
+	if gotPrimaryCalls != 2 || gotSecondaryCalls != 2 {
+		t.Fatalf("after primary recovery calls = primary:%d secondary:%d, want primary:2 secondary:2", gotPrimaryCalls, gotSecondaryCalls)
+	}
+}
+
+func TestOutageHoldWaitsAcrossAllCredentialsWhenAllOverloaded(t *testing.T) {
+	restore := SetOutageGateTimingForTest(2*time.Millisecond, 4*time.Millisecond)
+	defer restore()
+
+	m := NewManager(nil, nil, nil)
+	const model = "gpt-6.2-sol-all-overloaded"
+	authA, errA := m.Register(WithSkipPersist(context.Background()), &Auth{
+		ID:         "codex-all-a",
+		Provider:   "codex",
+		Status:     StatusActive,
+		Attributes: map[string]string{"priority": "1"},
+	})
+	if errA != nil {
+		t.Fatalf("register a: %v", errA)
+	}
+	authB, errB := m.Register(WithSkipPersist(context.Background()), &Auth{
+		ID:       "codex-all-b",
+		Provider: "codex",
+		Status:   StatusActive,
+	})
+	if errB != nil {
+		t.Fatalf("register b: %v", errB)
+	}
+	registry.GetGlobalRegistry().RegisterClient(authA.ID, authA.Provider, []*registry.ModelInfo{{ID: model}})
+	registry.GetGlobalRegistry().RegisterClient(authB.ID, authB.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(authA.ID)
+		registry.GetGlobalRegistry().UnregisterClient(authB.ID)
+	})
+
+	overloadErr := outageTestError{
+		status: http.StatusServiceUnavailable,
+		msg:    `{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}`,
+	}
+	var mu sync.Mutex
+	calls := map[string]int{}
+	m.RegisterExecutor(&outageStatsTestExecutor{
+		provider: "codex",
+		execute: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+			mu.Lock()
+			calls[auth.ID]++
+			countB := calls[authB.ID]
+			mu.Unlock()
+			// authA stays overloaded; authB recovers on its second attempt (first probe).
+			if auth.ID == authA.ID || countB < 2 {
+				return cliproxyexecutor.Response{}, overloadErr
+			}
+			return cliproxyexecutor.Response{Payload: []byte(`{"status":"completed"}`)}, nil
+		},
+		executeStream: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+			mu.Lock()
+			calls[auth.ID]++
+			countB := calls[authB.ID]
+			mu.Unlock()
+			// authA stays overloaded; authB recovers on its second attempt (first probe).
+			if auth.ID == authA.ID || countB < 2 {
+				return nil, overloadErr
+			}
+			chunks := make(chan cliproxyexecutor.StreamChunk, 1)
+			chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.completed\"}\n\n")}
+			close(chunks)
+			return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	})
+
+	req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{}`)}
+	opts := cliproxyexecutor.Options{Stream: true, Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: model}}
+	res, errStream := m.ExecuteStream(WithOutageHold(context.Background()), []string{"codex"}, req, opts)
+	if errStream != nil {
+		t.Fatalf("ExecuteStream returned error while secondary recovered: %v", errStream)
+	}
+	for range res.Chunks {
+	}
+
+	// Non-streaming Execute must also fail over to authB without hanging on authA.
+	mu.Lock()
+	calls[authA.ID] = 0
+	calls[authB.ID] = 0
+	mu.Unlock()
+	execOpts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: model}}
+	if _, errExec := m.Execute(WithOutageHold(context.Background()), []string{"codex"}, req, execOpts); errExec != nil {
+		t.Fatalf("Execute returned error while secondary recovered: %v", errExec)
+	}
+}
+
+func TestHandoffFrozenResultDoesNotCoolCredential(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	const model = "gpt-6.2-sol-handoff"
+	registered, errRegister := m.Register(WithSkipPersist(context.Background()), &Auth{
+		ID:       "codex-handoff-frozen",
+		Provider: "codex",
+		Status:   StatusActive,
+	})
+	if errRegister != nil {
+		t.Fatalf("register: %v", errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient(registered.ID, registered.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(registered.ID) })
+
+	m.RegisterExecutor(&outageStatsTestExecutor{
+		provider: "codex",
+		executeStream: func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+			return nil, handoff.NoteFrozen(ctx)
+		},
+	})
+
+	req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{}`)}
+	opts := cliproxyexecutor.Options{Stream: true, Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: model}}
+	_, errStream := m.ExecuteStream(WithOutageHold(context.Background()), []string{"codex"}, req, opts)
+	if !errors.Is(errStream, handoff.ErrFrozen) {
+		t.Fatalf("ExecuteStream err = %v, want handoff.ErrFrozen", errStream)
+	}
+	live, ok := m.GetByID(registered.ID)
+	if !ok || live == nil {
+		t.Fatalf("GetByID(%q) = (%v, %v)", registered.ID, live, ok)
+	}
+	if live.Unavailable || live.Failed != 0 || len(live.ModelStates) != 0 {
+		t.Fatalf("handoff.ErrFrozen mutated credential state: unavailable=%v failed=%d modelStates=%+v",
+			live.Unavailable, live.Failed, live.ModelStates)
+	}
+
+	// An older process forwarding handoff.ErrFrozen over the handoff stream must
+	// also be ignored by ApplyHandoffResult in the new process.
+	raw, errMarshal := json.Marshal(handoffResult{
+		AuthID:   registered.ID,
+		Provider: "codex",
+		Model:    model,
+		Success:  false,
+		Error:    &Error{Message: handoff.ErrFrozen.Error()},
+	})
+	if errMarshal != nil {
+		t.Fatalf("marshal handoffResult: %v", errMarshal)
+	}
+	if errApply := m.ApplyHandoffResult(context.Background(), raw); errApply != nil {
+		t.Fatalf("ApplyHandoffResult: %v", errApply)
+	}
+	live, _ = m.GetByID(registered.ID)
+	if live.Unavailable || live.Failed != 0 || len(live.ModelStates) != 0 {
+		t.Fatalf("ApplyHandoffResult cooled credential on handoff.ErrFrozen: unavailable=%v failed=%d modelStates=%+v",
+			live.Unavailable, live.Failed, live.ModelStates)
 	}
 }
