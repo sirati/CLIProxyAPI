@@ -12,6 +12,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
@@ -1154,7 +1155,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
 		durationStream := time.Since(startStream)
 		if errStream != nil {
-			if isHomeExecutorPluginUnavailableError(errStream) {
+			if isHomeExecutorPluginUnavailableError(errStream) || errors.Is(errStream, handoff.ErrFrozen) || isOutageDeferredError(errStream) {
 				abandonAttempt(streamResult)
 				return nil, errStream
 			}
@@ -1188,6 +1189,10 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 					errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
 					durationRetry := time.Since(startRetry)
 					if errStream != nil {
+						if errors.Is(errStream, handoff.ErrFrozen) || isOutageDeferredError(errStream) {
+							abandonAttempt(streamResult)
+							return nil, errStream
+						}
 						if errCtx := execCtx.Err(); errCtx != nil {
 							abandonCanceledAttempt(streamResult, errStream)
 							return nil, errCtx
@@ -1298,6 +1303,10 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 					retryStream, retryErr = validateStreamResult(retryStream, retryErr)
 					retryErr = markUpstreamExecutionAttemptFromContext(attemptCtx, retryErr)
 					if retryErr != nil {
+						if errors.Is(retryErr, handoff.ErrFrozen) || isOutageDeferredError(retryErr) {
+							abandonAttempt(retryStream)
+							return nil, retryErr
+						}
 						if errCtx := execCtx.Err(); errCtx != nil {
 							abandonCanceledAttempt(retryStream, retryErr)
 							return nil, errCtx

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
@@ -79,6 +80,11 @@ func forwardHandoffResult(result Result) bool {
 	if !handoff.Frozen() {
 		return false
 	}
+	// Never forward a synthetic handoff freeze error as an upstream failure;
+	// doing so would cool down a healthy credential in the new process.
+	if !result.Success && result.Error != nil && strings.Contains(result.Error.Message, handoff.ErrFrozen.Error()) {
+		return true
+	}
 	forwarded := handoffResult{
 		AuthID: result.AuthID, Provider: result.Provider, Model: result.Model, RouteModel: result.RouteModel,
 		Success: result.Success, RetryAfter: result.RetryAfter, CredentialScope: result.CredentialScope,
@@ -103,6 +109,11 @@ func (m *Manager) ApplyHandoffResult(ctx context.Context, data json.RawMessage) 
 	var forwarded handoffResult
 	if errDecode := json.Unmarshal(data, &forwarded); errDecode != nil {
 		return errDecode
+	}
+	// Ignore synthetic handoff freeze errors forwarded by an older binary so
+	// they never cool down healthy credentials in the new process.
+	if !forwarded.Success && forwarded.Error != nil && strings.Contains(forwarded.Error.Message, handoff.ErrFrozen.Error()) {
+		return nil
 	}
 	m.MarkResult(ctx, Result{
 		AuthID: forwarded.AuthID, Provider: forwarded.Provider, Model: forwarded.Model,
