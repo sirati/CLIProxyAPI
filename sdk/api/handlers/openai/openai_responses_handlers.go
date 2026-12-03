@@ -28,7 +28,6 @@ import (
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
-	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
@@ -1122,13 +1121,8 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 	deliveryCtx, finishDelivery := usage.WithStreamDelivery(context.Background())
 	defer finishDelivery(context.Canceled)
 	cliCtx, cancelExecution := h.GetContextWithCancel(h, c, deliveryCtx)
-	// Codex waits for a response as long as it takes, but a turn it retries
-	// for ten minutes is ended by T3 Code. So an overloaded upstream is waited
-	// out in the proxy, one try at a time per credential and model, and Codex
-	// sees a slow start instead of the failure.
-	if isCodexResponsesClientRequest(c) {
-		cliCtx = coreauth.WithOutageHold(cliCtx)
-	}
+	// Outage hold / backoff is temporarily disabled for Codex clients so
+	// upstream overload responses are not queued behind the per-credential gate.
 	cliCancel := func(err error) {
 		finishDelivery(err)
 		cancelExecution(err)
