@@ -239,6 +239,13 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.Routing.Strategy != newCfg.Routing.Strategy {
 		changes = append(changes, fmt.Sprintf("routing.strategy: %s -> %s", oldCfg.Routing.Strategy, newCfg.Routing.Strategy))
 	}
+	if !reflect.DeepEqual(oldCfg.Routing.OutageHold, newCfg.Routing.OutageHold) {
+		changes = append(changes, fmt.Sprintf(
+			"routing.outage-hold: enabled=%v disabled-providers=%v max-backoff=%q -> enabled=%v disabled-providers=%v max-backoff=%q",
+			oldCfg.Routing.OutageHold.IsEnabled(), oldCfg.Routing.OutageHold.DisabledProviders, oldCfg.Routing.OutageHold.MaxBackoff,
+			newCfg.Routing.OutageHold.IsEnabled(), newCfg.Routing.OutageHold.DisabledProviders, newCfg.Routing.OutageHold.MaxBackoff,
+		))
+	}
 	if !reflect.DeepEqual(oldCfg.Payload, newCfg.Payload) {
 		changes = appendPayloadConfigChanges(changes, oldCfg.Payload, newCfg.Payload)
 	}
