@@ -299,7 +299,9 @@ func throughOutages[T any](m *Manager, ctx context.Context, auth *Auth, opts cli
 		if res, ok := any(out).(*cliproxyexecutor.StreamResult); ok && res != nil && res.Chunks != nil {
 			discardStreamChunks(res.Chunks)
 		}
-		interval, waiting := gates.failed(key, ticket, next.probe, time.Now())
+		now := time.Now()
+		m.recordRetriedFailure(auth, opts, err, now)
+		interval, waiting := gates.failed(key, ticket, next.probe, now)
 		log.Infof("outage gate: %s on %s failed (probe=%v: %s); next try in %s (%d waiting)", model, auth.ID, next.probe, outageLogText(err), interval, waiting)
 	}
 }
