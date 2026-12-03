@@ -262,6 +262,18 @@ func (t *codexThrottle) abandoned(authID string) {
 	t.pace(authID).resolveProbeLocked()
 }
 
+func (t *codexThrottle) clearAuth(authID string) {
+	if t == nil || strings.TrimSpace(authID) == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if p := t.paces[authID]; p != nil {
+		p.resolveProbeLocked()
+		delete(t.paces, authID)
+	}
+}
+
 func (p *codexPace) resolveProbeLocked() {
 	if p.probe != nil {
 		close(p.probe)
@@ -311,11 +323,13 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 }
 
 // paced runs dispatch for a request held through outages at the gate of its
-// credential and model (excluding Codex while outage backoff is disabled for
-// Codex), and for a Codex account at the account's 429 pace.
+// credential and model when outage holding is enabled for that provider, and
+// for a Codex account at the account's 429 pace.
 func paced[T any](m *Manager, ctx context.Context, auth *Auth, opts cliproxyexecutor.Options, dispatch func(context.Context) (T, error)) (T, error) {
-	if m != nil && auth != nil && auth.Provider != "codex" && holdsThroughOutages(ctx) {
-		return throughOutages(m, ctx, auth, opts, dispatch)
+	if m != nil && auth != nil && holdsThroughOutages(ctx) && m.OutageHoldEnabledForProvider(auth.Provider) {
+		return throughOutages(m, ctx, auth, opts, func(ctx context.Context) (T, error) {
+			return pacedCodex(m, ctx, auth, opts, dispatch)
+		})
 	}
 	return pacedCodex(m, ctx, auth, opts, dispatch)
 }

@@ -244,6 +244,13 @@ routing:
   # session-affinity-rebind-on-models:
   #   - "claude-fable-5-2"
 
+  # Proxy-side outage holding and per-credential probe backoff for clients that
+  # wait through upstream overload errors (hot-reloadable).
+  # outage-hold:
+  #   enabled: true
+  #   disabled-providers: []   # e.g. ["codex"] to bypass outage backoff for Codex
+  #   max-backoff: "5m"        # cap on exponential probe wait (e.g. "1m", "5m")
+
   # Per Claude or Codex credential (auth file fields, e.g. via PATCH /auth-files/fields),
   # checked every 5 minutes against the provider usage endpoint (Claude GET /api/oauth/usage,
   # Codex GET chatgpt.com/backend-api/wham/usage; Codex team plans use their monthly window):

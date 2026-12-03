@@ -178,6 +178,7 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 		m.homeSessionAliases.clear()
 	}
 	m.runtimeConfig.Store(cfg)
+	m.reconcileOutageHoldConfig(previousCfg, cfg)
 	if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) {
 		m.rescheduleAntigravityRefreshLoop()
 	}
@@ -1248,6 +1249,8 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	if m.scheduler != nil && snapshot != nil {
 		m.scheduler.upsertAuth(snapshot)
 	}
+	m.resetOutageGatesForAuth(authID, true)
+	m.codexThrottle().clearAuth(authID)
 	if errPersist != nil {
 		return nil, nil, errPersist
 	}
