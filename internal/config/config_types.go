@@ -712,6 +712,64 @@ type RoutingConfig struct {
 	// Matching ignores case and thinking suffixes (e.g. "claude-fable-5-2(high)" matches
 	// "claude-fable-5-2"). Empty by default. Ignored when SessionAffinity is false.
 	SessionAffinityRebindOnModels []string `yaml:"session-affinity-rebind-on-models,omitempty" json:"session-affinity-rebind-on-models,omitempty"`
+
+	// OutageHold configures proxy-side outage holding and per-credential backoff
+	// for clients that wait through upstream capacity overloads.
+	OutageHold OutageHoldConfig `yaml:"outage-hold,omitempty" json:"outage-hold,omitempty"`
+}
+
+// OutageHoldConfig configures proxy-side outage holding and backoff for
+// clients that wait through upstream capacity overloads.
+type OutageHoldConfig struct {
+	// Enabled controls whether outage holding is active. Defaults to true when omitted.
+	Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+
+	// DisabledProviders lists provider names (for example "codex", "antigravity",
+	// "gemini") for which outage holding and backoff are bypassed. Matching is
+	// case-insensitive.
+	DisabledProviders []string `yaml:"disabled-providers,omitempty" json:"disabled-providers,omitempty"`
+
+	// MaxBackoff caps the exponential probe backoff interval (for example "1m" or
+	// "5m"). Defaults to "5m" when empty or invalid.
+	MaxBackoff string `yaml:"max-backoff,omitempty" json:"max-backoff,omitempty"`
+}
+
+// IsEnabled reports whether outage holding is globally enabled.
+func (c OutageHoldConfig) IsEnabled() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
+// IsEnabledForProvider reports whether outage holding is enabled for provider.
+func (c OutageHoldConfig) IsEnabledForProvider(provider string) bool {
+	if !c.IsEnabled() {
+		return false
+	}
+	target := strings.ToLower(strings.TrimSpace(provider))
+	if target == "" {
+		return true
+	}
+	for _, entry := range c.DisabledProviders {
+		if strings.ToLower(strings.TrimSpace(entry)) == target {
+			return false
+		}
+	}
+	return true
+}
+
+// MaxBackoffDuration parses MaxBackoff, returning fallback when empty or non-positive.
+func (c OutageHoldConfig) MaxBackoffDuration(fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(c.MaxBackoff)
+	if raw == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return fallback
+	}
+	return d
 }
 
 // OAuthModelAlias defines a model ID alias for a specific channel.
