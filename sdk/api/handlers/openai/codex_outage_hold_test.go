@@ -105,10 +105,9 @@ func postCodexHoldRequest(router *gin.Engine, model string, headers map[string]s
 	return recorder
 }
 
-// T3 Code runs Codex under its own name ("T3 Code/0.171.0" in the user agent
-// and originator); Codex's own headers still mark it. Its stream waits out an
-// overload instead of failing.
-func TestCodexClientStreamWaitsOutAnOverload(t *testing.T) {
+// Outage hold / backoff is temporarily disabled for Codex streams, so an
+// overload is returned immediately after a single upstream attempt.
+func TestCodexClientStreamDoesNotWaitOutAnOverload(t *testing.T) {
 	executor := &codexHoldExecutor{id: "codex-hold-overload", failures: 3}
 	router, model := newCodexHoldRouter(t, executor)
 
@@ -118,14 +117,8 @@ func TestCodexClientStreamWaitsOutAnOverload(t *testing.T) {
 		"X-Codex-Window-Id": "window-1",
 	})
 
-	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "response.completed") {
-		t.Fatalf("status = %d body = %q, want the completed response", recorder.Code, recorder.Body.String())
-	}
-	if strings.Contains(recorder.Body.String(), "overloaded") {
-		t.Fatalf("the overload reached the client: %q", recorder.Body.String())
-	}
-	if got := executor.Calls(); got != 4 {
-		t.Fatalf("upstream calls = %d, want 4", got)
+	if recorder.Code == http.StatusOK || executor.Calls() != 1 {
+		t.Fatalf("status = %d after %d calls, want the overload after 1", recorder.Code, executor.Calls())
 	}
 }
 
