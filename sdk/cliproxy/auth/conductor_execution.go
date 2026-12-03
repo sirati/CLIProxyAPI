@@ -1986,7 +1986,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				if errWait := outageLoop.waitDeferred(ctx, m, false); errWait != nil {
 					return cliproxyexecutor.Response{}, errWait
 				}
-				continue
+				if outageLoop.hasReady() {
+					continue
+				}
 			}
 			if lastErr != nil {
 				return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, upstreamErr)
@@ -2017,8 +2019,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			pickOpts = withHomeAuthCount(pickOpts, homeAuthCount)
 			pickOpts = withHomeExcludedAuthIDs(pickOpts, tried)
 		}
-		pickCallOpts, pickTried, outageReady := outageLoop.preparePick(pickOpts, tried)
-		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickCallOpts, pickTried)
+		auth, executor, provider, outageReady, errPick := m.pickMixedWithOutageLoop(ctx, providers, routeModel, &pickOpts, tried, outageLoop)
 		if errPick == nil {
 			updateInFlightScopeProvider(ctx, provider)
 		}
@@ -2776,7 +2777,9 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				if errWait := outageLoop.waitDeferred(ctx, m, false); errWait != nil {
 					return nil, errWait
 				}
-				continue
+				if outageLoop.hasReady() {
+					continue
+				}
 			}
 			if lastErr != nil {
 				preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
@@ -2827,10 +2830,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				provider = selection.Provider
 			}
 		} else {
-			var pickCallOpts cliproxyexecutor.Options
-			var pickTried map[string]struct{}
-			pickCallOpts, pickTried, outageReady = outageLoop.preparePick(pickOpts, tried)
-			auth, executor, provider, errPick = m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickCallOpts, pickTried)
+			auth, executor, provider, outageReady, errPick = m.pickMixedWithOutageLoop(ctx, providers, routeModel, &pickOpts, tried, outageLoop)
 			if errPick == nil {
 				updateInFlightScopeProvider(ctx, provider)
 			}

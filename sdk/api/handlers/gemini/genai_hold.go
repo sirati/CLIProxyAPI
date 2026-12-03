@@ -312,7 +312,10 @@ func genaiContinuation(rawJSON []byte, text string) []byte {
 // client, holding the stream through transient failures (see above).
 func (h *GeminiAPIHandler) handleGenAIStream(c *gin.Context, flusher http.Flusher, modelName string, rawJSON []byte) {
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
-	execCtx := coreauth.WithOutageHold(cliCtx)
+	execCtx := cliCtx
+	if h.AuthManager == nil || h.AuthManager.OutageHoldEnabled() {
+		execCtx = coreauth.WithOutageHold(cliCtx)
+	}
 	committed := false
 	commit := func(upstreamHeaders http.Header) {
 		if committed {

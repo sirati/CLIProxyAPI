@@ -4,14 +4,17 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
@@ -102,9 +105,10 @@ func (g *outageGate) drop(ticket uint64) bool {
 }
 
 type outageGates struct {
-	mu     sync.Mutex
-	gates  map[string]*outageGate
-	ticket uint64
+	mu        sync.Mutex
+	gates     map[string]*outageGate
+	ticket    uint64
+	wakeEpoch atomic.Uint64
 }
 
 var outageGateSets sync.Map // *Manager -> *outageGates
@@ -115,6 +119,218 @@ func (m *Manager) outageGates() *outageGates {
 	}
 	s, _ := outageGateSets.LoadOrStore(m, &outageGates{gates: map[string]*outageGate{}})
 	return s.(*outageGates)
+}
+
+// OutageHoldEnabled reports whether proxy-side outage holding is globally enabled
+// under the active runtime configuration.
+func (m *Manager) OutageHoldEnabled() bool {
+	if m == nil {
+		return true
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	if cfg == nil {
+		return true
+	}
+	return cfg.Routing.OutageHold.IsEnabled()
+}
+
+// OutageHoldEnabledForProvider reports whether proxy-side outage holding is enabled
+// for provider under the active runtime configuration.
+func (m *Manager) OutageHoldEnabledForProvider(provider string) bool {
+	if m == nil {
+		return true
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	if cfg == nil {
+		return true
+	}
+	return cfg.Routing.OutageHold.IsEnabledForProvider(provider)
+}
+
+func (m *Manager) outageGateMaxDuration() time.Duration {
+	if m == nil {
+		return outageGateMax
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	if cfg == nil || strings.TrimSpace(cfg.Routing.OutageHold.MaxBackoff) == "" {
+		return outageGateMax
+	}
+	return max(cfg.Routing.OutageHold.MaxBackoffDuration(outageGateMax), outageGateFirst)
+}
+
+func (m *Manager) isAuthAvailableForOutageWait(authID string) bool {
+	if m == nil || strings.TrimSpace(authID) == "" {
+		return false
+	}
+	m.mu.RLock()
+	auth := m.auths[authID]
+	var provider string
+	available := false
+	if auth != nil && !auth.Disabled && auth.Status != StatusDisabled {
+		provider = auth.Provider
+		available = true
+	}
+	m.mu.RUnlock()
+	if !available {
+		return false
+	}
+	return m.OutageHoldEnabledForProvider(provider)
+}
+
+func (s *outageGates) wakeAll() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.wakeEpoch.Add(1)
+	for _, g := range s.gates {
+		g.broadcast()
+	}
+}
+
+func (s *outageGates) clearMatching(match func(authID, model string) bool, wakeOthers bool) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cleared := 0
+	for key, g := range s.gates {
+		authID, model, _ := strings.Cut(key, "\x00")
+		if match != nil && !match(authID, model) {
+			if wakeOthers {
+				g.broadcast()
+			}
+			continue
+		}
+		if g.interval > 0 || g.probing || len(g.waiting) > 0 {
+			cleared++
+		}
+		g.interval = 0
+		g.nextAt = time.Time{}
+		g.probing = false
+		g.waiting = nil
+		g.broadcast()
+		delete(s.gates, key)
+	}
+	s.wakeEpoch.Add(1)
+	return cleared
+}
+
+func (s *outageGates) clampMax(maxBackoff time.Duration, now time.Time) {
+	if maxBackoff <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	anyChanged := false
+	for _, g := range s.gates {
+		if g.interval <= 0 {
+			continue
+		}
+		gateChanged := false
+		if g.interval > maxBackoff {
+			g.interval = maxBackoff
+			gateChanged = true
+		}
+		if capAt := now.Add(maxBackoff); g.nextAt.After(capAt) {
+			g.nextAt = capAt
+			gateChanged = true
+		}
+		if gateChanged {
+			g.broadcast()
+			anyChanged = true
+		}
+	}
+	if anyChanged {
+		s.wakeEpoch.Add(1)
+	}
+}
+
+// closedAuthIDs returns auth IDs whose gate for model is closed and cannot
+// dispatch a probe right now.
+func (s *outageGates) closedAuthIDs(model string, now time.Time) map[string]struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var closed map[string]struct{}
+	suffix := "\x00" + model
+	for key, g := range s.gates {
+		if g.interval == 0 || !strings.HasSuffix(key, suffix) {
+			continue
+		}
+		// A gate that is due for a probe with nobody ahead in line stays eligible
+		// so a probe can test recovery.
+		if !g.probing && len(g.waiting) == 0 && !now.Before(g.nextAt) {
+			continue
+		}
+		authID := strings.TrimSuffix(key, suffix)
+		if authID == "" {
+			continue
+		}
+		if closed == nil {
+			closed = make(map[string]struct{})
+		}
+		closed[authID] = struct{}{}
+	}
+	return closed
+}
+
+// ResetOutageBackoffs clears active outage gates matching authID and model
+// (empty matches all) and wakes any waiting requests.
+func (m *Manager) ResetOutageBackoffs(authID, model string) int {
+	if m == nil {
+		return 0
+	}
+	authID = strings.TrimSpace(authID)
+	model = strings.TrimSpace(model)
+	return m.outageGates().clearMatching(func(gateAuthID, gateModel string) bool {
+		if authID != "" && gateAuthID != authID {
+			return false
+		}
+		if model != "" && gateModel != model {
+			return false
+		}
+		return true
+	}, true)
+}
+
+func (m *Manager) resetOutageGatesForAuth(authID string, wakeOthers bool) int {
+	if m == nil || strings.TrimSpace(authID) == "" {
+		return 0
+	}
+	return m.outageGates().clearMatching(func(gateAuthID, _ string) bool {
+		return gateAuthID == authID
+	}, wakeOthers)
+}
+
+func (m *Manager) reconcileOutageHoldConfig(prevCfg, nextCfg *internalconfig.Config) {
+	if m == nil || nextCfg == nil {
+		return
+	}
+	var prevOutage internalconfig.OutageHoldConfig
+	if prevCfg != nil {
+		prevOutage = prevCfg.Routing.OutageHold
+	}
+	nextOutage := nextCfg.Routing.OutageHold
+	if !nextOutage.IsEnabled() {
+		m.outageGates().clearMatching(nil, true)
+		return
+	}
+	// Collect auths whose provider is now disabled under outage-hold.
+	if len(nextOutage.DisabledProviders) > 0 {
+		m.mu.RLock()
+		disabledAuths := make(map[string]struct{})
+		for id, a := range m.auths {
+			if a != nil && !nextOutage.IsEnabledForProvider(a.Provider) {
+				disabledAuths[id] = struct{}{}
+			}
+		}
+		m.mu.RUnlock()
+		if len(disabledAuths) > 0 {
+			m.outageGates().clearMatching(func(gateAuthID, _ string) bool {
+				_, ok := disabledAuths[gateAuthID]
+				return ok
+			}, true)
+		}
+	}
+	if prevOutage.MaxBackoff != nextOutage.MaxBackoff {
+		m.outageGates().clampMax(m.outageGateMaxDuration(), time.Now())
+	}
 }
 
 func (s *outageGates) gate(key string) *outageGate {
@@ -169,16 +385,26 @@ func (s *outageGates) admit(key string, ticket uint64, now time.Time) outageAdmi
 // request that went out while the gate was open only closes it; requests sent
 // before the gate closed do not count as refused probes.
 func (s *outageGates) failed(key string, ticket uint64, probe bool, now time.Time) (interval time.Duration, waiting int) {
+	return s.failedWithMax(key, ticket, probe, now, outageGateMax)
+}
+
+func (s *outageGates) failedWithMax(key string, ticket uint64, probe bool, now time.Time, maxBackoff time.Duration) (interval time.Duration, waiting int) {
+	if maxBackoff <= 0 {
+		maxBackoff = outageGateMax
+	}
+	if maxBackoff < outageGateFirst {
+		maxBackoff = outageGateFirst
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g := s.gate(key)
 	switch {
 	case probe:
 		g.probing = false
-		g.interval = min(max(2*g.interval, outageGateFirst), outageGateMax)
+		g.interval = min(max(2*g.interval, outageGateFirst), maxBackoff)
 		g.nextAt = now.Add(g.interval)
 	case g.interval == 0:
-		g.interval = outageGateFirst
+		g.interval = min(outageGateFirst, maxBackoff)
 		g.nextAt = now.Add(g.interval)
 	}
 	g.drop(ticket)
@@ -192,7 +418,11 @@ func (s *outageGates) failed(key string, ticket uint64, probe bool, now time.Tim
 // failedNoWait records an outage error without enqueueing a waiter, used when
 // the caller will immediately try another credential before waiting.
 func (s *outageGates) failedNoWait(key string, probe bool, now time.Time) (interval time.Duration, waiting int) {
-	return s.failed(key, 0, probe, now)
+	return s.failedWithMax(key, 0, probe, now, outageGateMax)
+}
+
+func (s *outageGates) failedNoWaitWithMax(key string, probe bool, now time.Time, maxBackoff time.Duration) (interval time.Duration, waiting int) {
+	return s.failedWithMax(key, 0, probe, now, maxBackoff)
 }
 
 // tryAdmitNow claims an immediate dispatch slot on key if the gate is open or
@@ -325,9 +555,13 @@ func isOutageError(err error) bool {
 	return errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
-func outageGateKey(auth *Auth, opts cliproxyexecutor.Options) string {
+func outageGateModel(opts cliproxyexecutor.Options) string {
 	model, _ := opts.Metadata[cliproxyexecutor.RequestedModelMetadataKey].(string)
-	return auth.ID + "\x00" + model
+	return model
+}
+
+func outageGateKey(auth *Auth, opts cliproxyexecutor.Options) string {
+	return auth.ID + "\x00" + outageGateModel(opts)
 }
 
 func outageLogText(err error) string {
@@ -528,6 +762,7 @@ func (m *Manager) waitForOutageGate(ctx context.Context, targets []outageDeferre
 			gates.leftAll(keys, ticket)
 			return nil, handoff.NoteFrozen(ctx)
 		}
+		epoch := gates.wakeEpoch.Load()
 		readyKey, dispatch, probe, wait, changed := gates.admitAny(keys, ticket, time.Now())
 		if dispatch {
 			return &outageReadyTarget{
@@ -545,11 +780,34 @@ func (m *Manager) waitForOutageGate(ctx context.Context, targets []outageDeferre
 			gates.leftAll(keys, ticket)
 			return nil, errWait
 		}
-		if timedOut && recheckWake {
-			if handoff.Frozen() {
-				gates.leftAll(keys, ticket)
-				return nil, handoff.NoteFrozen(ctx)
+		if handoff.Frozen() {
+			gates.leftAll(keys, ticket)
+			return nil, handoff.NoteFrozen(ctx)
+		}
+		epochChanged := gates.wakeEpoch.Load() != epoch
+		if epochChanged {
+			// A credential was added, enabled, disabled, removed, reset, or
+			// outage-hold config changed. Return to re-evaluate immediately.
+			if allowRecheck {
+				return nil, nil
 			}
+			activeTargets := make([]outageDeferredTarget, 0, len(targets))
+			for _, target := range targets {
+				if m.isAuthAvailableForOutageWait(target.authID) {
+					activeTargets = append(activeTargets, target)
+					continue
+				}
+				if target.key != "" {
+					gates.left(target.key, ticket, false)
+				}
+			}
+			if len(activeTargets) == 0 {
+				return nil, nil
+			}
+			targets = activeTargets
+			keys = outageDeferredKeys(targets)
+		}
+		if timedOut && recheckWake {
 			return nil, nil
 		}
 	}
@@ -569,7 +827,7 @@ type outageFailoverLoop struct {
 }
 
 func newOutageFailoverLoop(m *Manager, ctx context.Context, homeMode bool, initialTried map[string]struct{}) *outageFailoverLoop {
-	enabled := m != nil && !homeMode && holdsThroughOutages(ctx)
+	enabled := m != nil && !homeMode && holdsThroughOutages(ctx) && m.OutageHoldEnabled()
 	loop := &outageFailoverLoop{enabled: enabled}
 	if !enabled {
 		return loop
@@ -608,6 +866,23 @@ func (l *outageFailoverLoop) hasReady() bool {
 	return l != nil && l.activeReady != nil
 }
 
+func (l *outageFailoverLoop) pruneUnavailable(m *Manager) {
+	if l == nil || !l.enabled || m == nil || len(l.deferred) == 0 {
+		return
+	}
+	kept := l.deferred[:0]
+	for _, target := range l.deferred {
+		if m.isAuthAvailableForOutageWait(target.authID) {
+			kept = append(kept, target)
+			continue
+		}
+		if l.ticket != 0 && target.key != "" {
+			l.gates.left(target.key, l.ticket, false)
+		}
+	}
+	l.deferred = kept
+}
+
 func (l *outageFailoverLoop) preparePick(pickOpts cliproxyexecutor.Options, tried map[string]struct{}) (cliproxyexecutor.Options, map[string]struct{}, *outageReadyTarget) {
 	if l == nil || !l.enabled || l.activeReady == nil {
 		return pickOpts, tried, nil
@@ -619,7 +894,70 @@ func (l *outageFailoverLoop) preparePick(pickOpts cliproxyexecutor.Options, trie
 	return pinnedOpts, l.permanentTried, ready
 }
 
+func syncPickedMetadata(dst, src map[string]any, keepOriginalPinned bool) map[string]any {
+	if src == nil {
+		return dst
+	}
+	if dst == nil {
+		dst = make(map[string]any, len(src))
+	}
+	origPinned, hadOrigPinned := dst[cliproxyexecutor.PinnedAuthMetadataKey]
+	clear(dst)
+	maps.Copy(dst, src)
+	if keepOriginalPinned {
+		if hadOrigPinned {
+			dst[cliproxyexecutor.PinnedAuthMetadataKey] = origPinned
+		} else {
+			delete(dst, cliproxyexecutor.PinnedAuthMetadataKey)
+		}
+	}
+	return dst
+}
+
+// pickMixedWithOutageLoop selects the next credential while skipping auths whose
+// outage gate is closed and not due for a probe whenever a healthy or probe-ready
+// credential is available. If none is available (or strict session affinity pins
+// to a closed credential), it falls back to normal picking so the request enters
+// the outage wait queue cleanly.
+func (m *Manager) pickMixedWithOutageLoop(ctx context.Context, providers []string, routeModel string, pickOpts *cliproxyexecutor.Options, tried map[string]struct{}, outageLoop *outageFailoverLoop) (*Auth, ProviderExecutor, string, *outageReadyTarget, error) {
+	if outageLoop == nil || !outageLoop.enabled || outageLoop.hasReady() {
+		pickCallOpts, pickTried, outageReady := outageLoop.preparePick(*pickOpts, tried)
+		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickCallOpts, pickTried)
+		if errPick == nil && outageReady != nil {
+			pickOpts.Metadata = syncPickedMetadata(pickOpts.Metadata, pickCallOpts.Metadata, true)
+		}
+		return auth, executor, provider, outageReady, errPick
+	}
+	if pinnedAuthIDFromMetadata(pickOpts.Metadata) == "" {
+		if closed := m.outageGates().closedAuthIDs(outageGateModel(*pickOpts), time.Now()); len(closed) > 0 {
+			avoidTried := make(map[string]struct{}, len(tried)+len(closed))
+			maps.Copy(avoidTried, tried)
+			addedClosed := false
+			for authID := range closed {
+				if _, already := avoidTried[authID]; !already {
+					avoidTried[authID] = struct{}{}
+					addedClosed = true
+				}
+			}
+			if addedClosed {
+				avoidOpts := *pickOpts
+				avoidOpts.Metadata = cloneRequestMetadata(pickOpts.Metadata)
+				if auth, executor, provider, errAvoid := m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, avoidOpts, avoidTried); errAvoid == nil {
+					pickOpts.Metadata = syncPickedMetadata(pickOpts.Metadata, avoidOpts.Metadata, false)
+					return auth, executor, provider, nil, nil
+				}
+			}
+		}
+	}
+	auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, *pickOpts, tried)
+	return auth, executor, provider, nil, errPick
+}
+
 func (l *outageFailoverLoop) waitDeferred(ctx context.Context, m *Manager, allowRecheck bool) error {
+	l.pruneUnavailable(m)
+	if len(l.deferred) == 0 {
+		return nil
+	}
 	if l.ticket == 0 {
 		l.ticket = l.gates.newTicket()
 	}
@@ -643,11 +981,15 @@ func (l *outageFailoverLoop) onPickFailed(ctx context.Context, m *Manager, ready
 		l.markPermanentFailure(ready.authID, tried)
 		return true, nil
 	}
+	l.pruneUnavailable(m)
 	if len(l.deferred) == 0 {
 		return false, nil
 	}
 	if errWait := l.waitDeferred(ctx, m, allowRecheck); errWait != nil {
 		return false, errWait
+	}
+	if !allowRecheck && !l.hasReady() {
+		return false, nil
 	}
 	return true, nil
 }
@@ -708,6 +1050,12 @@ func throughOutages[T any](m *Manager, ctx context.Context, auth *Auth, opts cli
 
 	if preAdmitted := outagePreAdmittedFromContext(ctx); preAdmitted != nil && preAdmitted.key == key && !preAdmitted.consumed {
 		preAdmitted.consumed = true
+		if !m.OutageHoldEnabledForProvider(auth.Provider) {
+			if preAdmitted.probe {
+				gates.left(key, preAdmitted.ticket, true)
+			}
+			return dispatch(ctx)
+		}
 		if handoff.Frozen() {
 			if preAdmitted.probe {
 				gates.left(key, preAdmitted.ticket, true)
@@ -726,13 +1074,23 @@ func throughOutages[T any](m *Manager, ctx context.Context, auth *Auth, opts cli
 			return out, err
 		}
 		if !isOutageError(err) {
-			interval, waiting := gates.answered(key, preAdmitted.probe, time.Now())
-			if preAdmitted.probe {
-				if interval == 0 {
-					log.Infof("outage gate: %s on %s answers again; releasing %d waiting requests", model, auth.ID, waiting)
-				} else {
-					log.Infof("outage gate: %s on %s answered a probe; next waiting request in %s (%d waiting)", model, auth.ID, interval, waiting)
+			if err == nil {
+				interval, waiting := gates.answered(key, preAdmitted.probe, time.Now())
+				if preAdmitted.probe {
+					if interval == 0 {
+						log.Infof("outage gate: %s on %s answers again; releasing %d waiting requests", model, auth.ID, waiting)
+					} else {
+						log.Infof("outage gate: %s on %s answered a probe; next waiting request in %s (%d waiting)", model, auth.ID, interval, waiting)
+					}
 				}
+			} else if preAdmitted.probe {
+				gates.left(key, preAdmitted.ticket, true)
+			}
+			return out, err
+		}
+		if !m.OutageHoldEnabledForProvider(auth.Provider) {
+			if preAdmitted.probe {
+				gates.left(key, preAdmitted.ticket, true)
 			}
 			return out, err
 		}
@@ -741,12 +1099,15 @@ func throughOutages[T any](m *Manager, ctx context.Context, auth *Auth, opts cli
 		}
 		now := time.Now()
 		m.recordRetriedFailure(auth, opts, err, now)
-		interval, waiting := gates.failed(key, preAdmitted.ticket, preAdmitted.probe, now)
+		interval, waiting := gates.failedWithMax(key, preAdmitted.ticket, preAdmitted.probe, now, m.outageGateMaxDuration())
 		log.Infof("outage gate: %s on %s failed (probe=%v: %s); next try in %s (%d waiting)", model, auth.ID, preAdmitted.probe, outageLogText(err), interval, waiting)
 		return zero, &outageDeferredError{authID: auth.ID, key: key, cause: err, dispatched: true}
 	}
 
 	if isOutageFailoverPass(ctx) {
+		if !m.OutageHoldEnabledForProvider(auth.Provider) {
+			return dispatch(ctx)
+		}
 		if handoff.Frozen() {
 			return zero, handoff.NoteFrozen(ctx)
 		}
@@ -766,13 +1127,23 @@ func throughOutages[T any](m *Manager, ctx context.Context, auth *Auth, opts cli
 			return out, err
 		}
 		if !isOutageError(err) {
-			interval, waiting := gates.answered(key, probe, time.Now())
-			if probe {
-				if interval == 0 {
-					log.Infof("outage gate: %s on %s answers again; releasing %d waiting requests", model, auth.ID, waiting)
-				} else {
-					log.Infof("outage gate: %s on %s answered a probe; next waiting request in %s (%d waiting)", model, auth.ID, interval, waiting)
+			if err == nil {
+				interval, waiting := gates.answered(key, probe, time.Now())
+				if probe {
+					if interval == 0 {
+						log.Infof("outage gate: %s on %s answers again; releasing %d waiting requests", model, auth.ID, waiting)
+					} else {
+						log.Infof("outage gate: %s on %s answered a probe; next waiting request in %s (%d waiting)", model, auth.ID, interval, waiting)
+					}
 				}
+			} else if probe {
+				gates.left(key, 0, true)
+			}
+			return out, err
+		}
+		if !m.OutageHoldEnabledForProvider(auth.Provider) {
+			if probe {
+				gates.left(key, 0, true)
 			}
 			return out, err
 		}
@@ -781,7 +1152,7 @@ func throughOutages[T any](m *Manager, ctx context.Context, auth *Auth, opts cli
 		}
 		now := time.Now()
 		m.recordRetriedFailure(auth, opts, err, now)
-		interval, waiting := gates.failedNoWait(key, probe, now)
+		interval, waiting := gates.failedNoWaitWithMax(key, probe, now, m.outageGateMaxDuration())
 		log.Infof("outage gate: %s on %s failed (probe=%v: %s); next try in %s (%d waiting)", model, auth.ID, probe, outageLogText(err), interval, waiting)
 		return zero, &outageDeferredError{authID: auth.ID, key: key, cause: err, dispatched: true}
 	}
@@ -793,6 +1164,10 @@ func throughOutages[T any](m *Manager, ctx context.Context, auth *Auth, opts cli
 		if handoff.Frozen() {
 			gates.left(key, ticket, false)
 			return zero, handoff.NoteFrozen(ctx)
+		}
+		if !m.OutageHoldEnabledForProvider(auth.Provider) {
+			gates.left(key, ticket, false)
+			return dispatch(ctx)
 		}
 		next := gates.admit(key, ticket, time.Now())
 		if !next.dispatch {
@@ -820,13 +1195,23 @@ func throughOutages[T any](m *Manager, ctx context.Context, auth *Auth, opts cli
 			return out, err
 		}
 		if !isOutageError(err) {
-			interval, waiting := gates.answered(key, next.probe, time.Now())
-			if next.probe {
-				if interval == 0 {
-					log.Infof("outage gate: %s on %s answers again; releasing %d waiting requests", model, auth.ID, waiting)
-				} else {
-					log.Infof("outage gate: %s on %s answered a probe; next waiting request in %s (%d waiting)", model, auth.ID, interval, waiting)
+			if err == nil {
+				interval, waiting := gates.answered(key, next.probe, time.Now())
+				if next.probe {
+					if interval == 0 {
+						log.Infof("outage gate: %s on %s answers again; releasing %d waiting requests", model, auth.ID, waiting)
+					} else {
+						log.Infof("outage gate: %s on %s answered a probe; next waiting request in %s (%d waiting)", model, auth.ID, interval, waiting)
+					}
 				}
+			} else if next.probe {
+				gates.left(key, ticket, true)
+			}
+			return out, err
+		}
+		if !m.OutageHoldEnabledForProvider(auth.Provider) {
+			if next.probe {
+				gates.left(key, ticket, true)
 			}
 			return out, err
 		}
@@ -835,7 +1220,7 @@ func throughOutages[T any](m *Manager, ctx context.Context, auth *Auth, opts cli
 		}
 		now := time.Now()
 		m.recordRetriedFailure(auth, opts, err, now)
-		interval, waiting := gates.failed(key, ticket, next.probe, now)
+		interval, waiting := gates.failedWithMax(key, ticket, next.probe, now, m.outageGateMaxDuration())
 		log.Infof("outage gate: %s on %s failed (probe=%v: %s); next try in %s (%d waiting)", model, auth.ID, next.probe, outageLogText(err), interval, waiting)
 	}
 }
