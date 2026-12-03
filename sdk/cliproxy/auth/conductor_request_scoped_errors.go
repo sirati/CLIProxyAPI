@@ -477,7 +477,7 @@ func applyRequestScopedActionToResult(err error, action string, okAction bool, r
 			return
 		}
 	}
-	if isTOSViolationResultError(result.Error) {
+	if isTerminalAccountResultError(result.Error) {
 		return
 	}
 	if !okAction {
