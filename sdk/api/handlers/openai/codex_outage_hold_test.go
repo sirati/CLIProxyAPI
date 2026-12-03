@@ -74,13 +74,16 @@ func (*codexHoldExecutor) HttpRequest(context.Context, *coreauth.Auth, *http.Req
 	return nil, errors.New("not implemented")
 }
 
-func newCodexHoldRouter(t *testing.T, executor *codexHoldExecutor) (*gin.Engine, string) {
+func newCodexHoldRouterWithConfig(t *testing.T, executor *codexHoldExecutor, cfg *internalconfig.Config) (*gin.Engine, string) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	restore := coreauth.SetOutageGateTimingForTest(time.Millisecond, 4*time.Millisecond)
 	t.Cleanup(restore)
 	manager := coreauth.NewManager(nil, nil, nil)
-	manager.SetConfig(&internalconfig.Config{DisableCooling: true})
+	if cfg == nil {
+		cfg = &internalconfig.Config{DisableCooling: true}
+	}
+	manager.SetConfig(cfg)
 	manager.RegisterExecutor(executor)
 	model := executor.id + "-model"
 	auth := &coreauth.Auth{ID: executor.id + "-auth", Provider: executor.id, Status: coreauth.StatusActive}
@@ -94,6 +97,10 @@ func newCodexHoldRouter(t *testing.T, executor *codexHoldExecutor) (*gin.Engine,
 	return router, model
 }
 
+func newCodexHoldRouter(t *testing.T, executor *codexHoldExecutor) (*gin.Engine, string) {
+	return newCodexHoldRouterWithConfig(t, executor, nil)
+}
+
 func postCodexHoldRequest(router *gin.Engine, model string, headers map[string]string) *httptest.ResponseRecorder {
 	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"`+model+`","stream":true,"input":"hi"}`))
 	request.Header.Set("Content-Type", "application/json")
@@ -105,9 +112,7 @@ func postCodexHoldRequest(router *gin.Engine, model string, headers map[string]s
 	return recorder
 }
 
-// Outage hold / backoff is temporarily disabled for Codex streams, so an
-// overload is returned immediately after a single upstream attempt.
-func TestCodexClientStreamDoesNotWaitOutAnOverload(t *testing.T) {
+func TestCodexClientStreamWaitsOutAnOverload(t *testing.T) {
 	executor := &codexHoldExecutor{id: "codex-hold-overload", failures: 3}
 	router, model := newCodexHoldRouter(t, executor)
 
@@ -117,8 +122,62 @@ func TestCodexClientStreamDoesNotWaitOutAnOverload(t *testing.T) {
 		"X-Codex-Window-Id": "window-1",
 	})
 
-	if recorder.Code == http.StatusOK || executor.Calls() != 1 {
-		t.Fatalf("status = %d after %d calls, want the overload after 1", recorder.Code, executor.Calls())
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s, want 200 after the overload clears", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), "response.completed") {
+		t.Fatalf("body = %q, want response.completed", recorder.Body.String())
+	}
+	if calls := executor.Calls(); calls != 4 {
+		t.Fatalf("upstream calls = %d, want 4 (3 overloads, 1 answer)", calls)
+	}
+}
+
+func TestCodexClientStreamSkipsOutageHoldWhenDisabledByConfig(t *testing.T) {
+	falseVal := false
+	cases := []struct {
+		name string
+		cfg  *internalconfig.Config
+	}{
+		{
+			name: "disabled-providers includes codex",
+			cfg: &internalconfig.Config{
+				DisableCooling: true,
+				Routing: internalconfig.RoutingConfig{
+					OutageHold: internalconfig.OutageHoldConfig{
+						DisabledProviders: []string{"codex"},
+					},
+				},
+			},
+		},
+		{
+			name: "globally disabled",
+			cfg: &internalconfig.Config{
+				DisableCooling: true,
+				Routing: internalconfig.RoutingConfig{
+					OutageHold: internalconfig.OutageHoldConfig{
+						Enabled: &falseVal,
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			executor := &codexHoldExecutor{id: "codex-hold-disabled-" + strings.ReplaceAll(tc.name, " ", "-"), failures: 3}
+			router, model := newCodexHoldRouterWithConfig(t, executor, tc.cfg)
+
+			recorder := postCodexHoldRequest(router, model, map[string]string{
+				"User-Agent":        "T3 Code/0.171.0 (NixOS 26.11; x86_64) unknown",
+				"Originator":        "T3 Code",
+				"X-Codex-Window-Id": "window-1",
+			})
+
+			if recorder.Code == http.StatusOK || executor.Calls() != 1 {
+				t.Fatalf("status = %d after %d calls, want the overload after 1", recorder.Code, executor.Calls())
+			}
+		})
 	}
 }
 

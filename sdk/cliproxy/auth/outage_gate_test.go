@@ -12,6 +12,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -183,9 +184,7 @@ func TestOutageBackoffsLeavesOutAGateThatHoldsNothingBack(t *testing.T) {
 	}
 }
 
-// Outage hold / backoff is temporarily disabled for Codex accounts, while
-// non-Codex accounts still wait out overloads at the outage gate.
-func TestPacedSkipsOutageGateForCodexAndHoldsOtherProviders(t *testing.T) {
+func TestPacedOutageGateRespectsConfig(t *testing.T) {
 	restore := SetOutageGateTimingForTest(time.Millisecond, 4*time.Millisecond)
 	defer restore()
 	m := NewManager(nil, nil, nil)
@@ -199,19 +198,11 @@ func TestPacedSkipsOutageGateForCodexAndHoldsOtherProviders(t *testing.T) {
 		return "answer", nil
 	}
 
+	// Default config holds Codex requests through overloads.
 	codexAuth := &Auth{ID: "paced-codex-auth", Provider: "codex", Status: StatusActive}
-	if _, err := paced(m, WithOutageHold(context.Background()), codexAuth, opts, dispatch); err == nil || calls != 1 {
-		t.Fatalf("codex held request: err = %v after %d calls, want the overload after 1", err, calls)
-	}
-	if views := m.OutageBackoffs(time.Now()); len(views) != 0 {
-		t.Fatalf("codex outage backoffs = %+v, want none", views)
-	}
-
-	otherAuth := &Auth{ID: "paced-antigravity-auth", Provider: "antigravity", Status: StatusActive}
-	calls = 0
-	out, err := paced(m, WithOutageHold(context.Background()), otherAuth, opts, dispatch)
+	out, err := paced(m, WithOutageHold(context.Background()), codexAuth, opts, dispatch)
 	if err != nil || out != "answer" || calls != 4 {
-		t.Fatalf("out = %q err = %v after %d calls, want the answer after 4", out, err, calls)
+		t.Fatalf("codex default held request: out = %q err = %v after %d calls, want answer after 4", out, err, calls)
 	}
 
 	// Only the probes of the closed gate are marked, so executors skip their
@@ -222,13 +213,48 @@ func TestPacedSkipsOutageGateForCodexAndHoldsOtherProviders(t *testing.T) {
 		probes = append(probes, IsOutageProbe(ctx))
 		return dispatch(ctx)
 	}
-	if out, err := paced(m, WithOutageHold(context.Background()), otherAuth, opts, marked); err != nil || out != "answer" {
+	if out, err := paced(m, WithOutageHold(context.Background()), codexAuth, opts, marked); err != nil || out != "answer" {
 		t.Fatalf("out = %q err = %v, want the answer", out, err)
 	}
 	if want := []bool{false, true, true, true}; len(probes) != len(want) || probes[0] || !probes[1] || !probes[2] || !probes[3] {
 		t.Fatalf("probe marks = %v, want %v", probes, want)
 	}
 
+	// Disabling Codex in routing.outage-hold.disabled-providers skips the gate
+	// for Codex while still holding other providers.
+	m.SetConfig(&internalconfig.Config{
+		Routing: internalconfig.RoutingConfig{
+			OutageHold: internalconfig.OutageHoldConfig{
+				DisabledProviders: []string{"codex"},
+			},
+		},
+	})
+	calls = 0
+	if _, err := paced(m, WithOutageHold(context.Background()), codexAuth, opts, dispatch); err == nil || calls != 1 {
+		t.Fatalf("codex disabled-provider held request: err = %v after %d calls, want overload after 1", err, calls)
+	}
+	otherAuth := &Auth{ID: "paced-antigravity-auth", Provider: "antigravity", Status: StatusActive}
+	calls = 0
+	if out, err := paced(m, WithOutageHold(context.Background()), otherAuth, opts, dispatch); err != nil || out != "answer" || calls != 4 {
+		t.Fatalf("other provider held request: out = %q err = %v after %d calls, want answer after 4", out, err, calls)
+	}
+
+	// Global routing.outage-hold.enabled=false skips the gate for every provider.
+	falseVal := false
+	m.SetConfig(&internalconfig.Config{
+		Routing: internalconfig.RoutingConfig{
+			OutageHold: internalconfig.OutageHoldConfig{
+				Enabled: &falseVal,
+			},
+		},
+	})
+	calls = 0
+	if _, err := paced(m, WithOutageHold(context.Background()), otherAuth, opts, dispatch); err == nil || calls != 1 {
+		t.Fatalf("globally disabled held request: err = %v after %d calls, want overload after 1", err, calls)
+	}
+
+	// Unheld requests never wait regardless of config.
+	m.SetConfig(&internalconfig.Config{})
 	calls = 0
 	if _, err := paced(m, context.Background(), otherAuth, opts, dispatch); err == nil || calls != 1 {
 		t.Fatalf("an unheld request: err = %v after %d calls, want the overload after 1", err, calls)
@@ -663,5 +689,586 @@ func TestHandoffFrozenResultDoesNotCoolCredential(t *testing.T) {
 	if live.Unavailable || live.Failed != 0 || len(live.ModelStates) != 0 {
 		t.Fatalf("ApplyHandoffResult cooled credential on handoff.ErrFrozen: unavailable=%v failed=%d modelStates=%+v",
 			live.Unavailable, live.Failed, live.ModelStates)
+	}
+}
+
+func TestOutageGateNonOutageErrorDoesNotOpenGate(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	auth := &Auth{ID: "probe-non-outage-auth", Provider: "codex", Status: StatusActive}
+	opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: "gpt-6.1-sol"}}
+	key := outageGateKey(auth, opts)
+
+	gates := m.outageGates()
+	gates.mu.Lock()
+	g := gates.gate(key)
+	g.interval = 64 * time.Second
+	g.nextAt = time.Now().Add(-time.Second)
+	gates.mu.Unlock()
+
+	rateLimitErr := outageTestError{status: http.StatusTooManyRequests, msg: `{"error":{"code":"route_rate_limit_exceeded"}}`}
+	_, err := throughOutages(m, withOutageFailoverPass(WithOutageHold(context.Background())), auth, opts, func(ctx context.Context) (string, error) {
+		if !IsOutageProbe(ctx) {
+			t.Errorf("expected probe context")
+		}
+		return "", rateLimitErr
+	})
+	if !errors.Is(err, rateLimitErr) {
+		t.Fatalf("throughOutages err = %v, want %v", err, rateLimitErr)
+	}
+
+	gates.mu.Lock()
+	gotInterval := gates.gate(key).interval
+	gotProbing := gates.gate(key).probing
+	gates.mu.Unlock()
+	if gotProbing {
+		t.Fatalf("gate still marked probing after non-outage error")
+	}
+	if gotInterval != 64*time.Second {
+		t.Fatalf("gate interval = %s after 429 on probe, want unchanged 64s", gotInterval)
+	}
+
+	// Same behavior on the pre-admitted path.
+	pre := &outagePreAdmitted{key: key, ticket: gates.newTicket(), probe: true}
+	gates.mu.Lock()
+	gates.gate(key).probing = true
+	gates.mu.Unlock()
+	authErr := outageTestError{status: http.StatusUnauthorized, msg: "invalid_token"}
+	_, err = throughOutages(m, withOutagePreAdmitted(WithOutageHold(context.Background()), pre), auth, opts, func(ctx context.Context) (string, error) {
+		return "", authErr
+	})
+	if !errors.Is(err, authErr) {
+		t.Fatalf("pre-admitted throughOutages err = %v, want %v", err, authErr)
+	}
+	gates.mu.Lock()
+	gotInterval = gates.gate(key).interval
+	gotProbing = gates.gate(key).probing
+	gates.mu.Unlock()
+	if gotProbing || gotInterval != 64*time.Second {
+		t.Fatalf("after 401 on pre-admitted probe: probing=%v interval=%s, want false / 64s", gotProbing, gotInterval)
+	}
+}
+
+func TestOutageGateClearedOnResetRemoveRegisterAndToggle(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	ctx := WithSkipPersist(context.Background())
+	authA, errA := m.Register(ctx, &Auth{
+		ID:       "lifecycle-codex-a",
+		Provider: "codex",
+		Status:   StatusActive,
+		Metadata: map[string]any{"access_token": "tok-1"},
+	})
+	if errA != nil {
+		t.Fatalf("register: %v", errA)
+	}
+
+	seedGate := func(authID, model string) {
+		t.Helper()
+		s := m.outageGates()
+		s.mu.Lock()
+		g := s.gate(authID + "\x00" + model)
+		g.interval = 60 * time.Second
+		g.nextAt = time.Now().Add(60 * time.Second)
+		s.mu.Unlock()
+	}
+
+	// 1. ResetQuota clears both outage gates and codexThrottle pace entries.
+	seedGate(authA.ID, "gpt-6.2-sol")
+	throttle := m.codexThrottle()
+	throttle.mu.Lock()
+	throttle.paces[authA.ID] = &codexPace{pausedUntil: time.Now().Add(time.Minute), pause: 10 * time.Second}
+	throttle.mu.Unlock()
+
+	if _, _, errReset := m.ResetQuota(ctx, authA.ID); errReset != nil {
+		t.Fatalf("ResetQuota: %v", errReset)
+	}
+	if views := m.OutageBackoffs(time.Now()); len(views) != 0 {
+		t.Fatalf("after ResetQuota backoffs = %+v, want none", views)
+	}
+	throttle.mu.Lock()
+	_, paceExists := throttle.paces[authA.ID]
+	throttle.mu.Unlock()
+	if paceExists {
+		t.Fatalf("codexThrottle pace entry was not cleared by ResetQuota")
+	}
+
+	// 2. Routine token refresh (updateModeRefresh) must NOT wipe an active outage gate,
+	// while explicit credential replacement (Update / updateModeReplace) clears it.
+	seedGate(authA.ID, "gpt-6.2-sol")
+	refreshed := authA.Clone()
+	refreshed.Metadata["access_token"] = "tok-refreshed"
+	if _, errUpd := m.UpdateRefreshedAuth(ctx, authA, refreshed); errUpd != nil {
+		t.Fatalf("routine refresh UpdateRefreshedAuth: %v", errUpd)
+	}
+	if views := m.OutageBackoffs(time.Now()); len(views) != 1 {
+		t.Fatalf("after routine UpdateRefreshedAuth backoffs = %+v, want 1 preserved", views)
+	}
+	replaced := refreshed.Clone()
+	replaced.Metadata["access_token"] = "tok-explicit-replace"
+	if _, errUpd := m.Update(ctx, replaced); errUpd != nil {
+		t.Fatalf("explicit replace Update: %v", errUpd)
+	}
+	if views := m.OutageBackoffs(time.Now()); len(views) != 0 {
+		t.Fatalf("after explicit credential replacement Update backoffs = %+v, want none", views)
+	}
+
+	// 3. Toggling Disabled clears the outage gate.
+	seedGate(authA.ID, "gpt-6.2-sol")
+	disabled := replaced.Clone()
+	disabled.Disabled = true
+	if _, errUpd := m.Update(ctx, disabled); errUpd != nil {
+		t.Fatalf("disable Update: %v", errUpd)
+	}
+	if views := m.OutageBackoffs(time.Now()); len(views) != 0 {
+		t.Fatalf("after disable Update backoffs = %+v, want none", views)
+	}
+
+	// Re-enable, seed, then Register replacement clears the gate.
+	enabled := disabled.Clone()
+	enabled.Disabled = false
+	if _, errUpd := m.Update(ctx, enabled); errUpd != nil {
+		t.Fatalf("enable Update: %v", errUpd)
+	}
+	seedGate(authA.ID, "gpt-6.2-sol")
+	replacement := enabled.Clone()
+	replacement.Metadata["access_token"] = "tok-replaced"
+	if _, errReg := m.Register(ctx, replacement); errReg != nil {
+		t.Fatalf("Register replacement: %v", errReg)
+	}
+	if views := m.OutageBackoffs(time.Now()); len(views) != 0 {
+		t.Fatalf("after Register replacement backoffs = %+v, want none", views)
+	}
+
+	// 4. Removing the credential clears its outage gate.
+	seedGate(authA.ID, "gpt-6.2-sol")
+	if !m.RemoveIf(ctx, authA.ID, nil) {
+		t.Fatalf("RemoveIf returned false, want true")
+	}
+	if views := m.OutageBackoffs(time.Now()); len(views) != 0 {
+		t.Fatalf("after RemoveIf backoffs = %+v, want none", views)
+	}
+}
+
+func TestOutageHoldWakesImmediatelyWhenHealthyCredentialEnabled(t *testing.T) {
+	restore := SetOutageGateTimingForTest(time.Hour, time.Hour)
+	defer restore()
+
+	m := NewManager(nil, nil, nil)
+	ctx := WithSkipPersist(context.Background())
+	const model = "gpt-6.2-sol-wake-enable"
+
+	authA, errA := m.Register(ctx, &Auth{ID: "codex-wake-a", Provider: "codex", Status: StatusActive})
+	if errA != nil {
+		t.Fatalf("register a: %v", errA)
+	}
+	authB, errB := m.Register(ctx, &Auth{ID: "codex-wake-b", Provider: "codex", Status: StatusDisabled, Disabled: true})
+	if errB != nil {
+		t.Fatalf("register b: %v", errB)
+	}
+	registry.GetGlobalRegistry().RegisterClient(authA.ID, authA.Provider, []*registry.ModelInfo{{ID: model}})
+	registry.GetGlobalRegistry().RegisterClient(authB.ID, authB.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(authA.ID)
+		registry.GetGlobalRegistry().UnregisterClient(authB.ID)
+	})
+
+	overloadErr := outageTestError{status: http.StatusServiceUnavailable, msg: "server_is_overloaded"}
+	hitA := make(chan struct{}, 1)
+	m.RegisterExecutor(&outageStatsTestExecutor{
+		provider: "codex",
+		execute: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+			if auth.ID == authA.ID {
+				select {
+				case hitA <- struct{}{}:
+				default:
+				}
+				return cliproxyexecutor.Response{}, overloadErr
+			}
+			return cliproxyexecutor.Response{Payload: []byte(`{"auth":"` + auth.ID + `"}`)}, nil
+		},
+	})
+
+	reqCtx, cancel := context.WithTimeout(WithOutageHold(context.Background()), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.Execute(reqCtx, []string{"codex"}, cliproxyexecutor.Request{Model: model, Payload: []byte(`{}`)}, cliproxyexecutor.Options{
+			Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: model},
+		})
+		done <- err
+	}()
+
+	<-hitA
+	// Wait until the waiter is queued on authA's gate before enabling authB.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if views := m.OutageBackoffs(time.Now()); len(views) == 1 && views[0].Waiting == 1 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	startWake := time.Now()
+	enabledB := authB.Clone()
+	enabledB.Disabled = false
+	enabledB.Status = StatusActive
+	if _, errUpd := m.Update(ctx, enabledB); errUpd != nil {
+		t.Fatalf("enable authB: %v", errUpd)
+	}
+
+	if err := <-done; err != nil {
+		t.Fatalf("Execute returned error after enabling healthy authB: %v", err)
+	}
+	if elapsed := time.Since(startWake); elapsed >= time.Second {
+		t.Fatalf("woke too slowly after enabling healthy authB: %s (should wake immediately, not wait for 5s outageGateRecheck)", elapsed)
+	}
+}
+
+func TestOutageHoldStopsWaitingWhenOnlyCredentialDisabled(t *testing.T) {
+	restore := SetOutageGateTimingForTest(time.Hour, time.Hour)
+	defer restore()
+
+	m := NewManager(nil, nil, nil)
+	ctx := WithSkipPersist(context.Background())
+	const model = "gpt-6.2-sol-stop-disabled"
+
+	authA, errA := m.Register(ctx, &Auth{ID: "codex-disable-only", Provider: "codex", Status: StatusActive})
+	if errA != nil {
+		t.Fatalf("register a: %v", errA)
+	}
+	registry.GetGlobalRegistry().RegisterClient(authA.ID, authA.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authA.ID) })
+
+	overloadErr := outageTestError{status: http.StatusServiceUnavailable, msg: "server_is_overloaded"}
+	hitA := make(chan struct{}, 1)
+	m.RegisterExecutor(&outageStatsTestExecutor{
+		provider: "codex",
+		execute: func(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+			select {
+			case hitA <- struct{}{}:
+			default:
+			}
+			return cliproxyexecutor.Response{}, overloadErr
+		},
+	})
+
+	reqCtx, cancel := context.WithTimeout(WithOutageHold(context.Background()), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.Execute(reqCtx, []string{"codex"}, cliproxyexecutor.Request{Model: model, Payload: []byte(`{}`)}, cliproxyexecutor.Options{
+			Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: model},
+		})
+		done <- err
+	}()
+
+	<-hitA
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if views := m.OutageBackoffs(time.Now()); len(views) == 1 && views[0].Waiting == 1 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	startDisable := time.Now()
+	disabledA := authA.Clone()
+	disabledA.Disabled = true
+	disabledA.Status = StatusDisabled
+	if _, errUpd := m.Update(ctx, disabledA); errUpd != nil {
+		t.Fatalf("disable authA: %v", errUpd)
+	}
+
+	err := <-done
+	if err == nil {
+		t.Fatalf("expected error after only credential was disabled")
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("request hung until context deadline after only credential was disabled")
+	}
+	if elapsed := time.Since(startDisable); elapsed >= time.Second {
+		t.Fatalf("exit after disabling only credential took %s, want immediate wakeup", elapsed)
+	}
+}
+
+func TestOutageHoldSkipsClosedGateAuthForNewSessions(t *testing.T) {
+	restore := SetOutageGateTimingForTest(time.Hour, time.Hour)
+	defer restore()
+
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		TTL:      time.Hour,
+		RebindOn: "quota",
+	})
+	m := NewManager(nil, selector, nil)
+	ctx := WithSkipPersist(context.Background())
+	const model = "gpt-6.2-sol-skip-closed"
+
+	authA, errA := m.Register(ctx, &Auth{
+		ID:         "codex-skip-primary",
+		Provider:   "codex",
+		Status:     StatusActive,
+		Attributes: map[string]string{"priority": "1"},
+	})
+	if errA != nil {
+		t.Fatalf("register a: %v", errA)
+	}
+	authB, errB := m.Register(ctx, &Auth{
+		ID:       "codex-skip-secondary",
+		Provider: "codex",
+		Status:   StatusActive,
+	})
+	if errB != nil {
+		t.Fatalf("register b: %v", errB)
+	}
+	registry.GetGlobalRegistry().RegisterClient(authA.ID, authA.Provider, []*registry.ModelInfo{{ID: model}})
+	registry.GetGlobalRegistry().RegisterClient(authB.ID, authB.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(authA.ID)
+		registry.GetGlobalRegistry().UnregisterClient(authB.ID)
+	})
+
+	overloadErr := outageTestError{status: http.StatusServiceUnavailable, msg: "server_is_overloaded"}
+	var mu sync.Mutex
+	calls := map[string]int{}
+	primaryOverloaded := true
+	m.RegisterExecutor(&outageStatsTestExecutor{
+		provider: "codex",
+		execute: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+			mu.Lock()
+			calls[auth.ID]++
+			fail := primaryOverloaded && auth.ID == authA.ID
+			mu.Unlock()
+			if fail {
+				return cliproxyexecutor.Response{}, overloadErr
+			}
+			return cliproxyexecutor.Response{Payload: []byte(`{"auth":"` + auth.ID + `"}`)}, nil
+		},
+	})
+
+	// Seed authA into a 1h closed gate via session-1 (which fails over to authB).
+	for i, sess := range []string{"sess-brand-new-1", "sess-brand-new-2", "sess-brand-new-3"} {
+		resp, err := m.Execute(WithOutageHold(context.Background()), []string{"codex"}, cliproxyexecutor.Request{
+			Model:   model,
+			Payload: []byte(`{"prompt_cache_key":"` + sess + `"}`),
+		}, cliproxyexecutor.Options{
+			Headers:  http.Header{"Session_id": []string{sess}},
+			Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: model},
+		})
+		if err != nil {
+			t.Fatalf("request %d (%s) failed: %v", i, sess, err)
+		}
+		if !ojson.GetBytesNoCopy(resp.Payload, "auth").Exists() || ojson.GetBytesNoCopy(resp.Payload, "auth").String() != authB.ID {
+			t.Fatalf("request %d (%s) served by %s, want %s", i, sess, string(resp.Payload), authB.ID)
+		}
+	}
+
+	mu.Lock()
+	gotA, gotB := calls[authA.ID], calls[authB.ID]
+	mu.Unlock()
+	if gotA != 1 || gotB != 3 {
+		t.Fatalf("calls = primary:%d secondary:%d, want primary:1 secondary:3 (new sessions must skip closed gate)", gotA, gotB)
+	}
+
+	// Once authA's nextAt passes, a brand-new session can probe authA and recover it.
+	gates := m.outageGates()
+	gates.mu.Lock()
+	gates.gate(authA.ID + "\x00" + model).nextAt = time.Now().Add(-time.Second)
+	gates.mu.Unlock()
+	mu.Lock()
+	primaryOverloaded = false
+	mu.Unlock()
+
+	resp, err := m.Execute(WithOutageHold(context.Background()), []string{"codex"}, cliproxyexecutor.Request{
+		Model:   model,
+		Payload: []byte(`{"prompt_cache_key":"sess-probe-recovery"}`),
+	}, cliproxyexecutor.Options{
+		Headers:  http.Header{"Session_id": []string{"sess-probe-recovery"}},
+		Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: model},
+	})
+	if err != nil {
+		t.Fatalf("recovery probe failed: %v", err)
+	}
+	if got := ojson.GetBytesNoCopy(resp.Payload, "auth").String(); got != authA.ID {
+		t.Fatalf("recovery probe served by %q, want %q", got, authA.ID)
+	}
+}
+
+func TestOutageHoldStrictAffinityWaitsOnBoundClosedGate(t *testing.T) {
+	restore := SetOutageGateTimingForTest(2*time.Millisecond, 4*time.Millisecond)
+	defer restore()
+
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		TTL:      time.Hour,
+		RebindOn: "never",
+	})
+	m := NewManager(nil, selector, nil)
+	ctx := WithSkipPersist(context.Background())
+	const model = "gemini-4-neon-strict-affinity"
+
+	authA, errA := m.Register(ctx, &Auth{
+		ID:         "antigravity-strict-a",
+		Provider:   "antigravity",
+		Status:     StatusActive,
+		Attributes: map[string]string{"priority": "1"},
+	})
+	if errA != nil {
+		t.Fatalf("register a: %v", errA)
+	}
+	authB, errB := m.Register(ctx, &Auth{
+		ID:       "antigravity-strict-b",
+		Provider: "antigravity",
+		Status:   StatusActive,
+	})
+	if errB != nil {
+		t.Fatalf("register b: %v", errB)
+	}
+	registry.GetGlobalRegistry().RegisterClient(authA.ID, authA.Provider, []*registry.ModelInfo{{ID: model}})
+	registry.GetGlobalRegistry().RegisterClient(authB.ID, authB.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(authA.ID)
+		registry.GetGlobalRegistry().UnregisterClient(authB.ID)
+	})
+
+	overloadErr := outageTestError{status: http.StatusServiceUnavailable, msg: "No capacity available"}
+	var mu sync.Mutex
+	callsA := 0
+	callsB := 0
+	m.RegisterExecutor(&outageStatsTestExecutor{
+		provider: "antigravity",
+		execute: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+			mu.Lock()
+			if auth.ID == authA.ID {
+				callsA++
+				n := callsA
+				mu.Unlock()
+				// Call 1 binds the session; call 2 closes the gate; call 3 succeeds as probe.
+				if n == 2 {
+					return cliproxyexecutor.Response{}, overloadErr
+				}
+				return cliproxyexecutor.Response{Payload: []byte(`{"auth":"` + auth.ID + `"}`)}, nil
+			}
+			callsB++
+			mu.Unlock()
+			return cliproxyexecutor.Response{Payload: []byte(`{"auth":"` + auth.ID + `"}`)}, nil
+		},
+	})
+
+	req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{"prompt_cache_key":"strict-sess-1"}`)}
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"Session_id": []string{"strict-sess-1"}},
+		Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: model},
+	}
+
+	// Turn 1 binds strict-sess-1 to authA.
+	resp1, err1 := m.Execute(WithOutageHold(context.Background()), []string{"antigravity"}, req, opts)
+	if err1 != nil || ojson.GetBytesNoCopy(resp1.Payload, "auth").String() != authA.ID {
+		t.Fatalf("turn 1 = (%s, %v), want %s", string(resp1.Payload), err1, authA.ID)
+	}
+
+	// Turn 2 hits overload on authA, falls back from closed-gate avoidance to strict-bound authA, waits out the probe, and succeeds on authA without moving to authB.
+	resp2, err2 := m.Execute(WithOutageHold(context.Background()), []string{"antigravity"}, req, opts)
+	if err2 != nil || ojson.GetBytesNoCopy(resp2.Payload, "auth").String() != authA.ID {
+		t.Fatalf("turn 2 = (%s, %v), want %s", string(resp2.Payload), err2, authA.ID)
+	}
+	mu.Lock()
+	gotA, gotB := callsA, callsB
+	mu.Unlock()
+	if gotA != 3 || gotB != 0 {
+		t.Fatalf("calls = authA:%d authB:%d, want authA:3 authB:0", gotA, gotB)
+	}
+}
+
+func TestOutageHoldConfigHotReload(t *testing.T) {
+	restore := SetOutageGateTimingForTest(time.Hour, time.Hour)
+	defer restore()
+
+	m := NewManager(nil, nil, nil)
+	ctx := WithSkipPersist(context.Background())
+	const model = "gpt-6.2-sol-hot-reload"
+
+	authA, errA := m.Register(ctx, &Auth{ID: "codex-reload-a", Provider: "codex", Status: StatusActive})
+	if errA != nil {
+		t.Fatalf("register a: %v", errA)
+	}
+	registry.GetGlobalRegistry().RegisterClient(authA.ID, authA.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authA.ID) })
+
+	overloadErr := outageTestError{status: http.StatusServiceUnavailable, msg: "server_is_overloaded"}
+	hitA := make(chan struct{}, 1)
+	m.RegisterExecutor(&outageStatsTestExecutor{
+		provider: "codex",
+		execute: func(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+			select {
+			case hitA <- struct{}{}:
+			default:
+			}
+			return cliproxyexecutor.Response{}, overloadErr
+		},
+	})
+
+	// 1. Hot-reloading disabled-providers: ["codex"] clears the active gate and wakes the waiter immediately.
+	reqCtx, cancel := context.WithTimeout(WithOutageHold(context.Background()), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.Execute(reqCtx, []string{"codex"}, cliproxyexecutor.Request{Model: model, Payload: []byte(`{}`)}, cliproxyexecutor.Options{
+			Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: model},
+		})
+		done <- err
+	}()
+
+	<-hitA
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if views := m.OutageBackoffs(time.Now()); len(views) == 1 && views[0].Waiting == 1 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	startReload := time.Now()
+	m.SetConfig(&internalconfig.Config{
+		Routing: internalconfig.RoutingConfig{
+			OutageHold: internalconfig.OutageHoldConfig{
+				DisabledProviders: []string{"codex"},
+			},
+		},
+	})
+	err := <-done
+	if err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("after hot-reloading disabled-providers err = %v, want immediate upstream overload error", err)
+	}
+	if elapsed := time.Since(startReload); elapsed >= time.Second {
+		t.Fatalf("hot-reload wakeup took %s, want immediate", elapsed)
+	}
+	if views := m.OutageBackoffs(time.Now()); len(views) != 0 {
+		t.Fatalf("after hot-reloading disabled-providers backoffs = %+v, want none", views)
+	}
+
+	// 2. Lowering max-backoff clamps existing gates immediately.
+	restoreSmall := SetOutageGateTimingForTest(time.Second, 5*time.Minute)
+	defer restoreSmall()
+	m.SetConfig(&internalconfig.Config{})
+	gates := m.outageGates()
+	gates.mu.Lock()
+	g := gates.gate(authA.ID + "\x00" + model)
+	g.interval = 5 * time.Minute
+	g.nextAt = time.Now().Add(5 * time.Minute)
+	gates.mu.Unlock()
+
+	m.SetConfig(&internalconfig.Config{
+		Routing: internalconfig.RoutingConfig{
+			OutageHold: internalconfig.OutageHoldConfig{
+				MaxBackoff: "15s",
+			},
+		},
+	})
+	gates.mu.Lock()
+	gotInterval := gates.gate(authA.ID + "\x00" + model).interval
+	gotUntil := time.Until(gates.gate(authA.ID + "\x00" + model).nextAt)
+	gates.mu.Unlock()
+	if gotInterval != 15*time.Second || gotUntil > 16*time.Second {
+		t.Fatalf("clamped gate = interval:%s until:%s, want <= 15s", gotInterval, gotUntil)
 	}
 }
