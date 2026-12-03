@@ -190,8 +190,12 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 			Passthrough: pt,
 		}
 		req := cliproxyexecutor.Request{Model: model, Format: sdktranslator.FromString("antigravity")}
-		// agy cannot wait out an outage itself; the proxy holds its call.
-		ctx := coreauth.WithOutageHold(c.Request.Context())
+		// agy cannot wait out an outage itself; when outage holding is enabled
+		// for antigravity, the proxy holds its call.
+		ctx := c.Request.Context()
+		if manager.OutageHoldEnabledForProvider("antigravity") {
+			ctx = coreauth.WithOutageHold(ctx)
+		}
 		status := func() int {
 			answerMu.Lock()
 			defer answerMu.Unlock()
