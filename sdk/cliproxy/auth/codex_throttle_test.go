@@ -206,3 +206,64 @@ func TestIsCodexRateLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestPacedRecordsRetriedRateLimitFailure(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	registered, errRegister := m.Register(WithSkipPersist(context.Background()), &Auth{
+		ID:       "codex-stats-a",
+		Provider: "codex",
+		Status:   StatusActive,
+	})
+	if errRegister != nil {
+		t.Fatalf("register: %v", errRegister)
+	}
+	m.codexThrottle().pace(registered.ID).pause = time.Millisecond
+	opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: "gpt-6.2-sol"}}
+	var calls atomic.Int32
+	out, err := paced(m, context.Background(), registered, opts, func(context.Context) (int, error) {
+		if calls.Add(1) == 1 {
+			return 0, codexRateLimitTestError{}
+		}
+		return 7, nil
+	})
+	if err != nil || out != 7 || calls.Load() != 2 {
+		t.Fatalf("out %d err %v after %d calls, want 7 after 2", out, err, calls.Load())
+	}
+
+	gotAuth, ok := m.GetByID(registered.ID)
+	if !ok || gotAuth == nil {
+		t.Fatalf("GetByID(%q) = (%v, %v)", registered.ID, gotAuth, ok)
+	}
+	if gotAuth.Failed != 1 || gotAuth.Success != 0 {
+		t.Fatalf("totals = success=%d failed=%d, want 0/1", gotAuth.Success, gotAuth.Failed)
+	}
+	if gotAuth.Unavailable || gotAuth.Status != StatusActive || !gotAuth.NextRetryAfter.IsZero() || gotAuth.Quota.Exceeded {
+		t.Fatalf("credential cooled after retried 429: unavailable=%v status=%v nextRetry=%v quota=%+v",
+			gotAuth.Unavailable, gotAuth.Status, gotAuth.NextRetryAfter, gotAuth.Quota)
+	}
+	var bucketSuccess, bucketFailed int64
+	for _, b := range gotAuth.RecentRequestsSnapshot(time.Now()) {
+		bucketSuccess += b.Success
+		bucketFailed += b.Failed
+	}
+	if bucketSuccess != 0 || bucketFailed != 1 {
+		t.Fatalf("recent buckets = success=%d failed=%d, want 0/1", bucketSuccess, bucketFailed)
+	}
+
+	// A stale registration epoch from before credential replacement must not
+	// add failures onto the new credential.
+	stale := registered.Clone()
+	stale.RegistrationEpoch = gotAuth.RegistrationEpoch - 1
+	if stale.RegistrationEpoch == 0 {
+		// Bump the live registration epoch to make stale strictly older.
+		m.mu.Lock()
+		m.auths[registered.ID].RegistrationEpoch = 2
+		m.mu.Unlock()
+		stale.RegistrationEpoch = 1
+	}
+	m.recordRetriedFailure(stale, opts, codexRateLimitTestError{}, time.Now())
+	gotAfterStale, _ := m.GetByID(registered.ID)
+	if gotAfterStale.Failed != 1 {
+		t.Fatalf("stale epoch changed failed total: got %d, want 1", gotAfterStale.Failed)
+	}
+}

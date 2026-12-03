@@ -356,8 +356,10 @@ func paced[T any](m *Manager, ctx context.Context, auth *Auth, opts cliproxyexec
 		out, err := dispatch(ctx)
 		t.settled(auth.ID, dispatched)
 		if isCodexRateLimit(err) {
+			now := time.Now()
+			m.recordRetriedFailure(auth, opts, err, now)
 			headers := internallogging.GetResponseHeaders(ctx)
-			pause := t.limited(auth.ID, time.Now(), upstreamRetryAfter(headers), next.isProbe)
+			pause := t.limited(auth.ID, now, upstreamRetryAfter(headers), next.isProbe)
 			log.Infof("codex pace: %s answered 429 (probe=%v); pausing %s; upstream headers %v", auth.ID, next.isProbe, pause.Round(time.Second), codexRateLimitHeaders(headers))
 			continue
 		}
@@ -462,5 +464,41 @@ func (t *codexThrottle) settled(authID string, dispatched time.Time) {
 	p := t.pace(authID)
 	if !p.releasedAt.IsZero() && !dispatched.Before(p.releasedAt) && p.pending > 0 {
 		p.pending--
+	}
+}
+
+// recordRetriedFailure records an upstream failure that the manager waits out
+// and retries instead of returning to the caller. It updates the credential's
+// failure total, recent-request buckets, and error-event stream without
+// cooling the credential, moving session affinity, or writing to disk.
+func (m *Manager) recordRetriedFailure(auth *Auth, opts cliproxyexecutor.Options, err error, now time.Time) {
+	if m == nil || m.authLoadGate == nil || auth == nil || auth.ID == "" || err == nil {
+		return
+	}
+	model, _ := opts.Metadata[cliproxyexecutor.RequestedModelMetadataKey].(string)
+	var authSnapshot *Auth
+	releaseMutation := m.lockAuthMutation(auth.ID)
+	m.mu.Lock()
+	if live, ok := m.auths[auth.ID]; ok && live != nil {
+		staleEpoch := auth.RegistrationEpoch > 0 && auth.RegistrationEpoch < live.RegistrationEpoch
+		if !staleEpoch {
+			live.recordRecentRequest(now, false)
+			live.Failed++
+			authSnapshot = live.Clone()
+		}
+	}
+	m.mu.Unlock()
+	releaseMutation()
+
+	if authSnapshot != nil {
+		m.publishErrorEvent(Result{
+			AuthID:     auth.ID,
+			Provider:   auth.Provider,
+			Model:      model,
+			RouteModel: model,
+			Success:    false,
+			Error:      resultErrorFromError(err),
+			Options:    opts,
+		}, authSnapshot)
 	}
 }
