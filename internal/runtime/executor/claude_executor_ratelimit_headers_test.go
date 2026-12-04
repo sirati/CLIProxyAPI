@@ -270,8 +270,11 @@ func TestClaudeMessagesRoute_Ordinary429PassthroughRatelimitHeaders(t *testing.T
 				recorder := httptest.NewRecorder()
 				router.ServeHTTP(recorder, httpReq)
 
-				if recorder.Code != http.StatusTooManyRequests {
-					t.Fatalf("status = %d, want 429; body=%s", recorder.Code, recorder.Body.String())
+				// An exhausted pool answers with the fork's non-retried 503 that carries
+				// the wrapped 429 and reset time (see limit_reset.go) while preserving
+				// upstream rate-limit header passthrough behavior.
+				if recorder.Code != http.StatusServiceUnavailable || recorder.Header().Get("x-should-retry") != "false" {
+					t.Fatalf("status = %d, want non-retried 503; body=%s", recorder.Code, recorder.Body.String())
 				}
 				if got := recorder.Header().Get("Set-Cookie"); got != "" {
 					t.Fatalf("Set-Cookie leaked to client: %q", got)

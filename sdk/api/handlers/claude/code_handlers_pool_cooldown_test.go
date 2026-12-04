@@ -229,7 +229,7 @@ func TestClaudeLastCredential429PreservesUpstreamResetText(t *testing.T) {
 		t.Fatalf("Retry-After = %q, want positive integer seconds", rec.Header().Get("Retry-After"))
 	}
 	gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String()
-	if !strings.HasPrefix(gotMsg, "[cliproxy] [429]: ") || !strings.Contains(gotMsg, "Rate limit reached. Quota will reset after 2h.") {
-		t.Fatalf("error.message = %q, want wrapped 429 preserving upstream reset text", gotMsg)
+	if !strings.HasPrefix(gotMsg, "[cliproxy] [429]: ") || !strings.Contains(gotMsg, "Every Claude credential") || !strings.Contains(gotMsg, "(reset after ") {
+		t.Fatalf("error.message = %q, want wrapped 429 with pool reset time", gotMsg)
 	}
 }

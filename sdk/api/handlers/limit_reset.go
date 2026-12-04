@@ -44,9 +44,10 @@ func (h *BaseAPIHandler) LimitReset(msg *interfaces.ErrorMessage, provider strin
 	if msg == nil || msg.DirectResponse {
 		return 0, NoLimit
 	}
-	// A scheduler continuity plugin ended this turn and owns what the client
-	// sees; telling the client to retry or resume would undo its decision.
-	if coreauth.IsContinuityTerminatedError(msg.Error) {
+	// A scheduler continuity plugin or explicit scheduler rejection ended this
+	// turn and owns what the client sees; telling the client to retry or resume
+	// would undo its decision.
+	if coreauth.IsContinuityTerminatedError(msg.Error) || coreauth.IsExplicitSchedulerRejection(msg.Error) {
 		return 0, NoLimit
 	}
 	now := time.Now()
