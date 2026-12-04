@@ -546,6 +546,9 @@ func (m *Manager) preparedExecutionModelsWithAlias(auth *Auth, routeModel string
 
 func (m *Manager) preparedExecutionModelsWithAliasForRequest(ctx context.Context, auth *Auth, routeModel string, clientHeaders ...http.Header) ([]string, bool, OAuthModelAliasResult, *apiKeyModelRoutingSnapshot) {
 	candidates, pooled, aliasResult, routing := m.executionModelCandidatesWithAlias(auth, routeModel)
+	if isPassthroughRequest(ctx) {
+		candidates, pooled, aliasResult = passthroughExecutionModels(routeModel)
+	}
 	return m.filterExecutionModelsForRequest(ctx, auth, routeModel, candidates, pooled, clientHeaders...), pooled, aliasResult, routing
 }
 

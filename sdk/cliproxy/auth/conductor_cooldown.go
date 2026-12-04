@@ -2717,6 +2717,7 @@ func (m *Manager) updateSessionAffinity(result Result) {
 	if m == nil {
 		return
 	}
+	m.recordPassthroughSessionState(result)
 	sel := m.Selector()
 	if affinity, ok := sel.(interface {
 		OnResult(Result)
@@ -4688,6 +4689,30 @@ const TerminalReasonMetadataKey = "terminal_reason"
 // terminalAtMetadataKey records when the terminal account error disabled the credential.
 const terminalAtMetadataKey = "terminal_at"
 
+// terminalMessageMetadataKey records Google's own message for the terminal
+// account error, for clients told about the suspension later.
+const terminalMessageMetadataKey = "terminal_message"
+
+// upstreamErrorMessage returns the human-readable message of an upstream
+// error: error.message of a Google JSON error body, otherwise the text itself,
+// whitespace-collapsed and bounded.
+func upstreamErrorMessage(raw string) string {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return ""
+	}
+	if message := strings.TrimSpace(ojson.GetBytes([]byte(text), "error.message").String()); message != "" {
+		text = message
+	} else if message := strings.TrimSpace(ojson.GetBytes([]byte(text), "0.error.message").String()); message != "" {
+		text = message
+	}
+	text = strings.Join(strings.Fields(text), " ")
+	if len(text) > 300 {
+		text = text[:300] + "…"
+	}
+	return text
+}
+
 // persistTOSViolationMetadata persists the terminal account state on the
 // credential record so process restarts preserve it even when Google omits
 // appeal_url metadata: disabled_reason=TOS_VIOLATION for a TOS suspension,
@@ -4707,6 +4732,9 @@ func persistTOSViolationMetadata(auth *Auth, err *Error) {
 		auth.Metadata[TerminalReasonMetadataKey] = terminalAccountStatusMessage(err)
 		if _, exists := auth.Metadata[terminalAtMetadataKey]; !exists {
 			auth.Metadata[terminalAtMetadataKey] = time.Now().UTC().Format(time.RFC3339)
+		}
+		if message := upstreamErrorMessage(err.Message); message != "" {
+			auth.Metadata[terminalMessageMetadataKey] = message
 		}
 	}
 	if err == nil || len(err.Metadata) == 0 {
@@ -4750,6 +4778,7 @@ func ClearTerminalAccountState(auth *Auth) {
 	}
 	delete(auth.Metadata, TerminalReasonMetadataKey)
 	delete(auth.Metadata, terminalAtMetadataKey)
+	delete(auth.Metadata, terminalMessageMetadataKey)
 }
 
 // skipBackgroundRefreshForTerminalSuspension reports whether background OAuth
