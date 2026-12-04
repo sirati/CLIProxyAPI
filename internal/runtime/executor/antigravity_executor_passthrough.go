@@ -12,6 +12,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/riskguard"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -360,11 +361,15 @@ func (e *AntigravityExecutor) sendPassthrough(ctx context.Context, call *antigra
 		if httpResp.StatusCode == http.StatusUnauthorized {
 			log.WithField("auth_id", call.auth.ID).Debug("antigravity relay: upstream rejected the access token")
 		}
-		if se.validationRequired || se.tosViolation || httpResp.StatusCode == http.StatusPaymentRequired {
-			// A relayed session stays on its credential for terminal account
-			// or billing denials instead of rotating to another account; the
-			// auth manager refuses the session's later calls locally.
+		if se.validationRequired || se.tosViolation || httpResp.StatusCode == http.StatusPaymentRequired || se.riskClass == riskguard.ClassFingerprint {
+			// A relayed session stays on its credential for terminal account,
+			// billing, or fingerprint-429 denials instead of rotating to another
+			// account; the auth manager refuses the session's later calls locally.
 			se.requestStop = true
+			if se.riskClass == riskguard.ClassFingerprint {
+				se.requestScoped = true
+				se.retryAfter = nil
+			}
 		}
 		return nil, antigravityPassthroughError{statusErr: se, status: httpResp.StatusCode, header: httpResp.Header.Clone(), body: raw}
 	}
