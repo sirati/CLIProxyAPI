@@ -327,6 +327,15 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	translated = canonicalTranslated
 	reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
 
+	// One admission covers the same-auth micro-retries and the aicode
+	// fallback below; they belong to this attempt.
+	releaseRisk, errRisk := e.admitAntigravityRiskAttempt(ctx, auth, requestPayload, opts.Headers, reporter)
+	if errRisk != nil {
+		err = errRisk
+		return resp, err
+	}
+	defer releaseRisk()
+
 	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "generate")
 	sleepFn := antigravityTPURetrySleep
 	var leg1BaseDoc *ojson.Doc
@@ -1026,6 +1035,14 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	aicodeFallbackUsed := false
 	translated = canonicalTranslated
 	reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
+
+	// One admission covers the micro-retries and continuation legs below.
+	releaseRisk, errRisk := e.admitAntigravityRiskAttempt(ctx, auth, requestPayload, opts.Headers, reporter)
+	if errRisk != nil {
+		err = errRisk
+		return resp, err
+	}
+	defer releaseRisk()
 
 	if len(replayRequestPayload) == 0 {
 		replayRequestPayload = canonicalTranslated

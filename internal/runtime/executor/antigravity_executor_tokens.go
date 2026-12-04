@@ -157,6 +157,12 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		AuthValue: authValue,
 	})
 
+	releaseRisk, errRisk := e.admitAntigravityRiskAttempt(ctx, auth, payload, opts.Headers, nil)
+	if errRisk != nil {
+		return cliproxyexecutor.Response{}, errRisk
+	}
+	defer releaseRisk()
+
 	cliproxyexecutor.MarkUpstreamAttempt(ctx)
 	var (
 		httpResp      *http.Response
@@ -297,7 +303,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		closeAntigravityAuthIdleTransports(auth)
 	}
 	errStatus := annotateAntigravityUnauthorizedError(
-		newAntigravityStatusErrWithHeaders(statusCode, httpResp.Header, bodyBytes),
+		e.applyAntigravityRiskGuards(ctx, auth, newAntigravityStatusErrWithHeaders(statusCode, httpResp.Header, bodyBytes)),
 		statusCode,
 		retried401,
 		false,
