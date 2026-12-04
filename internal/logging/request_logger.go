@@ -20,6 +20,9 @@ const (
 	APIResponseSnapshotterContextKey     = "API_RESPONSE_SNAPSHOTTER"
 	APIResponseCapturedContextKey        = "API_RESPONSE_CAPTURED"
 	APIWebsocketTimelineSourceContextKey = "API_WEBSOCKET_TIMELINE_SOURCE"
+	// SkipErrorLogContextKey is set on a request whose error response is
+	// expected (interfaces.ErrorMessage.SkipErrorLog), so no error log is forced.
+	SkipErrorLogContextKey = "CPA_SKIP_ERROR_LOG"
 )
 
 // APIResponseSnapshotter renders and closes a request-scoped in-memory upstream
