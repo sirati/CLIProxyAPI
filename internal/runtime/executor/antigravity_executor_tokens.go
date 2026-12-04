@@ -318,7 +318,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		}
 	}
 	errStatus := annotateAntigravityUnauthorizedError(
-		newAntigravityStatusErrWithHeaders(statusCode, httpResp.Header, bodyBytes),
+		e.applyAntigravityRiskGuards(ctx, auth, newAntigravityStatusErrWithHeaders(statusCode, httpResp.Header, bodyBytes)),
 		statusCode,
 		retried401,
 		false,
@@ -326,7 +326,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		bodyBytes,
 		bodyTruncated,
 	)
-	return cliproxyexecutor.Response{}, e.applyAntigravityRiskGuards(ctx, auth, errStatus)
+	return cliproxyexecutor.Response{}, errStatus
 }
 
 // populateAntigravityCountTokensModelDoc sets request.model when absent or blank
