@@ -312,41 +312,28 @@ func TestAntigravityRiskFingerprint429StopsWithoutRotationOrCooldown(t *testing.
 	}
 }
 
-// TestAntigravityRiskFingerprint429DefaultFollowsUpstream documents what the
-// opt-in guard adds. Upstream (Hub 2.36.0 alignment) already ends the request
-// after one attempt on a detail-free 429 that mentions quota, and cools the
-// credential like a quota answer; the guard only keeps the cooldown off.
-func TestAntigravityRiskFingerprint429DefaultFollowsUpstream(t *testing.T) {
+// TestAntigravityRiskFingerprint429DefaultKeepsLegacyRotation documents that
+// the stop is opt-in: without the guard, upstream rotates across credentials
+// on a detail-free 429.
+func TestAntigravityRiskFingerprint429DefaultKeepsLegacyRotation(t *testing.T) {
 	upstream, srv := newRiskUpstream(t, func(w http.ResponseWriter, _ *http.Request, _ string) {
 		writeRiskJSON(w, http.StatusTooManyRequests, riskBare429Body)
 	})
-	manager, creds := newRiskManager(t, &config.Config{}, srv.URL, riskGeminiModel, 3)
+	manager, _ := newRiskManager(t, &config.Config{}, srv.URL, riskGeminiModel, 3)
 	if errRun := riskExecute(manager, riskGeminiModel); errRun == nil {
 		t.Fatal("request succeeded, want 429")
+	} else if cliproxyauth.IsRequestStopError(errRun) {
+		t.Fatal("default config turned the fingerprint-like 429 into a request stop")
 	}
-	if got := upstream.totalCalls(); got != 1 {
-		t.Fatalf("upstream attempts = %d, want upstream's single attempt", got)
-	}
-	attempted := creds[0].id
-	if upstream.count(creds[0].token) == 0 {
-		for _, cred := range creds[1:] {
-			if upstream.count(cred.token) > 0 {
-				attempted = cred.id
-			}
-		}
-	}
-	cooled, _ := manager.GetByID(attempted)
-	if cliproxyauth.IsAuthAvailableForModel(cooled, riskGeminiModel, time.Now()) {
-		t.Fatal("without the guard the attempted credential is not cooling down; upstream behaviour changed")
+	if got := upstream.totalCalls(); got < 2 {
+		t.Fatalf("upstream attempts = %d, want rotation across credentials", got)
 	}
 }
 
-// TestAntigravityRiskQuota429KeepsRetryAfterAndMovesTheNextRequest verifies
-// that a genuine quota 429 cools the credential for its retry hint without
-// disabling it, and that the next request goes to a sibling. Upstream (Hub
-// 2.36.0 alignment) ends a translated request on QUOTA_EXHAUSTED instead of
-// failing it over; the Antigravity relay keeps failing over within a call.
-func TestAntigravityRiskQuota429KeepsRetryAfterAndMovesTheNextRequest(t *testing.T) {
+// TestAntigravityRiskQuota429KeepsRetryAfterAndFailover verifies that a
+// genuine quota 429 still cools the credential for its retry hint and fails
+// over to a sibling, and that usage metadata records the rotation.
+func TestAntigravityRiskQuota429KeepsRetryAfterAndFailover(t *testing.T) {
 	var credOneToken string
 	upstream, srv := newRiskUpstream(t, func(w http.ResponseWriter, _ *http.Request, token string) {
 		if token == credOneToken {
@@ -361,11 +348,8 @@ func TestAntigravityRiskQuota429KeepsRetryAfterAndMovesTheNextRequest(t *testing
 	credOneToken = creds[0].token
 	capture := captureRiskUsage(t)
 
-	if errRun := riskExecute(manager, riskGeminiModel); errRun == nil {
-		t.Fatal("first request succeeded, want the quota 429")
-	}
 	if errRun := riskExecute(manager, riskGeminiModel); errRun != nil {
-		t.Fatalf("second request error = %v, want the sibling's answer", errRun)
+		t.Fatalf("request error = %v, want failover success", errRun)
 	}
 	if upstream.count(creds[0].token) != 1 || upstream.count(creds[1].token) != 1 {
 		t.Fatalf("attempts cred1=%d cred2=%d, want 1 each", upstream.count(creds[0].token), upstream.count(creds[1].token))
@@ -386,8 +370,8 @@ func TestAntigravityRiskQuota429KeepsRetryAfterAndMovesTheNextRequest(t *testing
 	if first.Fail.Class != string(riskguard.ClassQuota) || first.Risk == nil || first.Risk.RetryNumber != 0 || first.Risk.SelectionReason != "initial" {
 		t.Fatalf("first usage record fail=%+v risk=%+v, want quota class on the initial attempt", first.Fail, first.Risk)
 	}
-	if second.Failed || second.AuthID != creds[1].id || second.Risk == nil || second.Risk.RetryNumber != 0 || second.Risk.SelectionReason != "initial" {
-		t.Fatalf("second usage record auth=%s failed=%v risk=%+v, want the sibling's initial attempt", second.AuthID, second.Failed, second.Risk)
+	if second.Failed || second.AuthID != creds[1].id || second.Risk == nil || second.Risk.RetryNumber != 1 || second.Risk.SelectionReason != "rotation:quota" {
+		t.Fatalf("second usage record auth=%s failed=%v risk=%+v, want rotation:quota retry 1", second.AuthID, second.Failed, second.Risk)
 	}
 }
 
