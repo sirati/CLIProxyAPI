@@ -733,6 +733,14 @@ type RoutingConfig struct {
 	// OutageHold configures proxy-side outage holding and per-credential backoff
 	// for clients that wait through upstream capacity overloads.
 	OutageHold OutageHoldConfig `yaml:"outage-hold,omitempty" json:"outage-hold,omitempty"`
+
+	// ClaudeWeeklyResetFirst sends Claude requests to the credential whose weekly quota
+	// window resets soonest, within the highest available priority tier. Credentials
+	// without a running weekly window, and non-Claude credentials, use Strategy.
+	// Non-Fable requests avoid a credential whose weekly share left is within 5 points of
+	// half its Fable weekly share left, so that quota stays usable for Fable.
+	// With session affinity, it decides where new sessions bind.
+	ClaudeWeeklyResetFirst bool `yaml:"claude-weekly-reset-first,omitempty" json:"claude-weekly-reset-first,omitempty"`
 }
 
 // OutageHoldConfig configures proxy-side outage holding and backoff for
