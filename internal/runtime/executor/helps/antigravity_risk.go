@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/riskguard"
 )
 
@@ -65,8 +66,10 @@ func ClassifyAntigravityError(statusCode int, headers http.Header, body []byte) 
 	}
 	switch statusCode {
 	case http.StatusForbidden:
-		if reason := antigravityErrorInfoReason(body, "TOS_VIOLATION", "VALIDATION_REQUIRED"); reason != "" {
-			if reason == "TOS_VIOLATION" {
+		if reason := antigravityErrorInfoReasonMatch(body, func(r string) bool {
+			return antigravity.IsTOSViolationReason(r) || r == "VALIDATION_REQUIRED"
+		}); reason != "" {
+			if antigravity.IsTOSViolationReason(reason) {
 				return riskguard.ClassTOSViolation
 			}
 			return riskguard.ClassValidationRequired
@@ -148,7 +151,18 @@ func IsAntigravityLocationError(statusCode int, body []byte) bool {
 // antigravityErrorInfoReason returns the first ErrorInfo reason in body that
 // matches one of reasons (case-insensitive), upper-cased, or "".
 func antigravityErrorInfoReason(body []byte, reasons ...string) string {
-	if len(body) == 0 || !ojson.ValidBytes(body) {
+	return antigravityErrorInfoReasonMatch(body, func(reason string) bool {
+		for _, want := range reasons {
+			if reason == want {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func antigravityErrorInfoReasonMatch(body []byte, matchFn func(string) bool) string {
+	if len(body) == 0 || !ojson.ValidBytes(body) || matchFn == nil {
 		return ""
 	}
 	match := ""
@@ -158,11 +172,9 @@ func antigravityErrorInfoReason(body []byte, reasons ...string) string {
 				return true
 			}
 			reason := strings.ToUpper(strings.TrimSpace(detail.Get("reason").String()))
-			for _, want := range reasons {
-				if reason == want {
-					match = reason
-					return false
-				}
+			if matchFn(reason) {
+				match = reason
+				return false
 			}
 			return true
 		})
