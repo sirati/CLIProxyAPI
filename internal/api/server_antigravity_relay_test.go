@@ -157,10 +157,13 @@ func newRelayFixture(t *testing.T, upstream *fakeCloudCode, opts relayFixtureOpt
 		Enabled:                 true,
 		BlockOtherClients:       cfg.Antigravity.Relay.BlocksOtherClients(),
 		SupportedClientVersions: cfg.Antigravity.Relay.EffectiveSupportedClientVersions(),
+		SwitchoverCooldown:      cfg.Antigravity.Relay.EffectiveSwitchoverCooldown(),
 	})
 	t.Cleanup(func() { antigravityrelay.Configure(antigravityrelay.Settings{}) })
 	antigravityrelay.ResetQuotaForTest()
 	t.Cleanup(antigravityrelay.ResetQuotaForTest)
+	antigravityrelay.ResetIsolationForTest()
+	t.Cleanup(antigravityrelay.ResetIsolationForTest)
 	riskguard.Reset()
 	t.Cleanup(riskguard.Reset)
 
@@ -1276,5 +1279,159 @@ func TestAntigravityRelayRoutesAreAbsentWhileDisabled(t *testing.T) {
 	rt.cfg.Antigravity.Relay.Enabled = false
 	if resp, _ := rt.agy(t, relayRequest{path: "/agy/one/v1internal:loadCodeAssist", body: `{}`}); resp.StatusCode != http.StatusNotFound || len(upstream.snapshot()) != 0 {
 		t.Fatalf("disabled relay: %d, upstream calls %d", resp.StatusCode, len(upstream.snapshot()))
+	}
+}
+
+func TestAntigravityRelayStripsCreditFieldsByDefault(t *testing.T) {
+	upstream := newFakeCloudCode(t, nil)
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{})
+	reqBody := `{"model":"` + relayModel + `","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"contents":[]}}`
+	if resp, body := rt.agy(t, relayRequest{path: "/agy/one/v1internal:generateContent", body: reqBody}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("generateContent: %d %s", resp.StatusCode, body)
+	}
+	calls := upstream.snapshot()
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 upstream call, got %d", len(calls))
+	}
+	if strings.Contains(calls[0].Body, "enabledCreditTypes") || strings.Contains(calls[0].Body, "GOOGLE_ONE_AI") {
+		t.Fatalf("upstream received credit opt-in fields despite antigravity-credits=false: %s", calls[0].Body)
+	}
+}
+
+func TestAntigravityRelaySwitchoverCooldownReportsSwitchoverTimeAndSwitches(t *testing.T) {
+	var mu sync.Mutex
+	exhaustToken1 := false
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		mu.Lock()
+		exhaust := exhaustToken1
+		mu.Unlock()
+		if exhaust && call.Token == "token-1" && strings.HasSuffix(call.Path, ":generateContent") {
+			answer429For(relayQuota429, "token-1")(w, call)
+			return
+		}
+		answerOK(w, call)
+	})
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{
+		credentials: []*auth.Auth{
+			withPriority(relayCredential("ag-1", "one@example.com", "token-1"), "10"),
+			relayCredential("ag-2", "two@example.com", "token-2"),
+		},
+		configure: func(cfg *proxyconfig.Config) {
+			cfg.Antigravity.Relay.SwitchoverCooldown = "5m"
+		},
+	})
+
+	now := time.Now().UTC().Truncate(time.Second)
+	var clockMu sync.Mutex
+	curNow := now
+	restoreClock := auth.SetPassthroughNowForTest(func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	})
+	t.Cleanup(restoreClock)
+
+	generate := relayRequest{
+		path: "/agy/one/v1internal:generateContent",
+		body: `{"model":"` + relayModel + `","request":{"labels":{"cascade_id":"11111111-1111-4111-8111-111111111111"}}}`,
+	}
+
+	// Bind session "one" to ag-1.
+	if resp, body := rt.agy(t, generate); resp.StatusCode != http.StatusOK || !strings.Contains(body, "ok from token-1") {
+		t.Fatalf("initial call: %d %s", resp.StatusCode, body)
+	}
+
+	// ag-1 hits 3h QUOTA_EXHAUSTED. With switchover-cooldown=5m, proxy stops the
+	// request without hitting ag-2 yet and reports the 5m switchover timestamp.
+	mu.Lock()
+	exhaustToken1 = true
+	mu.Unlock()
+
+	resp, body := rt.agy(t, generate)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("quota call during switchover cooldown: %d %s, want 429", resp.StatusCode, body)
+	}
+	if got := upstream.tokens(); strings.Join(got, ",") != "token-1,token-1" {
+		t.Fatalf("upstream tokens = %v, want no immediate call to token-2", got)
+	}
+	wantSwitchAt := now.Add(5 * time.Minute).Format(time.RFC3339)
+	if !strings.Contains(body, `"reason":"QUOTA_EXHAUSTED"`) || !strings.Contains(body, `"quotaResetTimeStamp":"`+wantSwitchAt+`"`) || !strings.Contains(body, `"quotaResetDelay":"300s"`) || !strings.Contains(body, "Resets in 5m0s.") {
+		t.Fatalf("switchover 429 body missing expected 5m switchover fields: %s", body)
+	}
+	if gotRetry := resp.Header.Get("Retry-After"); gotRetry != "300" {
+		t.Fatalf("Retry-After = %q, want 300", gotRetry)
+	}
+
+	// A brand-new unbound session starts immediately on healthy ag-2 without waiting.
+	freshResp, freshBody := rt.agy(t, relayRequest{
+		path: "/agy/brand-new/v1internal:generateContent",
+		body: `{"model":"` + relayModel + `","request":{"labels":{"cascade_id":"22222222-2222-4222-8222-222222222222"}}}`,
+	})
+	if freshResp.StatusCode != http.StatusOK || !strings.Contains(freshBody, "ok from token-2") {
+		t.Fatalf("fresh session: %d %s, want immediate 200 from token-2", freshResp.StatusCode, freshBody)
+	}
+
+	// Retrying session "one" after 2m reports remaining 3m (does not reset the timer).
+	clockMu.Lock()
+	curNow = now.Add(2 * time.Minute)
+	clockMu.Unlock()
+
+	respMid, bodyMid := rt.agy(t, generate)
+	if respMid.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("mid-cooldown retry: %d %s, want 429", respMid.StatusCode, bodyMid)
+	}
+	if !strings.Contains(bodyMid, `"quotaResetTimeStamp":"`+wantSwitchAt+`"`) || !strings.Contains(bodyMid, `"quotaResetDelay":"180s"`) || !strings.Contains(bodyMid, "Resets in 3m0s.") {
+		t.Fatalf("mid-cooldown 429 body did not keep original switchover deadline: %s", bodyMid)
+	}
+
+	// Once the 5m cooldown elapses, the next turn switches seamlessly to ag-2.
+	clockMu.Lock()
+	curNow = now.Add(5 * time.Minute)
+	clockMu.Unlock()
+
+	respAfter, bodyAfter := rt.agy(t, generate)
+	if respAfter.StatusCode != http.StatusOK || !strings.Contains(bodyAfter, "ok from token-2") {
+		t.Fatalf("post-cooldown call: %d %s, want 200 from token-2", respAfter.StatusCode, bodyAfter)
+	}
+}
+
+func TestAntigravityRelaySwitchoverCooldownRespectsShorterBoundReset(t *testing.T) {
+	const shortQuota429 = `{"error":{"code":429,"message":"Individual quota reached. Resets in 45s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","domain":"cloudcode-pa.googleapis.com","metadata":{"model":"gemini-3-flash","quotaResetDelay":"45s"}},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"45s"}]}}`
+	var mu sync.Mutex
+	exhaustToken1 := false
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		mu.Lock()
+		exhaust := exhaustToken1
+		mu.Unlock()
+		if exhaust && call.Token == "token-1" && strings.HasSuffix(call.Path, ":generateContent") {
+			answer429For(shortQuota429, "token-1")(w, call)
+			return
+		}
+		answerOK(w, call)
+	})
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{
+		credentials: []*auth.Auth{
+			withPriority(relayCredential("ag-1", "one@example.com", "token-1"), "10"),
+			relayCredential("ag-2", "two@example.com", "token-2"),
+		},
+		configure: func(cfg *proxyconfig.Config) {
+			cfg.Antigravity.Relay.SwitchoverCooldown = "5m"
+		},
+	})
+	generate := relayRequest{path: "/agy/short/v1internal:generateContent", body: `{"model":"` + relayModel + `","request":{}}`}
+	if resp, body := rt.agy(t, generate); resp.StatusCode != http.StatusOK || !strings.Contains(body, "ok from token-1") {
+		t.Fatalf("initial call: %d %s", resp.StatusCode, body)
+	}
+	mu.Lock()
+	exhaustToken1 = true
+	mu.Unlock()
+
+	resp, body := rt.agy(t, generate)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("short reset call: %d %s, want 429", resp.StatusCode, body)
+	}
+	// Bound account recovers in ~45s (< 5m switchover cooldown), so wait <= 46s instead of 300s.
+	if strings.Contains(body, `"quotaResetDelay":"300s"`) || !strings.Contains(body, `"reason":"QUOTA_EXHAUSTED"`) {
+		t.Fatalf("expected shorter bound reset (~45s) instead of 300s: %s", body)
 	}
 }

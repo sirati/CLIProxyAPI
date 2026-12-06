@@ -2959,6 +2959,9 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 	if errSuspended := m.refuseSuspendedPassthroughSession(ctx, []string{provider}, opts); errSuspended != nil {
 		return nil, nil, errSuspended
 	}
+	if errSwitchover := m.passthroughSwitchoverCooldown(ctx, []string{provider}, model, opts, tried); errSwitchover != nil {
+		return nil, nil, errSwitchover
+	}
 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = provider
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
 	setAntigravityKeepaliveMetadata(&opts, !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider([]string{provider}))
@@ -3326,6 +3329,9 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	}
 	if errSuspended := m.refuseSuspendedPassthroughSession(ctx, providers, opts); errSuspended != nil {
 		return nil, nil, "", errSuspended
+	}
+	if errSwitchover := m.passthroughSwitchoverCooldown(ctx, providers, model, opts, tried); errSwitchover != nil {
+		return nil, nil, "", errSwitchover
 	}
 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = "mixed"
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
