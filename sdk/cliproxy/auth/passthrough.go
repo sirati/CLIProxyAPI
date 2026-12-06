@@ -327,6 +327,21 @@ func antigravityRelayOwnsRefresh(auth *Auth) bool {
 	return antigravityReservedForRelay(auth)
 }
 
+// antigravityRelayRefreshesTokenOnDemand reports whether auth's access token is
+// refreshed on demand during a relayed call, so ordinary access-token expiry
+// while idle does not block selection, session affinity, or recovery checks.
+// Credentials without a refresh token, requiring sign-in, or whose active
+// access token was explicitly rejected remain blocked.
+func antigravityRelayRefreshesTokenOnDemand(auth *Auth) bool {
+	if !antigravityRelayOwnsRefresh(auth) || auth.RequiresSignIn || !authHasRefreshCredential(auth) {
+		return false
+	}
+	if tokenStr := authAccessToken(auth); tokenStr != "" && auth.RejectedAccessToken == tokenStr {
+		return false
+	}
+	return true
+}
+
 // RescheduleAutoRefresh re-evaluates the refresh schedule of every
 // credential, for example after the relay was switched on or off.
 func (m *Manager) RescheduleAutoRefresh() {
