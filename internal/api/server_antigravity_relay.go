@@ -1,6 +1,8 @@
 package api
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/subtle"
 	"errors"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
@@ -208,6 +211,7 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 				if ctx.Err() != nil {
 					return
 				}
+				errExec = trackAntigravityRelayRecovery(manager, errExec, model)
 				writeAntigravityRelayFailure(c, errExec)
 				return
 			}
@@ -223,6 +227,7 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 			if ctx.Err() != nil {
 				return
 			}
+			errExec = trackAntigravityRelayRecovery(manager, errExec, model)
 			writeAntigravityRelayFailure(c, errExec)
 			return
 		}
@@ -373,6 +378,49 @@ func writeAntigravityRelayHeaders(c *gin.Context, header http.Header, status int
 	c.Writer.WriteHeaderNow()
 }
 
+func trackAntigravityRelayRecovery(manager *coreauth.Manager, err error, model string) error {
+	if manager == nil || err == nil || errors.Is(err, handoff.ErrFrozen) || !manager.RecoveryNotificationsEnabled() {
+		return err
+	}
+	return manager.TrackPassthroughRecovery(err, []string{"antigravity"}, model)
+}
+
+func appendAntigravityRelayRecoveryMarker(header http.Header, body []byte, marker string) ([]byte, bool) {
+	if marker == "" || len(body) == 0 {
+		return body, false
+	}
+	decoded := body
+	encoding := strings.ToLower(strings.TrimSpace(header.Get("Content-Encoding")))
+	switch encoding {
+	case "", "identity":
+	case "gzip":
+		gz, errOpen := gzip.NewReader(bytes.NewReader(body))
+		if errOpen != nil {
+			return body, false
+		}
+		raw, errRead := io.ReadAll(io.LimitReader(gz, 4<<20))
+		errClose := gz.Close()
+		if errRead != nil || errClose != nil {
+			return body, false
+		}
+		decoded = raw
+	default:
+		return body, false
+	}
+	if !ojson.ValidBytes(decoded) {
+		return body, false
+	}
+	doc := ojson.NewDoc(decoded)
+	for _, path := range []string{"error.message", "message"} {
+		if value := doc.Get(path); value.Type == ojson.String {
+			if errSet := doc.Set(path, value.String()+marker); errSet == nil {
+				return doc.Bytes(), true
+			}
+		}
+	}
+	return body, false
+}
+
 // writeAntigravityRelayFailure answers a call no credential completed. An
 // upstream answer is passed on as it was sent, except a 401: agy would then
 // refresh its placeholder login and lose its session, so it becomes a 403.
@@ -389,6 +437,12 @@ func writeAntigravityRelayFailure(c *gin.Context, err error) {
 			log.Warn("antigravity relay: Cloud Code rejects the proxy's credential even after a refresh")
 			writeAntigravityRelayError(c, http.StatusForbidden, "PERMISSION_DENIED", "Cloud Code rejects the proxy's Antigravity credential even after a token refresh. Sign in again in the proxy.")
 			return
+		}
+		if marker := coreauth.RecoveryMarker(err); marker != "" && (status == http.StatusTooManyRequests || status >= http.StatusInternalServerError) {
+			if annotated, modified := appendAntigravityRelayRecoveryMarker(header, body, marker); modified {
+				body = annotated
+				header.Del("Content-Encoding")
+			}
 		}
 		antigravityrelay.CopyResponseHeaders(c.Writer.Header(), header)
 		c.Writer.Header().Del("Content-Length")
@@ -419,7 +473,11 @@ func writeAntigravityRelayFailure(c *gin.Context, err error) {
 		// 401 included: the proxy's credentials are refused, never agy's login.
 		writeAntigravityRelayError(c, http.StatusForbidden, "PERMISSION_DENIED", antigravityRelayRefusal(err))
 	case status >= http.StatusInternalServerError:
-		writeAntigravityRelayError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "Cloud Code is unavailable.")
+		message := "Cloud Code is unavailable."
+		if marker := coreauth.RecoveryMarker(err); marker != "" {
+			message += marker
+		}
+		writeAntigravityRelayError(c, http.StatusServiceUnavailable, "UNAVAILABLE", message)
 	default:
 		log.Warnf("antigravity relay: call failed: %v", err)
 		writeAntigravityRelayError(c, http.StatusBadGateway, "UNAVAILABLE", "The proxy could not complete the Cloud Code call.")
@@ -455,9 +513,13 @@ func writeAntigravityRelayExhausted(c *gin.Context, err error) {
 			retryAfter = time.Duration(seconds) * time.Second
 		}
 	}
+	message := "Every Antigravity credential of the proxy has exhausted its quota for this call."
+	if marker := coreauth.RecoveryMarker(err); marker != "" {
+		message += marker
+	}
 	errObj := map[string]any{
 		"code":    http.StatusTooManyRequests,
-		"message": "Every Antigravity credential of the proxy has exhausted its quota for this call.",
+		"message": message,
 		"status":  "RESOURCE_EXHAUSTED",
 	}
 	if retryAfter > 0 {

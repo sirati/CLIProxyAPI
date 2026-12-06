@@ -1268,3 +1268,77 @@ func TestAntigravityRelayRoutesAreAbsentWhileDisabled(t *testing.T) {
 		t.Fatalf("disabled relay: %d, upstream calls %d", resp.StatusCode, len(upstream.snapshot()))
 	}
 }
+
+func TestAntigravityRelayRecoveryNotificationsOnExhaustion(t *testing.T) {
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, _ upstreamCall) {
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"code":429,"message":"You have exhausted your capacity on this model.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"300s"}]}}`)
+	})
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{
+		configure: func(cfg *proxyconfig.Config) {
+			cfg.Routing.RecoveryNotifications = true
+		},
+	})
+	extractID := func(body string) string {
+		t.Helper()
+		var parsed struct {
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(body), &parsed); err != nil {
+			t.Fatalf("invalid error JSON %q: %v", body, err)
+		}
+		const prefix = "[cliproxy-recovery:"
+		idx := strings.Index(parsed.Error.Message, prefix)
+		if idx < 0 {
+			t.Fatalf("missing recovery marker in error.message %q", parsed.Error.Message)
+		}
+		rest := parsed.Error.Message[idx+len(prefix):]
+		end := strings.IndexByte(rest, ']')
+		if end != 16 {
+			t.Fatalf("unexpected recovery ticket in %q", parsed.Error.Message)
+		}
+		return rest[:end]
+	}
+
+	// First call exhausts the sole credential via upstream 429 and attaches a recovery ticket.
+	resp, body := rt.agy(t, relayRequest{path: "/agy/one/v1internal:generateContent", body: `{"model":"` + relayModel + `"}`})
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("first exhausted call: %d %s", resp.StatusCode, body)
+	}
+	id1 := extractID(body)
+	status, ok := rt.manager.Recovery(id1, time.Now())
+	if !ok || status.State != "waiting" || status.RetryAt == nil {
+		t.Fatalf("upstream 429 recovery status = %+v (ok=%v), want waiting with retry_at", status, ok)
+	}
+
+	// Second call hits the local cooldown fast path and also attaches a recovery ticket.
+	resp2, body2 := rt.agy(t, relayRequest{path: "/agy/one/v1internal:streamGenerateContent?alt=sse", body: `{"model":"` + relayModel + `"}`})
+	if resp2.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("local cooldown call: %d %s", resp2.StatusCode, body2)
+	}
+	id2 := extractID(body2)
+	status2, ok2 := rt.manager.Recovery(id2, time.Now())
+	if !ok2 || status2.State != "waiting" || status2.RetryAt == nil {
+		t.Fatalf("local cooldown recovery status = %+v (ok=%v), want waiting with retry_at", status2, ok2)
+	}
+	// Management endpoint serves the ticket cleanly.
+	req, _ := http.NewRequest(http.MethodGet, rt.proxy.URL+"/v8/management/routing/recovery/"+id2, nil)
+	req.Header.Set("Authorization", "Bearer local-test")
+	mgmtResp, errMgmt := http.DefaultClient.Do(req)
+	if errMgmt != nil {
+		t.Fatal(errMgmt)
+	}
+	defer func() { _ = mgmtResp.Body.Close() }()
+	rawMgmt, _ := io.ReadAll(mgmtResp.Body)
+	if mgmtResp.StatusCode != http.StatusOK || !strings.Contains(string(rawMgmt), `"state":"waiting"`) {
+		t.Fatalf("GET /v8/management/routing/recovery/%s = %d %s", id2, mgmtResp.StatusCode, string(rawMgmt))
+	}
+	// Once the cooldown lapses, the ticket reports available.
+	after, okAfter := rt.manager.Recovery(id2, status2.RetryAt.Add(time.Second))
+	if !okAfter || after.State != "available" {
+		t.Fatalf("post-cooldown status = %+v (ok=%v), want available", after, okAfter)
+	}
+}
