@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -24,6 +25,7 @@ type Settings struct {
 	Enabled                 bool
 	BlockOtherClients       bool
 	SupportedClientVersions []string
+	SwitchoverCooldown      time.Duration
 }
 
 var current atomic.Pointer[Settings]
@@ -55,6 +57,16 @@ func Enabled() bool {
 func BlocksOtherClients() bool {
 	s := current.Load()
 	return s != nil && s.Enabled && s.BlockOtherClients
+}
+
+// SwitchoverCooldown returns the configured wait before moving a bound relay
+// session from a quota-exhausted credential to another credential.
+func SwitchoverCooldown() time.Duration {
+	s := current.Load()
+	if s == nil || !s.Enabled || s.SwitchoverCooldown <= 0 {
+		return 0
+	}
+	return s.SwitchoverCooldown
 }
 
 const clientPrefix = "antigravity/cli/"

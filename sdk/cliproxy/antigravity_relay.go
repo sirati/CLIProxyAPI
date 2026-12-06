@@ -24,6 +24,7 @@ func (s *Service) applyAntigravityRelayConfig(cfg *config.Config) {
 		Enabled:                 relay.Enabled,
 		BlockOtherClients:       relay.BlocksOtherClients(),
 		SupportedClientVersions: relay.EffectiveSupportedClientVersions(),
+		SwitchoverCooldown:      relay.EffectiveSwitchoverCooldown(),
 	})
 	misc.SetAntigravityVersionFetchPaused(relay.Enabled)
 	if relay.Enabled && strings.TrimSpace(relay.Credential) == "" && !cfg.Routing.SessionAffinity {
