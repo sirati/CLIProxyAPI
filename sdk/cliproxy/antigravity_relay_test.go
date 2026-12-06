@@ -27,6 +27,7 @@ func TestAntigravityRelayStopsProxyOwnModelProbes(t *testing.T) {
 
 	cfg := &config.Config{}
 	cfg.Antigravity.Relay.Enabled = true
+	cfg.Antigravity.RefreshMode = "lazy"
 	svc := &Service{cfg: cfg, coreManager: coreauth.NewManager(nil, nil, nil)}
 	svc.applyAntigravityRelayConfig(cfg)
 	t.Cleanup(func() {
@@ -46,6 +47,7 @@ func TestAntigravityRelayStopsProxyOwnModelProbes(t *testing.T) {
 	svc.registerModelsForAuth(ctx, auth)
 	svc.queueAntigravityModelRefresh(ctx, auth, "antigravity")
 	svc.scheduleAntigravityModelRefresh(ctx, auth)
+	svc.ensureLazyAntigravityCatalog(ctx, "gemini-3-flash")
 	svc.WaitAntigravityProbes()
 	if got := calls.Load(); got != 0 {
 		t.Fatalf("Cloud Code calls = %d, want none while the relay is on", got)
