@@ -1279,7 +1279,13 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		buffered, closed, bootstrapErr := readStreamBootstrap(attemptCtx, streamResult.Chunks)
 		syncActiveAuth()
 		bootstrapErr = markUpstreamExecutionAttemptFromContext(attemptCtx, bootstrapErr)
-		if errCtx := execCtx.Err(); errCtx != nil {
+		// Only treat execCtx cancellation as a pre-stream abort when bootstrap did
+		// not already deliver a payload chunk. On Home websocket streams, a terminal
+		// error frame arriving immediately after the first event can end the Home
+		// selection (canceling execCtx while the caller context is still live);
+		// returning errCtx here would discard the started stream and trigger a
+		// duplicate upstream dispatch.
+		if errCtx := execCtx.Err(); errCtx != nil && (bootstrapErr != nil || closed || len(buffered) == 0) {
 			abandonCanceledAttempt(streamResult, bootstrapErr)
 			return nil, errCtx
 		}
@@ -1329,7 +1335,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 						buffered, closed, bootstrapErr = readStreamBootstrap(attemptCtx, streamResult.Chunks)
 						syncActiveAuth()
 						bootstrapErr = markUpstreamExecutionAttemptFromContext(attemptCtx, bootstrapErr)
-						if errCtx := execCtx.Err(); errCtx != nil {
+						if errCtx := execCtx.Err(); errCtx != nil && (bootstrapErr != nil || closed || len(buffered) == 0) {
 							abandonCanceledAttempt(streamResult, bootstrapErr)
 							return nil, errCtx
 						}
