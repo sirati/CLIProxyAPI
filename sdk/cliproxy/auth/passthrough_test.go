@@ -25,3 +25,45 @@ func TestAntigravityRelayOwnsTheRefreshOfAntigravityCredentials(t *testing.T) {
 		t.Fatal("an Antigravity credential is scheduled for proactive refresh while the relay is on")
 	}
 }
+
+// While the relay is on, idle Antigravity credentials do not auto-refresh, so
+// an expired access token with a valid refresh token must stay selectable for
+// on-demand refresh during execution.
+func TestAntigravityRelayExpiredTokenRemainsSelectableForOnDemandRefresh(t *testing.T) {
+	now := time.Now()
+	expiredAt := now.Add(-24 * time.Hour).Format(time.RFC3339)
+	t.Cleanup(func() { antigravityrelay.Configure(antigravityrelay.Settings{}) })
+
+	cred := &Auth{ID: "ag-expired", Provider: "antigravity", Status: StatusActive, Metadata: map[string]any{
+		"access_token": "old-token", "refresh_token": "rt-valid", "expired": expiredAt,
+	}}
+	if blocked, _, _ := isAuthBlockedForModel(cred, "gemini-3-flash", now); !blocked {
+		t.Fatal("expired credential should be blocked when relay is disabled")
+	}
+
+	antigravityrelay.Configure(antigravityrelay.Settings{Enabled: true})
+	if blocked, reason, _ := isAuthBlockedForModel(cred, "gemini-3-flash", now); blocked {
+		t.Fatalf("expired relay credential with refresh_token blocked (reason=%v), want selectable", reason)
+	}
+	if isAuthBlockedByQuotaOrAuthForModel(cred, "gemini-3-flash", now) {
+		t.Fatal("expired relay credential with refresh_token blocked for session affinity, want selectable")
+	}
+
+	noRefresh := cred.Clone()
+	delete(noRefresh.Metadata, "refresh_token")
+	if blocked, _, _ := isAuthBlockedForModel(noRefresh, "gemini-3-flash", now); !blocked {
+		t.Fatal("expired relay credential without refresh_token should remain blocked")
+	}
+
+	requiresSignIn := cred.Clone()
+	requiresSignIn.RequiresSignIn = true
+	if blocked, _, _ := isAuthBlockedForModel(requiresSignIn, "gemini-3-flash", now); !blocked {
+		t.Fatal("relay credential requiring sign-in should remain blocked")
+	}
+
+	rejected := cred.Clone()
+	rejected.RejectedAccessToken = "old-token"
+	if blocked, _, _ := isAuthBlockedForModel(rejected, "gemini-3-flash", now); !blocked {
+		t.Fatal("relay credential with rejected active access token should remain blocked")
+	}
+}
