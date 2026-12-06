@@ -16,7 +16,7 @@ func TestReconcileRegistryModelStates_PreservesCredentialLevelLockout_Issue8874(
 	ctx := context.Background()
 	reg := registry.GetGlobalRegistry()
 
-	t.Run("403 VALIDATION_REQUIRED credentialRetryAfter preserved when dropped model pruned", func(t *testing.T) {
+	t.Run("403 VALIDATION_REQUIRED durable disablement preserved when dropped model pruned", func(t *testing.T) {
 		manager := NewManager(nil, nil, nil)
 		authID := "issue8874-reconcile-validation-required"
 		droppedModel := "issue8874-dropped-validation"
@@ -55,6 +55,72 @@ func TestReconcileRegistryModelStates_PreservesCredentialLevelLockout_Issue8874(
 		if !okBefore || before == nil {
 			t.Fatal("auth missing after MarkResult")
 		}
+		if !before.Disabled || !before.Unavailable || before.Status != StatusDisabled || before.LastError == nil || before.StatusMessage != "validation_required" || !before.NextRetryAfter.IsZero() {
+			t.Fatalf("unexpected precondition before reconcile: disabled=%v unavailable=%v status=%q msg=%q err=%+v nextRetry=%v",
+				before.Disabled, before.Unavailable, before.Status, before.StatusMessage, before.LastError, before.NextRetryAfter)
+		}
+
+		reg.RegisterClient(authID, "antigravity", []*registry.ModelInfo{{ID: keptModel}})
+		manager.ReconcileRegistryModelStates(ctx, authID)
+
+		after, okAfter := manager.GetByID(authID)
+		if !okAfter || after == nil {
+			t.Fatal("auth missing after ReconcileRegistryModelStates")
+		}
+		if !after.Disabled || !after.Unavailable || !after.NextRetryAfter.IsZero() {
+			t.Fatalf("expected VALIDATION_REQUIRED durable disablement to remain intact: disabled=%v unavailable=%v nextRetry=%v",
+				after.Disabled, after.Unavailable, after.NextRetryAfter)
+		}
+		if after.Status != StatusDisabled {
+			t.Fatalf("auth.Status = %q, want %q while VALIDATION_REQUIRED is active", after.Status, StatusDisabled)
+		}
+		if after.LastError == nil || after.LastError.Code != "validation_required" {
+			t.Fatalf("auth.LastError = %+v, want preserved validation_required error", after.LastError)
+		}
+		if after.StatusMessage != "validation_required" {
+			t.Fatalf("auth.StatusMessage = %q, want %q preserved", after.StatusMessage, "validation_required")
+		}
+	})
+
+	t.Run("non-terminal 403 credentialRetryAfter preserved when dropped model pruned", func(t *testing.T) {
+		manager := NewManager(nil, nil, nil)
+		authID := "issue8874-reconcile-forbidden-retry-after"
+		droppedModel := "issue8874-dropped-forbidden"
+		keptModel := "issue8874-kept-forbidden"
+
+		reg.RegisterClient(authID, "antigravity", []*registry.ModelInfo{
+			{ID: droppedModel},
+			{ID: keptModel},
+		})
+		t.Cleanup(func() { reg.UnregisterClient(authID) })
+
+		if _, errReg := manager.Register(ctx, &Auth{
+			ID:       authID,
+			Provider: "antigravity",
+			Status:   StatusActive,
+		}); errReg != nil {
+			t.Fatalf("Register error = %v", errReg)
+		}
+
+		retryAfter := 30 * time.Minute
+		manager.MarkResult(ctx, Result{
+			AuthID:          authID,
+			Provider:        "antigravity",
+			Model:           droppedModel,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryAfter,
+			Error: &Error{
+				HTTPStatus: http.StatusForbidden,
+				Code:       "forbidden",
+				Message:    "PERMISSION_DENIED",
+			},
+		})
+
+		before, okBefore := manager.GetByID(authID)
+		if !okBefore || before == nil {
+			t.Fatal("auth missing after MarkResult")
+		}
 		now := time.Now()
 		if !before.Unavailable || before.Status != StatusError || before.LastError == nil || before.StatusMessage == "" || !before.credentialRetryAfter.After(now) {
 			t.Fatalf("unexpected precondition before reconcile: unavailable=%v status=%q msg=%q err=%+v credRetry=%v",
@@ -75,8 +141,8 @@ func TestReconcileRegistryModelStates_PreservesCredentialLevelLockout_Issue8874(
 		if after.Status != StatusError {
 			t.Fatalf("auth.Status = %q, want %q while auth.Unavailable is true", after.Status, StatusError)
 		}
-		if after.LastError == nil || after.LastError.Code != "validation_required" {
-			t.Fatalf("auth.LastError = %+v, want preserved validation_required error", after.LastError)
+		if after.LastError == nil || after.LastError.Code != "forbidden" {
+			t.Fatalf("auth.LastError = %+v, want preserved forbidden error", after.LastError)
 		}
 		if after.StatusMessage == "" {
 			t.Fatalf("auth.StatusMessage = %q, want non-empty message preserved", after.StatusMessage)
