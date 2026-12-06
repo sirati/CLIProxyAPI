@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	log "github.com/sirupsen/logrus"
@@ -13,6 +14,13 @@ import (
 func DoAntigravityLogin(cfg *config.Config, options *LoginOptions) {
 	if options == nil {
 		options = &LoginOptions{}
+	}
+	if cfg != nil && cfg.Antigravity.Relay.Enabled {
+		antigravityrelay.Configure(antigravityrelay.Settings{
+			Enabled:                 true,
+			BlockOtherClients:       cfg.Antigravity.Relay.BlocksOtherClients(),
+			SupportedClientVersions: cfg.Antigravity.Relay.EffectiveSupportedClientVersions(),
+		})
 	}
 
 	promptFn := options.Prompt
