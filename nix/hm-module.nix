@@ -84,10 +84,11 @@ let
     runtimeInputs = [ cfg.package ];
     text = ''
       case "''${1:-}" in
+        antigravity) flag=-antigravity-login ;;
         claude) flag=-claude-login ;;
         codex) flag=-codex-login ;;
         codex-device) flag=-codex-device-login ;;
-        *) echo "usage: cliproxyapi-login claude|codex|codex-device [extra flags]" >&2; exit 2 ;;
+        *) echo "usage: cliproxyapi-login antigravity|claude|codex|codex-device [extra flags]" >&2; exit 2 ;;
       esac
       shift
       exec cliproxyapi -config ${lib.escapeShellArg cfg.configFile} "$flag" "$@"
