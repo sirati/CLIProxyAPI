@@ -19,6 +19,8 @@ type recoveryTicket struct {
 	providers   []string
 	model       string
 	passthrough bool
+	notBefore   time.Time
+	fromAuthID  string
 	expires     time.Time
 }
 
@@ -56,11 +58,35 @@ func (e *recoveryError) ResponseBody() []byte {
 	return nil
 }
 
-// RecoveryMarker survives protocol-specific usage-limit error conversion.
-func RecoveryMarker(err error) string {
+// RecoveryTicketID returns the opaque recovery ticket ID attached to err, or "".
+func RecoveryTicketID(err error) string {
 	var wrapped *recoveryError
 	if errors.As(err, &wrapped) {
-		return " [cliproxy-recovery:" + wrapped.id + "]"
+		return wrapped.id
+	}
+	return ""
+}
+
+// RecoveryMarker survives protocol-specific usage-limit error conversion.
+func RecoveryMarker(err error) string {
+	if id := RecoveryTicketID(err); id != "" {
+		return " [cliproxy-recovery:" + id + "]"
+	}
+	return ""
+}
+
+func recoveryNotBefore(err error) time.Time {
+	var delayed interface{ RecoveryNotBefore() time.Time }
+	if errors.As(err, &delayed) && delayed != nil {
+		return delayed.RecoveryNotBefore()
+	}
+	return time.Time{}
+}
+
+func recoverySourceAuthID(err error) string {
+	var sourced interface{ RecoverySourceAuthID() string }
+	if errors.As(err, &sourced) && sourced != nil {
+		return sourced.RecoverySourceAuthID()
 	}
 	return ""
 }
@@ -111,6 +137,8 @@ func (m *Manager) trackRecovery(err error, providers []string, model string, pas
 		providers:   append([]string(nil), providers...),
 		model:       model,
 		passthrough: passthrough,
+		notBefore:   recoveryNotBefore(err),
+		fromAuthID:  recoverySourceAuthID(err),
 		expires:     now.Add(recoveryTicketTTL),
 	}
 	if ready, _ := m.routeRecovery(ticket, now); ready {
@@ -160,8 +188,31 @@ func (m *Manager) Recovery(id string, now time.Time) (RecoveryStatus, bool) {
 	return status, true
 }
 
+// EarliestPassthroughRecovery reports when the first cooling credential of a
+// passthrough route becomes usable again. It returns false when a credential is
+// already available or no cooling deadline is known.
+func (m *Manager) EarliestPassthroughRecovery(providers []string, model string, now time.Time) (time.Time, bool) {
+	if m == nil || len(providers) == 0 {
+		return time.Time{}, false
+	}
+	ready, retry := m.routeRecovery(recoveryTicket{
+		providers:   providers,
+		model:       model,
+		passthrough: true,
+	}, now)
+	if ready || retry.IsZero() || !retry.After(now) {
+		return time.Time{}, false
+	}
+	return retry, true
+}
+
 func (m *Manager) routeRecovery(ticket recoveryTicket, now time.Time) (bool, time.Time) {
-	var earliest time.Time
+	var (
+		earliest    time.Time
+		sourceRetry time.Time
+		anyReady    bool
+		sourceReady bool
+	)
 	for _, auth := range m.List() {
 		match := false
 		for _, provider := range ticket.providers {
@@ -182,11 +233,36 @@ func (m *Manager) routeRecovery(ticket recoveryTicket, now time.Time) (bool, tim
 		}
 		blocked, _, retry := isAuthBlockedForModel(auth, selectionModel, now)
 		if !blocked {
+			anyReady = true
+			if ticket.fromAuthID != "" && auth.ID == ticket.fromAuthID {
+				sourceReady = true
+			}
+			continue
+		}
+		if retry.After(now) {
+			if earliest.IsZero() || retry.Before(earliest) {
+				earliest = retry
+			}
+			if ticket.fromAuthID != "" && auth.ID == ticket.fromAuthID {
+				sourceRetry = retry
+			}
+		}
+	}
+	if ticket.notBefore.After(now) {
+		if sourceReady {
 			return true, time.Time{}
 		}
-		if retry.After(now) && (earliest.IsZero() || retry.Before(earliest)) {
-			earliest = retry
+		waitUntil := ticket.notBefore
+		if !anyReady && earliest.After(waitUntil) {
+			waitUntil = earliest
 		}
+		if !sourceRetry.IsZero() && sourceRetry.After(now) && sourceRetry.Before(waitUntil) {
+			waitUntil = sourceRetry
+		}
+		return false, waitUntil
+	}
+	if anyReady {
+		return true, time.Time{}
 	}
 	return false, earliest
 }
