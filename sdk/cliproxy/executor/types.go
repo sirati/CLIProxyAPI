@@ -352,6 +352,9 @@ type Options struct {
 	// KeepTopLevelEffort tells SIWC request-body rules to keep the resolved
 	// top-level reasoning.effort when configuration_update items are collapsed.
 	KeepTopLevelEffort bool
+	// Passthrough, when set, makes the selected executor forward this raw
+	// client request instead of translating Request.Payload.
+	Passthrough *PassthroughRequest
 }
 
 // EnsureMetadata initializes and returns Metadata, ensuring it is non-nil.
