@@ -266,6 +266,7 @@ func (e *AntigravityExecutor) sendPassthrough(ctx context.Context, call *antigra
 			Model:                 call.model,
 			CrossAccount:          call.crossAccount,
 			Generate:              call.generate,
+			StripCredits:          e.cfg == nil || !e.cfg.QuotaExceeded.AntigravityCredits,
 			Header:                reqHeaders,
 			OmitUserProjectHeader: helps.ShouldOmitAntigravityUserProjectHeader(call.auth, target),
 		})

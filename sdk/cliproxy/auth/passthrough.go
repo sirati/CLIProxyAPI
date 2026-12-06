@@ -147,6 +147,7 @@ func (m *Manager) recordPassthroughSessionState(res Result) {
 			antigravityrelay.RecordSessionBinding(sessionKey, res.AuthID)
 		}
 		antigravityrelay.RecordConversationBinding(res.Options.Passthrough.Body, res.AuthID)
+		antigravityrelay.ClearSwitchoverGate(sessionKey, res.Options.Passthrough.Body)
 		return
 	}
 	if keepsPassthroughBinding(res) {
@@ -154,6 +155,232 @@ func (m *Manager) recordPassthroughSessionState(res Result) {
 			antigravityrelay.RecordSessionBinding(sessionKey, res.AuthID)
 		}
 		antigravityrelay.RecordSuspendedSession(sessionKey, res.Options.Passthrough.Body, res.AuthID)
+	}
+}
+
+var passthroughNow = time.Now
+
+// SetPassthroughNowForTest overrides the clock used by passthrough switchover
+// cooldown checks and returns a cleanup callback restoring time.Now.
+func SetPassthroughNowForTest(fn func() time.Time) func() {
+	prev := passthroughNow
+	if fn == nil {
+		passthroughNow = time.Now
+	} else {
+		passthroughNow = fn
+	}
+	return func() { passthroughNow = prev }
+}
+
+// passthroughSwitchoverCooldownError pauses a bound Antigravity relay session
+// during its configured switchover cooldown after the bound account exhausts
+// quota, reporting the exact switchover/recovery timestamp to the client.
+type passthroughSwitchoverCooldownError struct {
+	fromAuthID string
+	model      string
+	readyAt    time.Time
+	retryAfter time.Duration
+	switching  bool
+}
+
+func (e *passthroughSwitchoverCooldownError) Error() string {
+	if e.switching {
+		return "Antigravity account quota exhausted; switching to another account after cooldown."
+	}
+	return "Every Antigravity credential of the proxy has exhausted its quota for this call."
+}
+
+func (e *passthroughSwitchoverCooldownError) StatusCode() int          { return http.StatusTooManyRequests }
+func (e *passthroughSwitchoverCooldownError) IsRequestStop() bool      { return true }
+func (e *passthroughSwitchoverCooldownError) IsRequestScoped() bool    { return true }
+func (e *passthroughSwitchoverCooldownError) IsCredentialScoped() bool { return false }
+func (e *passthroughSwitchoverCooldownError) ErrorCode() string {
+	return "antigravity_switchover_cooldown"
+}
+func (e *passthroughSwitchoverCooldownError) RetryAfter() *time.Duration {
+	d := e.retryAfter
+	if d <= 0 {
+		d = time.Second
+	}
+	return &d
+}
+func (e *passthroughSwitchoverCooldownError) RetryAt() time.Time           { return e.readyAt }
+func (e *passthroughSwitchoverCooldownError) RecoveryNotBefore() time.Time { return e.readyAt }
+func (e *passthroughSwitchoverCooldownError) RecoverySourceAuthID() string { return e.fromAuthID }
+func (e *passthroughSwitchoverCooldownError) SwitchoverSwitching() bool    { return e.switching }
+
+// passthroughSwitchoverCooldown enforces relay.switchover-cooldown before a
+// bound Antigravity relay session moves from a quota-exhausted credential onto
+// another credential. When the cooldown is active (or all alternates are also
+// cooling), it returns a 429 error carrying the exact switchover/recovery time
+// instead of failing over immediately or exposing the exhausted account's
+// longer reset window.
+func (m *Manager) passthroughSwitchoverCooldown(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) error {
+	if m == nil || !isPassthroughRequest(ctx) || opts.Passthrough == nil {
+		return nil
+	}
+	if pinnedAuthIDFromMetadata(opts.Metadata) != "" {
+		return nil
+	}
+	cooldown := antigravityrelay.SwitchoverCooldown()
+	if cooldown <= 0 {
+		return nil
+	}
+	sessionKey := passthroughSessionKey(opts)
+	body := opts.Passthrough.Body
+	boundID := ""
+	if affinity, ok := m.Selector().(*SessionAffinitySelector); ok && affinity != nil {
+		if id, found := affinity.passthroughBoundAuth(providers, opts); found {
+			boundID = id
+		}
+	}
+	if boundID == "" && sessionKey != "" {
+		boundID = antigravityrelay.LookupSessionBinding(sessionKey)
+	}
+	if boundID == "" && len(body) > 0 {
+		boundID = antigravityrelay.LookupConversationBinding(body)
+	}
+	boundID = strings.TrimSpace(boundID)
+	if boundID == "" {
+		return nil
+	}
+
+	providerSet := make(map[string]struct{}, len(providers))
+	for _, p := range providers {
+		if key := canonicalSchedulingProvider(p); key != "" {
+			providerSet[key] = struct{}{}
+		}
+	}
+
+	now := passthroughNow()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	boundAuth := m.auths[boundID]
+	if boundAuth == nil || boundAuth.Disabled || boundAuth.Status == StatusDisabled || hasTerminalAccountSuspension(boundAuth) {
+		return nil
+	}
+	if _, okProv := providerSet[canonicalSchedulingProvider(executorKeyFromAuth(boundAuth))]; !okProv {
+		return nil
+	}
+	_, triedBound := tried[boundID]
+	boundBlocked, _, boundRetry := isAuthBlockedForModelForRequest(ctx, boundAuth, model, now, opts.Headers)
+	if !triedBound && !boundBlocked {
+		return nil
+	}
+
+	isGenerate := opts.Passthrough.API != antigravityrelay.APIUserinfo && antigravityrelay.GenerateMethod(opts.Passthrough.Call)
+	if !isGenerate {
+		existing, ok := antigravityrelay.LookupSwitchoverGate(sessionKey, body, boundID)
+		if !ok || !existing.After(now) {
+			return nil
+		}
+		resumeAt := existing
+		switching := true
+		if !boundRetry.IsZero() && boundRetry.After(now) && boundRetry.Before(resumeAt) {
+			resumeAt = boundRetry
+			switching = false
+		}
+		resumeAt = antigravityrelay.CeilTimeToSecond(resumeAt)
+		wait := resumeAt.Sub(now)
+		if wait < time.Second {
+			wait = time.Second
+		}
+		return &passthroughSwitchoverCooldownError{
+			fromAuthID: boundID,
+			model:      model,
+			readyAt:    resumeAt,
+			retryAfter: wait,
+			switching:  switching,
+		}
+	}
+
+	// Only apply switchover cooldown to quota exhaustion, not transient errors.
+	if !hasLiveQuotaCooldown(boundAuth, model, now) && !isQuotaCooldownBlock(boundAuth, model, now) {
+		return nil
+	}
+
+	var (
+		hasAlternate bool
+		altReadyNow  bool
+		earliestAlt  time.Time
+	)
+	for _, cand := range m.auths {
+		if cand == nil || cand.ID == boundID || cand.Disabled || cand.Status == StatusDisabled || hasTerminalAccountSuspension(cand) {
+			continue
+		}
+		if _, okProv := providerSet[canonicalSchedulingProvider(executorKeyFromAuth(cand))]; !okProv {
+			continue
+		}
+		candBlocked, candReason, candRetry := isAuthBlockedForModelForRequest(ctx, cand, model, now, opts.Headers)
+		if candBlocked && (candReason == blockReasonDisabled || candRetry.IsZero()) {
+			continue
+		}
+		hasAlternate = true
+		if !candBlocked {
+			if _, candTried := tried[cand.ID]; !candTried {
+				altReadyNow = true
+			}
+			continue
+		}
+		if candRetry.After(now) && (earliestAlt.IsZero() || candRetry.Before(earliestAlt)) {
+			earliestAlt = candRetry
+		}
+	}
+	if !hasAlternate {
+		return nil
+	}
+
+	gateReadyAt := antigravityrelay.EnsureSwitchoverGate(sessionKey, body, boundID, now, cooldown)
+	if !gateReadyAt.After(now) {
+		if altReadyNow {
+			return nil
+		}
+		// Cooldown already elapsed, but all alternate credentials are also cooling.
+		if earliestAlt.IsZero() {
+			return nil
+		}
+		resumeAt := earliestAlt
+		switching := true
+		if !boundRetry.IsZero() && boundRetry.After(now) && boundRetry.Before(resumeAt) {
+			resumeAt = boundRetry
+			switching = false
+		}
+		resumeAt = antigravityrelay.CeilTimeToSecond(resumeAt)
+		wait := resumeAt.Sub(now)
+		if wait < time.Second {
+			wait = time.Second
+		}
+		return &passthroughSwitchoverCooldownError{
+			fromAuthID: boundID,
+			model:      model,
+			readyAt:    resumeAt,
+			retryAfter: wait,
+			switching:  switching,
+		}
+	}
+
+	switchAt := gateReadyAt
+	if !altReadyNow && !earliestAlt.IsZero() && earliestAlt.After(switchAt) {
+		switchAt = earliestAlt
+	}
+	resumeAt := switchAt
+	switching := true
+	if !boundRetry.IsZero() && boundRetry.After(now) && boundRetry.Before(resumeAt) {
+		resumeAt = boundRetry
+		switching = false
+	}
+	resumeAt = antigravityrelay.CeilTimeToSecond(resumeAt)
+	wait := resumeAt.Sub(now)
+	if wait < time.Second {
+		wait = time.Second
+	}
+	return &passthroughSwitchoverCooldownError{
+		fromAuthID: boundID,
+		model:      model,
+		readyAt:    resumeAt,
+		retryAfter: wait,
+		switching:  switching,
 	}
 }
 
