@@ -2,11 +2,11 @@ package auth
 
 import (
 	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"net/http"
 	"time"
 
+	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -16,9 +16,10 @@ const recoveryTicketTTL = 24 * time.Hour
 const maxRecoveryTickets = 4096
 
 type recoveryTicket struct {
-	providers []string
-	model     string
-	expires   time.Time
+	providers   []string
+	model       string
+	passthrough bool
+	expires     time.Time
 }
 
 // RecoveryStatus describes scheduling availability, not a successful upstream probe.
@@ -67,10 +68,11 @@ func RecoveryMarker(err error) string {
 func appendRecoveryMarker(message, id string) string {
 	marker := " [cliproxy-recovery:" + id + "]"
 	if ojson.Valid(message) {
+		doc := ojson.NewDocString(message)
 		for _, path := range []string{"error.message", "message"} {
-			if value := ojson.Get(message, path); value.Type == ojson.String {
-				if result, err := ojson.Set(message, path, value.String()+marker); err == nil {
-					return result
+			if value := doc.Get(path); value.Type == ojson.String {
+				if err := doc.Set(path, value.String()+marker); err == nil {
+					return doc.String()
 				}
 			}
 		}
@@ -81,6 +83,17 @@ func appendRecoveryMarker(message, id string) string {
 // TrackRecovery attaches a bounded, opaque ticket only when a retryable failure
 // leaves the requested route unavailable. The caller controls opt-in configuration.
 func (m *Manager) TrackRecovery(err error, providers []string, model string) error {
+	return m.trackRecovery(err, providers, model, false)
+}
+
+// TrackPassthroughRecovery attaches a recovery ticket for a raw passthrough route
+// whose models are not tracked in the global model registry (for example the
+// Antigravity relay).
+func (m *Manager) TrackPassthroughRecovery(err error, providers []string, model string) error {
+	return m.trackRecovery(err, providers, model, true)
+}
+
+func (m *Manager) trackRecovery(err error, providers []string, model string, passthrough bool) error {
 	if m == nil || err == nil || len(providers) == 0 || IsTerminalAuthError(err) {
 		return err
 	}
@@ -94,7 +107,12 @@ func (m *Manager) TrackRecovery(err error, providers []string, model string) err
 		return err
 	}
 	now := time.Now()
-	ticket := recoveryTicket{providers: append([]string(nil), providers...), model: model, expires: now.Add(recoveryTicketTTL)}
+	ticket := recoveryTicket{
+		providers:   append([]string(nil), providers...),
+		model:       model,
+		passthrough: passthrough,
+		expires:     now.Add(recoveryTicketTTL),
+	}
 	if ready, _ := m.routeRecovery(ticket, now); ready {
 		return err
 	}
@@ -152,10 +170,17 @@ func (m *Manager) routeRecovery(ticket recoveryTicket, now time.Time) (bool, tim
 				break
 			}
 		}
-		if !match || !m.authSupportsRouteModel(registry.GetGlobalRegistry(), auth, ticket.model) {
+		if !match {
 			continue
 		}
-		blocked, _, retry := isAuthBlockedForModel(auth, m.selectionModelForAuth(auth, ticket.model), now)
+		if !ticket.passthrough && !m.authSupportsRouteModel(registry.GetGlobalRegistry(), auth, ticket.model) {
+			continue
+		}
+		selectionModel := ticket.model
+		if !ticket.passthrough {
+			selectionModel = m.selectionModelForAuth(auth, ticket.model)
+		}
+		blocked, _, retry := isAuthBlockedForModel(auth, selectionModel, now)
 		if !blocked {
 			return true, time.Time{}
 		}
