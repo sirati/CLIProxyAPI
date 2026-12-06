@@ -180,3 +180,107 @@ func TestTrackPassthroughRecoveryWithoutModelRegistry(t *testing.T) {
 		t.Fatalf("available passthrough route should not receive ticket, got %v", got)
 	}
 }
+
+type stubDelayedRecoveryError struct {
+	notBefore  time.Time
+	fromAuthID string
+}
+
+func (e stubDelayedRecoveryError) Error() string                { return "switchover cooldown" }
+func (e stubDelayedRecoveryError) StatusCode() int              { return 429 }
+func (e stubDelayedRecoveryError) RecoveryNotBefore() time.Time { return e.notBefore }
+func (e stubDelayedRecoveryError) RecoverySourceAuthID() string { return e.fromAuthID }
+
+func TestTrackPassthroughRecoveryHonorsNotBeforeAndSourceRecovery(t *testing.T) {
+	const model = "gemini-4-neon-xhigh"
+	m := NewManager(nil, nil, nil)
+	now := time.Now().Truncate(time.Second)
+	boundReset := now.Add(2 * time.Hour)
+	switchAt := now.Add(5 * time.Minute)
+
+	bound := &Auth{
+		ID:       "ag-bound",
+		Provider: "antigravity",
+		Status:   StatusActive,
+		ModelStates: map[string]*ModelState{
+			model: {
+				Status:         StatusActive,
+				Unavailable:    true,
+				NextRetryAfter: boundReset,
+				Quota: QuotaState{
+					Exceeded:      true,
+					Reason:        "quota",
+					NextRecoverAt: boundReset,
+				},
+			},
+		},
+	}
+	alternate := &Auth{
+		ID:       "ag-alt",
+		Provider: "antigravity",
+		Status:   StatusActive,
+	}
+	if _, err := m.Register(context.Background(), bound); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Register(context.Background(), alternate); err != nil {
+		t.Fatal(err)
+	}
+
+	tracked := m.TrackPassthroughRecovery(stubDelayedRecoveryError{
+		notBefore:  switchAt,
+		fromAuthID: bound.ID,
+	}, []string{"antigravity"}, model)
+	id := RecoveryTicketID(tracked)
+	if id == "" {
+		t.Fatal("expected recovery ticket when notBefore is in the future")
+	}
+
+	// Before switchAt, the ticket waits for switchAt even though ag-alt is healthy.
+	status, ok := m.Recovery(id, now.Add(time.Minute))
+	if !ok || status.State != "waiting" || status.RetryAt == nil || !status.RetryAt.Equal(switchAt) {
+		t.Fatalf("mid-cooldown status = %+v (ok=%v), want waiting until %v", status, ok, switchAt)
+	}
+
+	// At switchAt, ag-alt is healthy so the ticket becomes available.
+	status, ok = m.Recovery(id, switchAt)
+	if !ok || status.State != "available" {
+		t.Fatalf("at-switchover status = %+v (ok=%v), want available", status, ok)
+	}
+
+	// If ag-alt also cools down past switchAt, the ticket waits for ag-alt's recovery.
+	altReset := now.Add(20 * time.Minute)
+	if err := m.mutateAuthAvailability(context.Background(), alternate.ID, func(auth *Auth, _ time.Time) bool {
+		auth.ModelStates = map[string]*ModelState{
+			model: {
+				Status:         StatusActive,
+				Unavailable:    true,
+				NextRetryAfter: altReset,
+				Quota:          QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: altReset},
+			},
+		}
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	status, ok = m.Recovery(id, now.Add(time.Minute))
+	if !ok || status.State != "waiting" || status.RetryAt == nil || !status.RetryAt.Equal(altReset) {
+		t.Fatalf("all-cooling status = %+v (ok=%v), want waiting until %v", status, ok, altReset)
+	}
+	earliest, hasEarliest := m.EarliestPassthroughRecovery([]string{"antigravity"}, model, now)
+	if !hasEarliest || !earliest.Equal(altReset) {
+		t.Fatalf("EarliestPassthroughRecovery = (%v, %v), want (%v, true)", earliest, hasEarliest, altReset)
+	}
+
+	// If the original bound credential recovers early, the ticket becomes available immediately.
+	if err := m.mutateAuthAvailability(context.Background(), bound.ID, func(auth *Auth, _ time.Time) bool {
+		auth.ModelStates = nil
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	status, ok = m.Recovery(id, now.Add(2*time.Minute))
+	if !ok || status.State != "available" {
+		t.Fatalf("source-recovered status = %+v (ok=%v), want available", status, ok)
+	}
+}
