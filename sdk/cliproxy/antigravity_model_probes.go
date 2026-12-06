@@ -34,7 +34,7 @@ type antigravityHintPersistRequest struct {
 // ensureLazyAntigravityCatalog performs ordinary fenced catalog discovery on actual model demand.
 // Only a verified upstream catalog may publish a route, including dynamically assigned model names.
 func (s *Service) ensureLazyAntigravityCatalog(ctx context.Context, model string) {
-	if s == nil || s.coreManager == nil || ctx == nil || ctx.Err() != nil || pluginHostHasAuthModelProvider(s.pluginHost, "antigravity") {
+	if s == nil || s.coreManager == nil || ctx == nil || ctx.Err() != nil || antigravityrelay.Enabled() || pluginHostHasAuthModelProvider(s.pluginHost, "antigravity") {
 		return
 	}
 	s.cfgMu.RLock()
