@@ -1504,7 +1504,12 @@ oauth:
       #   # empty, the relay accepts the main api-keys.
       #   client-tokens:
       #     - "agy-relay-token-1"
-      # Use credits as a last resort after free-tier Claude quota is exhausted.
+      #   # Optional pause before moving a bound relay session from a quota-exhausted account onto
+      #   # another account (e.g. "5m"). Empty/0 switches immediately within the same request.
+      #   switchover-cooldown: ""
+      # Use credits as a last resort after free-tier Claude quota is exhausted. When false (the
+      # default), relayed Antigravity requests also strip credit opt-in fields (enabledCreditTypes,
+      # enabledCredits, useAiCredits) so account AI credits are never spent automatically.
       antigravity-credits: true
 
       # Signature cache validation for thinking blocks (Antigravity/Claude).
