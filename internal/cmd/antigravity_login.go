@@ -20,6 +20,7 @@ func DoAntigravityLogin(cfg *config.Config, options *LoginOptions) {
 			Enabled:                 true,
 			BlockOtherClients:       cfg.Antigravity.Relay.BlocksOtherClients(),
 			SupportedClientVersions: cfg.Antigravity.Relay.EffectiveSupportedClientVersions(),
+			SwitchoverCooldown:      cfg.Antigravity.Relay.EffectiveSwitchoverCooldown(),
 		})
 	}
 

@@ -1,6 +1,9 @@
 package config
 
-import "strings"
+import (
+	"strings"
+	"time"
+)
 
 // Defaults of the Antigravity relay.
 const (
@@ -57,6 +60,29 @@ type AntigravityRelayConfig struct {
 	// Google's userinfo endpoint once per launch, so a dedicated token keeps the
 	// main API keys away from Google.
 	ClientTokens []string `yaml:"client-tokens,omitempty" json:"client-tokens,omitempty"`
+
+	// SwitchoverCooldown is a Go duration (for example "5m") to wait before moving
+	// a bound Antigravity relay session from a quota-exhausted account onto another
+	// account. When empty or zero (the default), quota failover switches accounts
+	// immediately within the same request. When positive, the proxy stops the call
+	// with a 429 carrying the switchover timestamp and recovery ticket so clients
+	// such as T3 Code automatically resume and switch accounts once the cooldown
+	// elapses.
+	SwitchoverCooldown string `yaml:"switchover-cooldown,omitempty" json:"switchover-cooldown,omitempty"`
+}
+
+// EffectiveSwitchoverCooldown parses SwitchoverCooldown, returning 0 when unset,
+// invalid, or non-positive.
+func (c AntigravityRelayConfig) EffectiveSwitchoverCooldown() time.Duration {
+	raw := strings.TrimSpace(c.SwitchoverCooldown)
+	if raw == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	return d
 }
 
 // EffectiveClientTokens returns the configured relay tokens without blanks.

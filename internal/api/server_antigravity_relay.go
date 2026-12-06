@@ -208,7 +208,7 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 				if ctx.Err() != nil {
 					return
 				}
-				writeAntigravityRelayFailure(c, errExec)
+				writeAntigravityRelayFailure(c, errExec, model)
 				return
 			}
 			writeAntigravityRelayHeaders(c, resp.Headers, status())
@@ -223,7 +223,7 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 			if ctx.Err() != nil {
 				return
 			}
-			writeAntigravityRelayFailure(c, errExec)
+			writeAntigravityRelayFailure(c, errExec, model)
 			return
 		}
 		writeAntigravityRelayHeaders(c, result.Headers, status())
@@ -376,7 +376,7 @@ func writeAntigravityRelayHeaders(c *gin.Context, header http.Header, status int
 // writeAntigravityRelayFailure answers a call no credential completed. An
 // upstream answer is passed on as it was sent, except a 401: agy would then
 // refresh its placeholder login and lose its session, so it becomes a 403.
-func writeAntigravityRelayFailure(c *gin.Context, err error) {
+func writeAntigravityRelayFailure(c *gin.Context, err error, model string) {
 	if errors.Is(err, handoff.ErrFrozen) {
 		// The handoff re-runs the call in the new process and drops this answer.
 		writeAntigravityRelayError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "The proxy is restarting.")
@@ -410,7 +410,7 @@ func writeAntigravityRelayFailure(c *gin.Context, err error) {
 	case errors.Is(err, context.DeadlineExceeded):
 		writeAntigravityRelayError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "Cloud Code did not answer in time.")
 	case status == http.StatusTooManyRequests:
-		writeAntigravityRelayExhausted(c, err)
+		writeAntigravityRelayExhausted(c, err, model, time.Time{})
 	case status == http.StatusBadRequest:
 		writeAntigravityRelayError(c, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 	case status == http.StatusNotFound:
@@ -438,14 +438,31 @@ func antigravityRelayRefusal(err error) string {
 }
 
 // writeAntigravityRelayExhausted answers a call that found every credential
-// cooling down, in Google's shape for an exhausted quota, so agy waits as it
-// would for Cloud Code's own answer.
-func writeAntigravityRelayExhausted(c *gin.Context, err error) {
+// cooling down (or paused for a switchover cooldown), in Google's QUOTA_EXHAUSTED
+// shape, so agy stops cleanly and clients such as T3 Code schedule auto-resume
+// for the exact switchover/recovery timestamp.
+func writeAntigravityRelayExhausted(c *gin.Context, err error, model string, overrideRetryAt time.Time) {
+	now := time.Now()
 	retryAfter := time.Duration(0)
-	var hinted interface{ RetryAfter() *time.Duration }
-	if errors.As(err, &hinted) {
-		if d := hinted.RetryAfter(); d != nil && *d > 0 {
-			retryAfter = *d
+	var retryAt time.Time
+	if !overrideRetryAt.IsZero() && overrideRetryAt.After(now) {
+		retryAt = antigravityrelay.CeilTimeToSecond(overrideRetryAt)
+		retryAfter = retryAt.Sub(now)
+	}
+	if retryAt.IsZero() {
+		var exact interface{ RetryAt() time.Time }
+		if errors.As(err, &exact) {
+			if at := exact.RetryAt(); !at.IsZero() {
+				retryAt = antigravityrelay.CeilTimeToSecond(at)
+			}
+		}
+	}
+	if retryAfter == 0 {
+		var hinted interface{ RetryAfter() *time.Duration }
+		if errors.As(err, &hinted) {
+			if d := hinted.RetryAfter(); d != nil && *d > 0 {
+				retryAfter = *d
+			}
 		}
 	}
 	// A local cooldown carries its wait as a Retry-After header instead.
@@ -455,18 +472,59 @@ func writeAntigravityRelayExhausted(c *gin.Context, err error) {
 			retryAfter = time.Duration(seconds) * time.Second
 		}
 	}
-	errObj := map[string]any{
-		"code":    http.StatusTooManyRequests,
-		"message": "Every Antigravity credential of the proxy has exhausted its quota for this call.",
-		"status":  "RESOURCE_EXHAUSTED",
+	if retryAfter == 0 && retryAt.After(now) {
+		retryAfter = retryAt.Sub(now)
 	}
+	if retryAt.IsZero() && retryAfter > 0 {
+		retryAt = antigravityrelay.CeilTimeToSecond(now.Add(retryAfter))
+	}
+
+	message := "Every Antigravity credential of the proxy has exhausted its quota for this call."
+	var switchover interface{ SwitchoverSwitching() bool }
+	if errors.As(err, &switchover) && switchover.SwitchoverSwitching() {
+		message = "Antigravity account quota exhausted; switching to another account after cooldown."
+	}
+	seconds := int64(0)
 	if retryAfter > 0 {
-		seconds := int64((retryAfter + time.Second - 1) / time.Second)
-		errObj["details"] = []any{map[string]any{
+		seconds = int64((retryAfter + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		message += " Resets in " + (time.Duration(seconds) * time.Second).String() + "."
+	}
+
+	errorInfoMeta := map[string]any{}
+	if trimmedModel := strings.TrimSpace(model); trimmedModel != "" {
+		errorInfoMeta["model"] = trimmedModel
+	}
+	if seconds > 0 {
+		errorInfoMeta["quotaResetDelay"] = fmt.Sprintf("%ds", seconds)
+		if !retryAt.IsZero() {
+			errorInfoMeta["quotaResetTimeStamp"] = retryAt.UTC().Format(time.RFC3339)
+		}
+	}
+	errorInfo := map[string]any{
+		"@type":  "type.googleapis.com/google.rpc.ErrorInfo",
+		"reason": "QUOTA_EXHAUSTED",
+		"domain": "cloudcode-pa.googleapis.com",
+	}
+	if len(errorInfoMeta) > 0 {
+		errorInfo["metadata"] = errorInfoMeta
+	}
+	details := []any{errorInfo}
+	if seconds > 0 {
+		details = append(details, map[string]any{
 			"@type":      "type.googleapis.com/google.rpc.RetryInfo",
 			"retryDelay": fmt.Sprintf("%ds", seconds),
-		}}
+		})
 		c.Header("Retry-After", fmt.Sprintf("%d", seconds))
+	}
+
+	errObj := map[string]any{
+		"code":    http.StatusTooManyRequests,
+		"message": message,
+		"status":  "RESOURCE_EXHAUSTED",
+		"details": details,
 	}
 	writeAntigravityRelayJSON(c, http.StatusTooManyRequests, map[string]any{"error": errObj})
 }

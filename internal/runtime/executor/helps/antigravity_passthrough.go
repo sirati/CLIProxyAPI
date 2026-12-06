@@ -191,8 +191,28 @@ type AntigravityRelayPrepareParams struct {
 	Model                 string
 	CrossAccount          bool
 	Generate              bool
+	StripCredits          bool
 	Header                http.Header
 	OmitUserProjectHeader bool
+}
+
+var antigravityRelayCreditFields = []string{
+	"enabledCreditTypes",
+	"enabled_credit_types",
+	"enabledCredits",
+	"enabled_credits",
+	"useAiCredits",
+	"use_ai_credits",
+	"enableAiCredits",
+	"enable_ai_credits",
+	"request.enabledCreditTypes",
+	"request.enabled_credit_types",
+	"request.enabledCredits",
+	"request.enabled_credits",
+	"request.useAiCredits",
+	"request.use_ai_credits",
+	"request.enableAiCredits",
+	"request.enable_ai_credits",
 }
 
 // PrepareAntigravityRelayRequest isolates a relayed request body and headers
@@ -287,6 +307,18 @@ func PrepareAntigravityRelayRequest(ctx context.Context, body []byte, params Ant
 				return nil, false, ctx.Err()
 			}
 			return nil, false, ErrAntigravityRelayUnverifiedSignature
+		}
+	}
+
+	// Stage 4: Strip credit overage opt-in fields when antigravity-credits is off
+	// so relayed requests never spend account AI credits unexpectedly.
+	if params.StripCredits {
+		for _, field := range antigravityRelayCreditFields {
+			if doc.Get(field).Exists() {
+				if errDel := doc.Delete(field); errDel == nil {
+					mutated = true
+				}
+			}
 		}
 	}
 
