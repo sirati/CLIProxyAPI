@@ -831,6 +831,41 @@ func TestAntigravityRelayHandlesASuspensionInsideA200Answer(t *testing.T) {
 
 // --- 401 and authentication ---------------------------------------------------
 
+func TestAntigravityRelayRefreshesExpiredCredentialOnDemand(t *testing.T) {
+	var refreshes atomic.Int32
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshes.Add(1)
+		_ = r.ParseForm()
+		if r.Form.Get("grant_type") != "refresh_token" || r.Form.Get("refresh_token") != "refresh-expired" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":"invalid_grant"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"refreshed-on-demand","expires_in":3600,"token_type":"Bearer"}`)
+	}))
+	defer tokenServer.Close()
+	tokenURL, _ := url.Parse(tokenServer.URL)
+	transport := &relayGoogleTransport{tokenURL: tokenURL}
+
+	upstream := newFakeCloudCode(t, nil)
+	credential := relayCredential("ag-expired", "expired@example.com", "expired-token")
+	credential.Metadata["refresh_token"] = "refresh-expired"
+	credential.Metadata["expired"] = time.Now().Add(-24 * time.Hour).Format(time.RFC3339)
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{credentials: []*auth.Auth{credential}, transport: transport})
+
+	resp, body := rt.agy(t, relayRequest{path: "/agy/one/v1internal:generateContent", body: `{"model":"` + relayModel + `"}`})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "ok from refreshed-on-demand") {
+		t.Fatalf("answer: %d %s, want 200 after on-demand refresh", resp.StatusCode, body)
+	}
+	if refreshes.Load() != 1 {
+		t.Fatalf("token refreshes = %d, want 1", refreshes.Load())
+	}
+	if got := upstream.tokens(); strings.Join(got, ",") != "refreshed-on-demand" {
+		t.Fatalf("upstream tokens = %v, want [refreshed-on-demand]", got)
+	}
+}
+
 func TestAntigravityRelayRefreshesAfterA401AndRetries(t *testing.T) {
 	var refreshes atomic.Int32
 	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
