@@ -133,3 +133,50 @@ func TestRecoveryTicketCapacityAndCleanup(t *testing.T) {
 		t.Fatal("expired ticket did not free capacity")
 	}
 }
+
+func TestTrackPassthroughRecoveryWithoutModelRegistry(t *testing.T) {
+	const model = "gemini-3-pro-high"
+	m := NewManager(nil, nil, nil)
+	now := time.Now()
+	retry := now.Add(30 * time.Minute)
+	auth := &Auth{
+		ID:       "ag-passthrough-1",
+		Provider: "antigravity",
+		Status:   StatusActive,
+		ModelStates: map[string]*ModelState{
+			model: {
+				Status:         StatusActive,
+				Unavailable:    true,
+				NextRetryAfter: retry,
+				Quota: QuotaState{
+					Exceeded:      true,
+					Reason:        "quota",
+					NextRecoverAt: retry,
+				},
+			},
+		},
+	}
+	if _, err := m.Register(context.Background(), auth); err != nil {
+		t.Fatal(err)
+	}
+	original := NewModelCooldownError(model, "antigravity", 30*time.Minute)
+	tracked := m.TrackPassthroughRecovery(original, []string{"antigravity"}, model)
+	marker := RecoveryMarker(tracked)
+	if marker == "" {
+		t.Fatal("expected recovery ticket for exhausted passthrough route")
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(marker, " [cliproxy-recovery:"), "]")
+	status, ok := m.Recovery(id, now)
+	if !ok || status.State != "waiting" || status.RetryAt == nil || !status.RetryAt.Equal(retry) {
+		t.Fatalf("cooldown status = %+v (ok=%v), want waiting until %v", status, ok, retry)
+	}
+	status, ok = m.Recovery(id, retry.Add(time.Second))
+	if !ok || status.State != "available" {
+		t.Fatalf("post-cooldown status = %+v (ok=%v), want available", status, ok)
+	}
+	// Once another credential is available (even without ModelRegistry entries),
+	// passthrough recovery skips issuing a ticket.
+	if got := m.TrackPassthroughRecovery(&Error{HTTPStatus: 429, Message: "quota"}, []string{"antigravity"}, "other-unregistered-model"); got != nil && RecoveryMarker(got) != "" {
+		t.Fatalf("available passthrough route should not receive ticket, got %v", got)
+	}
+}
