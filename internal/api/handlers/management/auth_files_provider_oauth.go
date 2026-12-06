@@ -998,10 +998,16 @@ func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context,
 		SetOAuthSessionError(state, "Failed to verify Google account identity")
 		return
 	}
-	project, errProject := service.FetchLoginProject(credentialCtx, accessToken)
-	if errProject != nil || !antigravity.ValidLoginProjectID(project.ID) {
-		SetOAuthSessionError(state, "Failed to verify project or account eligibility")
-		return
+	// While the Antigravity relay is on, the official CLI discovers its project
+	// and the credential is stored without one.
+	var project antigravity.LoginProject
+	if !antigravity.ProjectDiscoveryOff() {
+		var errProject error
+		project, errProject = service.FetchLoginProject(credentialCtx, accessToken)
+		if errProject != nil || !antigravity.ValidLoginProjectID(project.ID) {
+			SetOAuthSessionError(state, "Failed to verify project or account eligibility")
+			return
+		}
 	}
 	record := sdkAuth.BuildAntigravityLoginAuth(token, email, subject, project)
 	if record == nil || credentialCtx.Err() != nil {
