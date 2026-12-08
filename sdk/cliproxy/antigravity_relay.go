@@ -26,6 +26,13 @@ func (s *Service) applyAntigravityRelayConfig(cfg *config.Config) {
 		SupportedClientVersions: relay.EffectiveSupportedClientVersions(),
 		SwitchoverCooldown:      relay.EffectiveSwitchoverCooldown(),
 	})
+	if s != nil && s.coreManager != nil {
+		if relay.Enabled {
+			antigravityrelay.SetQuotaRecoveryCallback(s.coreManager.ClearAntigravityModelQuotaCooldowns)
+		} else {
+			antigravityrelay.SetQuotaRecoveryCallback(nil)
+		}
+	}
 	misc.SetAntigravityVersionFetchPaused(relay.Enabled)
 	if relay.Enabled && strings.TrimSpace(relay.Credential) == "" && !cfg.Routing.SessionAffinity {
 		// Without session affinity every relayed call is selected on its own,

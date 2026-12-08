@@ -37,7 +37,7 @@ func (h *Handler) GetAntigravityQuota(c *gin.Context) {
 			AuthIndex:     auth.EnsureIndex(),
 			AuthName:      antigravityAuthName(auth),
 			Email:         authEmail(auth),
-			QuotaSnapshot: antigravityrelay.Quota(auth.ID),
+			QuotaSnapshot: antigravityrelay.EffectiveQuota(auth.ID, time.Now()),
 		})
 	}
 	slices.SortFunc(credentials, func(a, b antigravityQuotaCredential) int { return strings.Compare(a.AuthName, b.AuthName) })

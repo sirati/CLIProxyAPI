@@ -1838,6 +1838,9 @@ func hasLiveQuotaCooldown(auth *Auth, model string, now time.Time) bool {
 			return true
 		}
 	}
+	if _, exhausted := antigravityModelQuotaExhaustedUntil(auth, model, now); exhausted {
+		return true
+	}
 	return false
 }
 
@@ -2809,6 +2812,9 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
 		}
+		if opts.Passthrough != nil && strings.TrimSpace(model) == "" && isBuiltInSelector(selector) {
+			selectorAuths = preferUnexhaustedPassthroughControlPlaneAuths(selectorAuths, now)
+		}
 		selected, errPick = selector.Pick(selectorCtx, provider, selectionArgForSelector(selector, model), opts, selectorAuths)
 		if errPick != nil {
 			if isAuthNotFoundError(errPick) && !isUnboundKeepaliveError(errPick) {
@@ -3355,6 +3361,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 			if singleProvider != "" {
 				selectorCtx = context.WithValue(selectorCtx, weightedTransportProviderKey{}, singleProvider)
 			}
+		}
+		if opts.Passthrough != nil && strings.TrimSpace(model) == "" && isBuiltInSelector(selector) {
+			selectorAuths = preferUnexhaustedPassthroughControlPlaneAuths(selectorAuths, now)
 		}
 		selected, errPick = selector.Pick(selectorCtx, "mixed", selectionArgForSelector(selector, model), opts, selectorAuths)
 		if errPick != nil {

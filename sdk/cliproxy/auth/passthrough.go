@@ -142,12 +142,17 @@ func (m *Manager) recordPassthroughSessionState(res Result) {
 		return
 	}
 	sessionKey := passthroughSessionKey(res.Options)
+	isGenerate := res.Options.Passthrough.API != antigravityrelay.APIUserinfo &&
+		antigravityrelay.GenerateMethod(res.Options.Passthrough.Call)
 	if res.Success {
 		if sessionKey != "" {
 			antigravityrelay.RecordSessionBinding(sessionKey, res.AuthID)
 		}
 		antigravityrelay.RecordConversationBinding(res.Options.Passthrough.Body, res.AuthID)
-		antigravityrelay.ClearSwitchoverGate(sessionKey, res.Options.Passthrough.Body)
+		if isGenerate {
+			antigravityrelay.RecordGenerateBinding(sessionKey, res.Options.Passthrough.Body, res.AuthID)
+			antigravityrelay.ClearSwitchoverGate(sessionKey, res.Options.Passthrough.Body)
+		}
 		return
 	}
 	if keepsPassthroughBinding(res) {
@@ -293,6 +298,13 @@ func (m *Manager) passthroughSwitchoverCooldown(ctx context.Context, providers [
 			retryAfter: wait,
 			switching:  switching,
 		}
+	}
+
+	// Only apply switchover cooldown to sessions that have actually generated on
+	// boundID; a brand-new session that only ran startup control-plane calls
+	// (userinfo/loadCodeAssist) on an exhausted account fails over immediately.
+	if !antigravityrelay.HasGenerateBinding(sessionKey, body, boundID) {
+		return nil
 	}
 
 	// Only apply switchover cooldown to quota exhaustion, not transient errors.
@@ -612,4 +624,130 @@ func (m *Manager) SessionAffinityBindings(prefix string) []SessionAffinityBindin
 		return nil
 	}
 	return affinity.cache.liveBindings(prefix)
+}
+
+func antigravityModelQuotaExhaustedUntil(auth *Auth, model string, now time.Time) (time.Time, bool) {
+	if auth == nil || strings.TrimSpace(model) == "" || !strings.EqualFold(strings.TrimSpace(auth.Provider), antigravityRelayProvider) {
+		return time.Time{}, false
+	}
+	return antigravityrelay.ModelQuotaExhaustedUntil(auth.ID, model, now)
+}
+
+func recordAntigravityPassthroughQuotaExhausted(authID, model string, resetAt time.Time) {
+	antigravityrelay.RecordQuotaExhausted(authID, model, resetAt)
+}
+
+func clearAntigravityPassthroughQuotaExhausted(authID, model string) {
+	antigravityrelay.ClearModelQuotaExhausted(authID, model)
+}
+
+func clearAntigravityAuthQuotaExhausted(authID string) {
+	antigravityrelay.ClearAuthQuotaExhausted(authID)
+}
+
+func hasAnyActiveModelQuotaCooldown(auth *Auth, now time.Time) bool {
+	if auth == nil {
+		return false
+	}
+	if auth.Quota.Exceeded && (auth.Quota.NextRecoverAt.IsZero() || auth.Quota.NextRecoverAt.After(now)) {
+		return true
+	}
+	for _, state := range auth.ModelStates {
+		if state == nil {
+			continue
+		}
+		if state.Quota.Exceeded && (state.Quota.NextRecoverAt.IsZero() || state.Quota.NextRecoverAt.After(now)) {
+			return true
+		}
+	}
+	return false
+}
+
+// preferUnexhaustedPassthroughControlPlaneAuths filters unbound control-plane
+// passthrough candidates (model == "", such as userinfo and loadCodeAssist) to
+// accounts with no active model quota cooldown or durable Antigravity quota
+// exhaustion. When every candidate has an exhausted bucket, all candidates are
+// returned so startup control-plane calls still succeed (for example when only
+// Gemini is exhausted and the session intends to use Claude).
+func preferUnexhaustedPassthroughControlPlaneAuths(candidates []*Auth, now time.Time) []*Auth {
+	if len(candidates) <= 1 {
+		return candidates
+	}
+	clean := make([]*Auth, 0, len(candidates))
+	for _, auth := range candidates {
+		if auth == nil {
+			continue
+		}
+		if hasAnyActiveModelQuotaCooldown(auth, now) {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), antigravityRelayProvider) &&
+			antigravityrelay.HasActiveQuotaExhaustion(auth.ID, now) {
+			continue
+		}
+		clean = append(clean, auth)
+	}
+	if len(clean) == 0 {
+		return candidates
+	}
+	return clean
+}
+
+// ClearAntigravityModelQuotaCooldowns clears in-memory quota-only model
+// cooldowns for authID after a newer passive Antigravity quota snapshot shows
+// the exhausted bucket's remaining fraction rose above the recovery threshold.
+func (m *Manager) ClearAntigravityModelQuotaCooldowns(authID string, models []string) {
+	if m == nil || strings.TrimSpace(authID) == "" || len(models) == 0 {
+		return
+	}
+	lookup := make(map[string]struct{}, len(models))
+	for _, model := range models {
+		if key := canonicalModelLookupKey(model); key != "" {
+			lookup[key] = struct{}{}
+		}
+	}
+	if len(lookup) == 0 {
+		return
+	}
+	now := time.Now()
+	var (
+		authSnapshot  *Auth
+		clearedModels []string
+	)
+	m.mu.Lock()
+	auth := m.auths[authID]
+	if auth != nil && !auth.Disabled && auth.Status != StatusDisabled && !hasTerminalAccountSuspension(auth) {
+		for stateModel, state := range auth.ModelStates {
+			if state == nil || state.Status == StatusDisabled {
+				continue
+			}
+			if _, ok := lookup[modelStateLookupKey(auth, stateModel)]; !ok {
+				continue
+			}
+			if !state.Quota.Exceeded || state.nonQuotaCooldownUntil.After(now) {
+				continue
+			}
+			resetModelState(state, now)
+			clearedModels = append(clearedModels, stateModel)
+		}
+		if len(clearedModels) > 0 {
+			updateAggregatedAvailability(auth, now)
+			if !hasModelError(auth, now) && !effectiveAuthForceUntil(auth).After(now) {
+				auth.LastError = nil
+				auth.StatusMessage = ""
+				auth.Status = StatusActive
+			}
+			auth.Generation++
+			auth.UpdatedAt = now
+			authSnapshot = auth.Clone()
+		}
+	}
+	m.mu.Unlock()
+	if authSnapshot == nil {
+		return
+	}
+	if m.scheduler != nil {
+		m.scheduler.upsertAuthResult(authSnapshot, clearedModels, false)
+	}
+	m.persistCooldownStates(context.Background())
 }
