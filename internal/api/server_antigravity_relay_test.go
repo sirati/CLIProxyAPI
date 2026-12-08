@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1433,5 +1434,185 @@ func TestAntigravityRelaySwitchoverCooldownRespectsShorterBoundReset(t *testing.
 	// Bound account recovers in ~45s (< 5m switchover cooldown), so wait <= 46s instead of 300s.
 	if strings.Contains(body, `"quotaResetDelay":"300s"`) || !strings.Contains(body, `"reason":"QUOTA_EXHAUSTED"`) {
 		t.Fatalf("expected shorter bound reset (~45s) instead of 300s: %s", body)
+	}
+}
+
+func TestAntigravityRelayControlPlaneSkipsExhaustedAccountAndFreshSessionSkipsSwitchover(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	weeklyReset := now.Add(112 * time.Hour)
+	weeklyResetStr := weeklyReset.Format(time.RFC3339)
+	claudeResetStr := now.Add(5 * time.Hour).Format(time.RFC3339)
+
+	var mu sync.Mutex
+	token1Exhausted := false
+	token1ModelsFrac := "0.00040963417"
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		mu.Lock()
+		exhaust := token1Exhausted
+		frac := token1ModelsFrac
+		mu.Unlock()
+		if call.Token == "token-1" && strings.HasSuffix(call.Path, ":fetchAvailableModels") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"models":{`+
+				`"gemini-4-neon-xhigh":{"displayName":"Gemini 4 Neon (XHigh)","quotaInfo":{"remainingFraction":`+frac+`,"resetTime":"`+weeklyResetStr+`"}},`+
+				`"gemini-4-neon-high":{"displayName":"Gemini 4 Neon (High)","quotaInfo":{"remainingFraction":`+frac+`,"resetTime":"`+weeklyResetStr+`"}},`+
+				`"claude-opus-5-5-high":{"displayName":"Claude Opus 5.5 (High)","quotaInfo":{"remainingFraction":1,"resetTime":"`+claudeResetStr+`"}}`+
+				`}}`)
+			return
+		}
+		if call.Token == "token-1" && strings.HasSuffix(call.Path, ":retrieveUserQuotaSummary") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"groups":[{"displayName":"Gemini Models","buckets":[`+
+				`{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":`+frac+`,"resetTime":"`+weeklyResetStr+`"},`+
+				`{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.97,"resetTime":"`+now.Add(2*time.Hour).Format(time.RFC3339)+`"}`+
+				`]}]}`)
+			return
+		}
+		if exhaust && call.Token == "token-1" && strings.HasSuffix(call.Path, ":generateContent") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"code":429,"message":"Individual quota reached. Resets in 112h0m0s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","domain":"cloudcode-pa.googleapis.com","metadata":{"model":"gemini-4-neon-xhigh","quotaResetDelay":"403200s","quotaResetTimeStamp":"`+weeklyResetStr+`"}},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"403200s"}]}}`)
+			return
+		}
+		answerOK(w, call)
+	})
+
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{
+		credentials: []*auth.Auth{
+			relayCredential("ag-1", "one@example.com", "token-1"),
+			relayCredential("ag-2", "two@example.com", "token-2"),
+		},
+		configure: func(cfg *proxyconfig.Config) {
+			cfg.Routing.Strategy = "weighted-round-robin"
+			cfg.Antigravity.Relay.SwitchoverCooldown = "5m"
+		},
+	})
+	antigravityrelay.SetQuotaRecoveryCallback(rt.manager.ClearAntigravityModelQuotaCooldowns)
+	t.Cleanup(func() { antigravityrelay.SetQuotaRecoveryCallback(nil) })
+
+	// 1. Bind a control-plane-only session "cp-only" to ag-1 (and populate ag-1's 0.04% / "1%" quota snapshot)
+	// before ag-1 hits quota. Because cp-only never ran a generate call on ag-1, it must NOT incur a 5m
+	// switchover cooldown when its first generate call runs after ag-1 exhausts.
+	var cpOnlySession string
+	for i := 0; i < 6; i++ {
+		inst := "probe-" + strconv.Itoa(i)
+		before := len(upstream.snapshot())
+		if resp, body := rt.agy(t, relayRequest{path: "/agy/" + inst + "/v1internal:fetchAvailableModels", body: `{}`}); resp.StatusCode != http.StatusOK {
+			t.Fatalf("fetchAvailableModels %s: %d %s", inst, resp.StatusCode, body)
+		}
+		calls := upstream.snapshot()
+		if calls[before].Token == "token-1" {
+			cpOnlySession = inst
+			if resp, body := rt.agy(t, relayRequest{path: "/agy/" + inst + "/v1internal:retrieveUserQuotaSummary", body: `{}`}); resp.StatusCode != http.StatusOK {
+				t.Fatalf("retrieveUserQuotaSummary: %d %s", resp.StatusCode, body)
+			}
+			break
+		}
+	}
+	if cpOnlySession == "" {
+		t.Fatal("failed to bind a control-plane probe session to ag-1")
+	}
+
+	// 2. Bind an active session "active-1" that actually generates on ag-1, then exhaust ag-1 on gemini-4-neon-xhigh.
+	var activeOn1 string
+	for i := 0; i < 6; i++ {
+		inst := "active-" + strconv.Itoa(i)
+		before := len(upstream.snapshot())
+		resp, body := rt.agy(t, relayRequest{
+			path: "/agy/" + inst + "/v1internal:generateContent",
+			body: `{"model":"gemini-4-neon-xhigh","request":{"labels":{"cascade_id":"33333333-3333-4333-8333-33333333333` + strconv.Itoa(i) + `"}}}`,
+		})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("seed generate %s: %d %s", inst, resp.StatusCode, body)
+		}
+		if upstream.snapshot()[before].Token == "token-1" {
+			activeOn1 = inst
+			break
+		}
+	}
+	if activeOn1 == "" {
+		t.Fatal("failed to seed an active generate session on ag-1")
+	}
+
+	mu.Lock()
+	token1Exhausted = true
+	mu.Unlock()
+
+	// active-1 hits 429 on ag-1 -> because active-1 DID generate on ag-1, switchover cooldown (5m) applies.
+	resp, body := rt.agy(t, relayRequest{
+		path: "/agy/" + activeOn1 + "/v1internal:generateContent",
+		body: `{"model":"gemini-4-neon-xhigh","request":{"labels":{"cascade_id":"33333333-3333-4333-8333-333333333339"}}}`,
+	})
+	if resp.StatusCode != http.StatusTooManyRequests || !strings.Contains(body, "switching to another account after cooldown") {
+		t.Fatalf("active session expected 5m switchover cooldown 429, got %d %s", resp.StatusCode, body)
+	}
+
+	// 3. Management quota endpoint now clamps ag-1's exhausted Gemini models and gemini-weekly bucket to 0,
+	// while keeping gemini-5h (0.97) and claude-opus-5-5-high (1) intact.
+	quotaJSON := rt.management(t, "/v8/management/antigravity/quota")
+	if !strings.Contains(quotaJSON, `"model":"gemini-4-neon-xhigh","display_name":"Gemini 4 Neon (XHigh)","remaining_fraction":0`) {
+		t.Fatalf("expected exhausted gemini-4-neon-xhigh clamped to 0 in quota view: %s", quotaJSON)
+	}
+	if !strings.Contains(quotaJSON, `"bucket_id":"gemini-weekly","display_name":"","window":"weekly","remaining_fraction":0`) {
+		t.Fatalf("expected exhausted gemini-weekly clamped to 0 in quota view: %s", quotaJSON)
+	}
+	if !strings.Contains(quotaJSON, `"model":"claude-opus-5-5-high","display_name":"Claude Opus 5.5 (High)","remaining_fraction":1`) {
+		t.Fatalf("expected claude-opus-5-5-high to remain 1 in quota view: %s", quotaJSON)
+	}
+
+	// 4. cp-only (bound ONLY via control-plane calls, never generated on ag-1) sends its first generateContent
+	// for sibling model gemini-4-neon-high: must NOT hit ag-1 and must NOT enter 5m switchover cooldown!
+	beforeCP := len(upstream.snapshot())
+	respCP, bodyCP := rt.agy(t, relayRequest{
+		path: "/agy/" + cpOnlySession + "/v1internal:generateContent",
+		body: `{"model":"gemini-4-neon-high","request":{"labels":{"cascade_id":"44444444-4444-4444-8444-444444444444"}}}`,
+	})
+	if respCP.StatusCode != http.StatusOK || !strings.Contains(bodyCP, "ok from token-2") {
+		t.Fatalf("control-plane-only session first generate = %d %s, want immediate 200 from token-2", respCP.StatusCode, bodyCP)
+	}
+	for _, call := range upstream.snapshot()[beforeCP:] {
+		if call.Token == "token-1" {
+			t.Fatalf("sibling model gemini-4-neon-high should not have been sent to exhausted token-1")
+		}
+	}
+
+	// 5. Multiple brand-new agy sessions starting with userinfo + loadCodeAssist (model == "")
+	// must NEVER bind to exhausted ag-1 and must all succeed immediately on ag-2.
+	beforeFresh := len(upstream.snapshot())
+	for i := 0; i < 6; i++ {
+		inst := "fresh-" + strconv.Itoa(i)
+		if r, b := rt.agy(t, relayRequest{method: http.MethodGet, path: "/agy/" + inst + "/oauth2/v2/userinfo"}); r.StatusCode != http.StatusOK {
+			t.Fatalf("fresh %s userinfo: %d %s", inst, r.StatusCode, b)
+		}
+		if r, b := rt.agy(t, relayRequest{path: "/agy/" + inst + "/v1internal:loadCodeAssist", body: `{}`}); r.StatusCode != http.StatusOK {
+			t.Fatalf("fresh %s loadCodeAssist: %d %s", inst, r.StatusCode, b)
+		}
+		if r, b := rt.agy(t, relayRequest{
+			path: "/agy/" + inst + "/v1internal:generateContent",
+			body: `{"model":"gemini-4-neon-xhigh","request":{"labels":{"cascade_id":"55555555-5555-4555-8555-55555555555` + strconv.Itoa(i) + `"}}}`,
+		}); r.StatusCode != http.StatusOK || !strings.Contains(b, "ok from token-2") {
+			t.Fatalf("fresh %s generateContent: %d %s, want 200 from token-2", inst, r.StatusCode, b)
+		}
+	}
+	for _, call := range upstream.snapshot()[beforeFresh:] {
+		if call.Token == "token-1" {
+			t.Fatalf("fresh session control-plane or generate call routed to exhausted token-1: %+v", call)
+		}
+	}
+
+	// 6. When ag-1's passive quota later rises strictly above 1% (0.25), both durable exhaustion and
+	// in-memory cooldown clear immediately and ag-1 serves gemini-4-neon-xhigh again.
+	mu.Lock()
+	token1Exhausted = false
+	token1ModelsFrac = "0.25"
+	mu.Unlock()
+	if r, b := rt.agy(t, relayRequest{path: "/agy/" + activeOn1 + "/v1internal:fetchAvailableModels", body: `{}`}); r.StatusCode != http.StatusOK {
+		t.Fatalf("ag-1 recovery fetchAvailableModels: %d %s", r.StatusCode, b)
+	}
+	if r, b := rt.agy(t, relayRequest{
+		path: "/agy/" + activeOn1 + "/v1internal:generateContent",
+		body: `{"model":"gemini-4-neon-xhigh","request":{"labels":{"cascade_id":"33333333-3333-4333-8333-333333333339"}}}`,
+	}); r.StatusCode != http.StatusOK || !strings.Contains(b, "ok from token-1") {
+		t.Fatalf("recovered ag-1 generateContent: %d %s, want 200 from token-1", r.StatusCode, b)
 	}
 }

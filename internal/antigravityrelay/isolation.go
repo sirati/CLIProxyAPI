@@ -30,6 +30,7 @@ const (
 	convBindingKVPrefix      = "cpa:ag-relay:convbind:v1:"
 	suspendedSessionKVPrefix = "cpa:ag-relay:suspended:v1:"
 	switchoverGateKVPrefix   = "cpa:ag-relay:switchgate:v1:"
+	generateBindingKVPrefix  = "cpa:ag-relay:genbind:v1:"
 )
 
 // ExternalIDOwnerSentinel marks conversation IDs that arrived with pre-existing
@@ -103,6 +104,7 @@ var (
 	convBindings      = newBoundedStringLRU(relayIsolationCacheCapacity)
 	suspendedBindings = newBoundedStringLRU(relayIsolationCacheCapacity)
 	switchoverGates   = newBoundedStringLRU(relayIsolationCacheCapacity)
+	generateBindings  = newBoundedStringLRU(relayIsolationCacheCapacity)
 )
 
 // ResetIsolationForTest drops every in-memory isolation, affinity and
@@ -119,6 +121,7 @@ func ResetIsolationForTest() {
 	convBindings = newBoundedStringLRU(relayIsolationCacheCapacity)
 	suspendedBindings = newBoundedStringLRU(relayIsolationCacheCapacity)
 	switchoverGates = newBoundedStringLRU(relayIsolationCacheCapacity)
+	generateBindings = newBoundedStringLRU(relayIsolationCacheCapacity)
 	isolationMu.Unlock()
 }
 
@@ -834,4 +837,67 @@ func ClearSwitchoverGate(sessionKey string, body []byte) {
 	}
 	isolationMu.Unlock()
 	kvstore.KVDelBestEffort(context.Background(), kvKeys...)
+}
+
+// RecordGenerateBinding records that (sessionKey, body) has actually completed
+// a generate call on authID. Switchover cooldown only pauses sessions that have
+// generated on the exhausted account; brand-new sessions that only ran startup
+// control-plane calls (userinfo/loadCodeAssist) fail over immediately.
+func RecordGenerateBinding(sessionKey string, body []byte, authID string) {
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return
+	}
+	keys := switchoverGateKeys(sessionKey, body)
+	if len(keys) == 0 {
+		return
+	}
+	ctx := context.Background()
+	for _, key := range keys {
+		isolationMu.Lock()
+		existing, ok := generateBindings.Get(key)
+		if !ok || existing != authID {
+			lruSet(generateBindings, key, authID)
+			isolationMu.Unlock()
+			kvstore.KVSetJSONBestEffort(ctx, generateBindingKVPrefix+kvstore.HashKeyPart(key), persistedStringValue{Value: authID}, relayIsolationTTL)
+		} else {
+			isolationMu.Unlock()
+		}
+	}
+}
+
+// HasGenerateBinding reports whether (sessionKey, body) previously completed a
+// generate call on authID.
+func HasGenerateBinding(sessionKey string, body []byte, authID string) bool {
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return false
+	}
+	keys := switchoverGateKeys(sessionKey, body)
+	if len(keys) == 0 {
+		return false
+	}
+	ctx := context.Background()
+	for _, key := range keys {
+		isolationMu.Lock()
+		stored, ok := generateBindings.Get(key)
+		isolationMu.Unlock()
+		if ok && stored != "" {
+			if stored == authID {
+				return true
+			}
+			continue
+		}
+		var persisted persistedStringValue
+		if _, found := kvstore.KVGetJSONBestEffort(ctx, generateBindingKVPrefix+kvstore.HashKeyPart(key), &persisted); found && strings.TrimSpace(persisted.Value) != "" {
+			val := strings.TrimSpace(persisted.Value)
+			isolationMu.Lock()
+			lruSet(generateBindings, key, val)
+			isolationMu.Unlock()
+			if val == authID {
+				return true
+			}
+		}
+	}
+	return false
 }

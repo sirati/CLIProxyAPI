@@ -251,3 +251,181 @@ func TestSessionInstance(t *testing.T) {
 		}
 	}
 }
+
+func TestQuotaExhaustionStuckAtOnePercentPersistsAndRecoversAboveOnePercent(t *testing.T) {
+	if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+		t.Fatal(errShutdown)
+	}
+	if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "relay-exhausted.db")); errConfigure != nil {
+		t.Fatal(errConfigure)
+	}
+	t.Cleanup(func() {
+		if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+			t.Error(errShutdown)
+		}
+	})
+	ResetQuotaForTest()
+	t.Cleanup(ResetQuotaForTest)
+
+	base := time.Date(2026, 12, 8, 17, 0, 0, 0, time.UTC)
+	now := base
+	t.Cleanup(SetQuotaClockForTest(func() time.Time { return now }))
+
+	weeklyReset := base.Add(112 * time.Hour)
+	fiveHourReset := base.Add(2 * time.Hour)
+	claudeReset := base.Add(5 * time.Hour)
+	weeklyResetStr := weeklyReset.Format(time.RFC3339)
+	fiveHourResetStr := fiveHourReset.Format(time.RFC3339)
+	claudeResetStr := claudeReset.Format(time.RFC3339)
+
+	// Capture Google's passive quota meter sitting at 0.04% (displayed as 1%).
+	modelsBody := `{"models":{` +
+		`"gemini-4-neon-xhigh":{"displayName":"Gemini 4 Neon (XHigh)","quotaInfo":{"remainingFraction":0.00040963417,"resetTime":"` + weeklyResetStr + `"}},` +
+		`"gemini-4-neon-high":{"displayName":"Gemini 4 Neon (High)","quotaInfo":{"remainingFraction":0.00040963417,"resetTime":"` + weeklyResetStr + `"}},` +
+		`"gemini-3.5-flash-lite":{"displayName":"Gemini 3.5 Flash Lite","quotaInfo":{"remainingFraction":0.00040963417,"resetTime":"` + weeklyResetStr + `"}},` +
+		`"claude-opus-5-5-high":{"displayName":"Claude Opus 5.5 (High)","quotaInfo":{"remainingFraction":1,"resetTime":"` + claudeResetStr + `"}}` +
+		`}}`
+	summaryBody := `{"groups":[` +
+		`{"displayName":"Gemini Models","buckets":[` +
+		`{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.00040963417,"resetTime":"` + weeklyResetStr + `"},` +
+		`{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.97,"resetTime":"` + fiveHourResetStr + `"}` +
+		`]},` +
+		`{"displayName":"Claude and GPT models","buckets":[` +
+		`{"bucketId":"3p-weekly","window":"weekly","remainingFraction":0.27,"resetTime":"` + base.Add(120*time.Hour).Format(time.RFC3339) + `"}` +
+		`]}]}`
+	CaptureResponse("ag-1", MethodFetchAvailableModels, []byte(modelsBody))
+	CaptureResponse("ag-1", MethodRetrieveUserQuotaSummary, []byte(summaryBody))
+
+	// Before any 429 occurs, 0.04% (> 0) is still routable so the last 1% is not wasted.
+	if _, exhausted := ModelQuotaExhaustedUntil("ag-1", "gemini-4-neon-xhigh", now); exhausted {
+		t.Fatal("expected model at 0.04% to remain routable before an actual 429 failure")
+	}
+	if HasActiveQuotaExhaustion("ag-1", now) {
+		t.Fatal("expected HasActiveQuotaExhaustion=false before any 429 failure")
+	}
+
+	// Recording 429 QUOTA_EXHAUSTED on gemini-4-neon-xhigh marks the entire shared
+	// Gemini bucket exhausted while leaving Claude untouched.
+	RecordQuotaExhausted("ag-1", "gemini-4-neon-xhigh", weeklyReset)
+
+	for _, m := range []string{"gemini-4-neon-xhigh", "gemini-4-neon-high", "gemini-3.5-flash-lite"} {
+		until, exhausted := ModelQuotaExhaustedUntil("ag-1", m, now)
+		if !exhausted || !until.Equal(weeklyReset) {
+			t.Fatalf("ModelQuotaExhaustedUntil(%q) = (%v, %v), want (%v, true)", m, until, exhausted, weeklyReset)
+		}
+	}
+	if _, exhausted := ModelQuotaExhaustedUntil("ag-1", "claude-opus-5-5-high", now); exhausted {
+		t.Fatal("Claude bucket must not be marked exhausted when only Gemini weekly quota failed")
+	}
+	if !HasActiveQuotaExhaustion("ag-1", now) {
+		t.Fatal("expected HasActiveQuotaExhaustion=true after Gemini exhaustion")
+	}
+
+	// EffectiveQuota clamps exhausted models and the matching gemini-weekly bucket to 0,
+	// leaving gemini-5h and Claude intact.
+	eff := EffectiveQuota("ag-1", now)
+	for _, item := range eff.Models.Items {
+		if item.Model == "claude-opus-5-5-high" {
+			if item.RemainingFraction == nil || *item.RemainingFraction != 1 {
+				t.Fatalf("claude-opus-5-5-high effective fraction = %v, want 1", item.RemainingFraction)
+			}
+			continue
+		}
+		if item.RemainingFraction == nil || *item.RemainingFraction != 0 {
+			t.Fatalf("%s effective fraction = %v, want 0", item.Model, item.RemainingFraction)
+		}
+	}
+	for _, group := range eff.Summary.Groups {
+		for _, bucket := range group.Buckets {
+			switch bucket.BucketID {
+			case "gemini-weekly":
+				if bucket.RemainingFraction == nil || *bucket.RemainingFraction != 0 {
+					t.Fatalf("gemini-weekly effective fraction = %v, want 0", bucket.RemainingFraction)
+				}
+			case "gemini-5h":
+				if bucket.RemainingFraction == nil || *bucket.RemainingFraction != 0.97 {
+					t.Fatalf("gemini-5h effective fraction = %v, want 0.97", bucket.RemainingFraction)
+				}
+			}
+		}
+	}
+
+	// Restart (dropping in-memory state) reloads the durable exhaustion from KV.
+	ResetQuotaForTest()
+	var recoveredModels []string
+	SetQuotaRecoveryCallback(func(authID string, models []string) {
+		if authID == "ag-1" {
+			recoveredModels = append(recoveredModels, models...)
+		}
+	})
+	if until, exhausted := ModelQuotaExhaustedUntil("ag-1", "gemini-4-neon-high", now); !exhausted || !until.Equal(weeklyReset) {
+		t.Fatalf("after restart ModelQuotaExhaustedUntil(gemini-4-neon-high) = (%v, %v), want (%v, true)", until, exhausted, weeklyReset)
+	}
+
+	// A newer snapshot still reporting <= 1% (0.9%) keeps the bucket marked empty.
+	stillLowBody := `{"models":{` +
+		`"gemini-4-neon-xhigh":{"quotaInfo":{"remainingFraction":0.009,"resetTime":"` + weeklyResetStr + `"}},` +
+		`"gemini-4-neon-high":{"quotaInfo":{"remainingFraction":0.009,"resetTime":"` + weeklyResetStr + `"}},` +
+		`"gemini-3.5-flash-lite":{"quotaInfo":{"remainingFraction":0.009,"resetTime":"` + weeklyResetStr + `"}}` +
+		`}}`
+	CaptureResponse("ag-1", MethodFetchAvailableModels, []byte(stillLowBody))
+	if _, exhausted := ModelQuotaExhaustedUntil("ag-1", "gemini-4-neon-xhigh", now); !exhausted {
+		t.Fatal("expected exhaustion to remain active while remainingFraction stays <= 1%")
+	}
+	if len(recoveredModels) != 0 {
+		t.Fatalf("unexpected early recovery callback while <= 1%%: %v", recoveredModels)
+	}
+
+	// Once remainingFraction rises strictly above 1% (e.g. 2%), exhaustion clears immediately.
+	recoveredBody := `{"models":{` +
+		`"gemini-4-neon-xhigh":{"quotaInfo":{"remainingFraction":0.02,"resetTime":"` + base.Add(168*time.Hour).Format(time.RFC3339) + `"}},` +
+		`"gemini-4-neon-high":{"quotaInfo":{"remainingFraction":0.02,"resetTime":"` + base.Add(168*time.Hour).Format(time.RFC3339) + `"}},` +
+		`"gemini-3.5-flash-lite":{"quotaInfo":{"remainingFraction":0.02,"resetTime":"` + base.Add(168*time.Hour).Format(time.RFC3339) + `"}}` +
+		`}}`
+	CaptureResponse("ag-1", MethodFetchAvailableModels, []byte(recoveredBody))
+	if _, exhausted := ModelQuotaExhaustedUntil("ag-1", "gemini-4-neon-xhigh", now); exhausted {
+		t.Fatal("expected exhaustion to clear once remainingFraction rose above 1%")
+	}
+	if len(recoveredModels) != 3 {
+		t.Fatalf("expected recovery callback for 3 models, got %v", recoveredModels)
+	}
+}
+
+func TestGenerateBindingSeparatesControlPlaneAndSurvivesRestart(t *testing.T) {
+	if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+		t.Fatal(errShutdown)
+	}
+	if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "relay-genbind.db")); errConfigure != nil {
+		t.Fatal(errConfigure)
+	}
+	t.Cleanup(func() {
+		if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+			t.Error(errShutdown)
+		}
+	})
+	ResetQuotaForTest()
+	t.Cleanup(ResetQuotaForTest)
+
+	body := []byte(`{"request":{"labels":{"cascade_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}}}`)
+	RecordSessionBinding("header:agy-relay:s:inst1", "ag-1")
+	if HasGenerateBinding("header:agy-relay:s:inst1", body, "ag-1") {
+		t.Fatal("control-plane session binding must not count as a generate binding")
+	}
+
+	RecordGenerateBinding("header:agy-relay:s:inst1", body, "ag-1")
+	if !HasGenerateBinding("header:agy-relay:s:inst1", body, "ag-1") {
+		t.Fatal("expected generate binding to match ag-1")
+	}
+	ResetIsolationForTest()
+	if !HasGenerateBinding("header:agy-relay:s:inst1", body, "ag-1") {
+		t.Fatal("expected generate binding to reload from KV after restart")
+	}
+
+	RecordGenerateBinding("header:agy-relay:s:inst1", body, "ag-2")
+	if HasGenerateBinding("header:agy-relay:s:inst1", body, "ag-1") {
+		t.Fatal("expected generate binding for ag-1 to be replaced by ag-2")
+	}
+	if !HasGenerateBinding("header:agy-relay:s:inst1", body, "ag-2") {
+		t.Fatal("expected generate binding to match ag-2 after switch")
+	}
+}
