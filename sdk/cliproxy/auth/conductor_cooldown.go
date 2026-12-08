@@ -1748,6 +1748,7 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	}
 	m.resetOutageGatesForAuth(authID, true)
 	m.codexThrottle().clearAuth(authID)
+	clearAntigravityAuthQuotaExhausted(authID)
 	if errPersist != nil {
 		return nil, nil, errPersist
 	}
@@ -2240,6 +2241,10 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	releasedCredentialQuota := false
 	appliedVerification := false
 	wasTOSSkippedBefore := false
+	recordAntigravityExhausted := false
+	clearAntigravityExhausted := false
+	antigravityExhaustedModel := ""
+	var antigravityExhaustedUntil time.Time
 	now := time.Now()
 	// A 401 condemns the access token, except one a -and-cooldown rule matched, an alternate/downscoped token 401, or a non-refreshable terminal 401.
 	rejectsToken := !result.Success && (result.Error == nil || (result.Error.Code != ErrorCodeForceCooldown && result.Error.Code != ErrorCodeAlternateTokenUnauthorized && result.Error.Code != ErrorCodeTerminalUnauthorized && result.Error.Code != antigravityTerminalOAuthGrantCode)) && !shouldSkipCredentialCooldown(result.Error) && (statusCodeFromResult(result.Error) == http.StatusUnauthorized || isUnauthorizedError(result.Error))
@@ -2375,6 +2380,13 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 					auth.LastError = nil
 					auth.StatusMessage = ""
 					auth.Status = StatusActive
+				}
+				if strings.EqualFold(strings.TrimSpace(auth.Provider), antigravityRelayProvider) {
+					clearAntigravityExhausted = true
+					antigravityExhaustedModel = strings.TrimSpace(result.Model)
+					if antigravityExhaustedModel == "" {
+						antigravityExhaustedModel = modelKey
+					}
 				}
 			} else {
 				clearAuthStateOnSuccess(auth, now)
@@ -2615,6 +2627,16 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 								BackoffLevel:    backoffLevel,
 								cooldownSignals: cooldownSignals,
 							})
+							if !disableCooling && result.Options.Passthrough != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), antigravityRelayProvider) {
+								recordAntigravityExhausted = true
+								antigravityExhaustedModel = strings.TrimSpace(result.Model)
+								if antigravityExhaustedModel == "" {
+									antigravityExhaustedModel = modelKey
+								}
+								if result.RetryAfter != nil {
+									antigravityExhaustedUntil = next
+								}
+							}
 							// Non-credential own failures re-derive their independent layer
 							// below, so a stale shadow is dropped. A credential-scoped
 							// report must not erase an existing independent layer: it only
@@ -3073,6 +3095,11 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	}
 	m.mu.Unlock()
 	releaseMutation()
+	if recordAntigravityExhausted {
+		recordAntigravityPassthroughQuotaExhausted(result.AuthID, antigravityExhaustedModel, antigravityExhaustedUntil)
+	} else if clearAntigravityExhausted {
+		clearAntigravityPassthroughQuotaExhausted(result.AuthID, antigravityExhaustedModel)
+	}
 	if m.scheduler != nil && authSnapshot != nil {
 		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant
 		var targetModels []string

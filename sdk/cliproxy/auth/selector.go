@@ -1349,12 +1349,14 @@ func isAuthBlockedForModelWithOptions(ctx context.Context, auth *Auth, model str
 		unavailable = false
 	}
 	if model != "" {
+		var (
+			blocked       bool
+			blockedReason blockReason
+			nextRetry     time.Time
+		)
 		if len(auth.ModelStates) > 0 {
 			modelKey := canonicalModelLookupKey(model)
 			matched := false
-			blocked := false
-			blockedReason := blockReasonNone
-			nextRetry := time.Time{}
 			for stateModel, state := range auth.ModelStates {
 				if state == nil || modelStateLookupKey(auth, stateModel) != modelKey {
 					continue
@@ -1376,20 +1378,42 @@ func isAuthBlockedForModelWithOptions(ctx context.Context, auth *Auth, model str
 					nextRetry = next
 				}
 			}
-			if matched {
-				return blocked, blockedReason, nextRetry
+			if !matched {
+				blocked = false
+				blockedReason = blockReasonNone
+				nextRetry = time.Time{}
 			}
-			return false, blockReasonNone, time.Time{}
+		} else {
+			blocked, blockedReason, nextRetry = availabilityBlock(unavailable, auth.Quota.Exceeded, auth.NextRetryAfter, auth.Quota.NextRecoverAt, now)
+			if blocked && nextRetry.IsZero() {
+				return true, blockedReason, time.Time{}
+			}
 		}
-		return availabilityBlock(unavailable, auth.Quota.Exceeded, auth.NextRetryAfter, auth.Quota.NextRecoverAt, now)
+		if exhaustedUntil, exhausted := antigravityModelQuotaExhaustedUntil(auth, model, now); exhausted {
+			if !blocked || exhaustedUntil.After(nextRetry) || (nextRetry.Equal(exhaustedUntil) && blockedReason != blockReasonCooldown) {
+				blocked = true
+				blockedReason = blockReasonCooldown
+				nextRetry = exhaustedUntil
+			}
+		}
+		return blocked, blockedReason, nextRetry
 	}
 	quotaExceeded := auth.Quota.Exceeded
 	// When model is empty and the credential has individual model states, auth.Quota.Exceeded
 	// is an aggregate of single-model quota cooldowns (reason "quota"). As long as the credential
 	// itself is not unavailable (not all models failed) and not under a credential-wide quota,
 	// do not treat individual model cooldowns as blocking the entire credential.
-	if len(auth.ModelStates) > 0 && auth.Quota.Reason != "credential_quota" && !unavailable {
-		quotaExceeded = false
+	// For passthrough control-plane calls (model == "", e.g. userinfo, loadCodeAssist,
+	// fetchAvailableModels, fetchConfig), aggregated per-model quota exhaustion never blocks
+	// Google's control-plane endpoints either; unbound new sessions still avoid exhausted
+	// accounts via preferUnexhaustedPassthroughControlPlaneAuths.
+	if len(auth.ModelStates) > 0 && auth.Quota.Reason != "credential_quota" {
+		if !unavailable {
+			quotaExceeded = false
+		} else if isPassthroughRequest(ctx) && auth.Quota.Reason == "quota" && !auth.nonQuotaCooldownUntil.After(now) {
+			unavailable = false
+			quotaExceeded = false
+		}
 	}
 	return availabilityBlock(unavailable, quotaExceeded, auth.NextRetryAfter, auth.Quota.NextRecoverAt, now)
 }
@@ -1944,6 +1968,9 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		if errAvailable != nil {
 			return nil, errAvailable
 		}
+		if opts.Passthrough != nil && strings.TrimSpace(model) == "" {
+			fallbackAuths = preferUnexhaustedPassthroughControlPlaneAuths(fallbackAuths, now)
+		}
 		entry.Debugf("session-affinity: no session ID extracted, falling back to default selector | provider=%s model=%s", provider, model)
 		return s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
 	}
@@ -1955,6 +1982,9 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		return nil, err
 	}
 	fallbackAuths := highestPriorityAuths(available)
+	if opts.Passthrough != nil && strings.TrimSpace(model) == "" {
+		fallbackAuths = preferUnexhaustedPassthroughControlPlaneAuths(fallbackAuths, now)
+	}
 
 	modelKey := sessionAffinityModelKey(model, opts)
 	callerScope := sessionMetadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
