@@ -2,6 +2,7 @@ package antigravityrelay
 
 import (
 	"context"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -128,12 +129,80 @@ type quotaEntry struct {
 }
 
 var (
-	quotaMu      sync.Mutex
-	quotaEntries = map[string]*quotaEntry{}
-	quotaNow     = time.Now
+	quotaMu               sync.Mutex
+	quotaEntries          = map[string]*quotaEntry{}
+	exhaustedEntries      = map[string]*exhaustedEntry{}
+	quotaRecoveryCallback func(authID string, models []string)
+	quotaNow              = time.Now
 )
 
-const quotaKVPrefix = "cpa:antigravity-relay:quota:"
+const (
+	quotaKVPrefix             = "cpa:antigravity-relay:quota:"
+	exhaustedKVPrefix         = "cpa:antigravity-relay:exhausted:"
+	exhaustedClearMinFraction = 0.01
+	exhaustedClearDelta       = 0.005
+	exhaustedMaxHorizon       = 14 * 24 * time.Hour
+)
+
+// ExhaustedModelRecord records that a model (and sibling models sharing its
+// quota bucket) hit an upstream QUOTA_EXHAUSTED error even when Google's
+// passive quota meter still reports a small positive fraction (e.g. 0.0004,
+// which UIs display as 1%). The record remains active until ExhaustedUntil or
+// until a newer quota snapshot shows the fraction rising above the recovery
+// threshold (> max(ObservedFraction+0.005, 0.01)).
+type ExhaustedModelRecord struct {
+	Model            string    `json:"model"`
+	BucketID         string    `json:"bucket_id,omitempty"`
+	ExhaustedUntil   time.Time `json:"exhausted_until"`
+	ObservedFraction *float64  `json:"observed_fraction,omitempty"`
+	RecordedAt       time.Time `json:"recorded_at"`
+}
+
+type persistedExhaustedQuota struct {
+	Models map[string]ExhaustedModelRecord `json:"models"`
+}
+
+type exhaustedEntry struct {
+	models map[string]ExhaustedModelRecord
+	loaded bool
+}
+
+func exhaustedKVKey(authID string) string { return exhaustedKVPrefix + kvstore.HashKeyPart(authID) }
+
+func exhaustedEntryLocked(authID string) *exhaustedEntry {
+	entry := exhaustedEntries[authID]
+	if entry == nil {
+		entry = &exhaustedEntry{models: map[string]ExhaustedModelRecord{}}
+		exhaustedEntries[authID] = entry
+	}
+	if !entry.loaded {
+		entry.loaded = true
+		var persisted persistedExhaustedQuota
+		if _, found := kvstore.KVGetJSONBestEffort(context.Background(), exhaustedKVKey(authID), &persisted); found && len(persisted.Models) > 0 {
+			for k, rec := range persisted.Models {
+				mk := strings.ToLower(strings.TrimSpace(k))
+				if mk == "" {
+					mk = strings.ToLower(strings.TrimSpace(rec.Model))
+				}
+				if mk == "" || rec.ExhaustedUntil.IsZero() {
+					continue
+				}
+				rec.Model = mk
+				entry.models[mk] = rec
+			}
+		}
+	}
+	return entry
+}
+
+// SetQuotaRecoveryCallback registers a callback invoked whenever a fresh
+// passive quota snapshot clears one or more previously exhausted models for an
+// auth credential.
+func SetQuotaRecoveryCallback(cb func(authID string, models []string)) {
+	quotaMu.Lock()
+	quotaRecoveryCallback = cb
+	quotaMu.Unlock()
+}
 
 func quotaKVKey(authID string) string { return quotaKVPrefix + kvstore.HashKeyPart(authID) }
 
@@ -211,12 +280,22 @@ func CaptureQuota(authID, method string, body []byte) bool {
 	default:
 		return false
 	}
+	now := quotaNow().UTC()
 	quotaMu.Lock()
-	defer quotaMu.Unlock()
 	entry := entryLocked(authID)
 	apply(&entry.snapshot)
 	// Persist under the lock so an older snapshot never overwrites a newer one.
 	kvstore.KVSetJSONBestEffort(context.Background(), quotaKVKey(authID), entry.snapshot, 0)
+	var recovered []string
+	var cb func(authID string, models []string)
+	if method == MethodFetchAvailableModels || method == MethodRetrieveUserQuotaSummary || method == MethodFetchQuotaStatus {
+		recovered = reconcileExhaustedQuotaLocked(authID, method, entry.snapshot, now)
+		cb = quotaRecoveryCallback
+	}
+	quotaMu.Unlock()
+	if len(recovered) > 0 && cb != nil {
+		cb(authID, recovered)
+	}
 	return true
 }
 
@@ -224,7 +303,9 @@ func CaptureQuota(authID, method string, body []byte) bool {
 func ResetQuotaForTest() {
 	quotaMu.Lock()
 	quotaEntries = map[string]*quotaEntry{}
+	exhaustedEntries = map[string]*exhaustedEntry{}
 	projectEntries = map[string]*projectEntry{}
+	quotaRecoveryCallback = nil
 	quotaMu.Unlock()
 	ResetIsolationForTest()
 }
@@ -497,4 +578,462 @@ func CaptureResponse(authID, method string, body []byte) {
 	if method == MethodLoadCodeAssist {
 		CaptureProject(authID, body)
 	}
+}
+
+func cloneFloatPtr(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
+func parseRFC3339Ptr(raw *string) (time.Time, bool) {
+	if raw == nil {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(*raw))
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t.UTC(), true
+}
+
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
+}
+
+func sameQuotaBucket(failed, candidate ModelQuota) bool {
+	if strings.EqualFold(strings.TrimSpace(failed.Model), strings.TrimSpace(candidate.Model)) {
+		return true
+	}
+	ft, okF := parseRFC3339Ptr(failed.ResetTime)
+	ct, okC := parseRFC3339Ptr(candidate.ResetTime)
+	if !okF || !okC || absDuration(ft.Sub(ct)) > 15*time.Second {
+		return false
+	}
+	if failed.RemainingFraction != nil && candidate.RemainingFraction != nil {
+		if math.Abs(*failed.RemainingFraction-*candidate.RemainingFraction) <= 0.001 {
+			return true
+		}
+		return *failed.RemainingFraction <= exhaustedClearMinFraction && *candidate.RemainingFraction <= exhaustedClearMinFraction
+	}
+	return failed.RemainingFraction == nil && candidate.RemainingFraction == nil
+}
+
+func effortSiblingModels(modelKey string) []string {
+	out := []string{modelKey}
+	for _, suffix := range []string{"-low", "-medium", "-high", "-xhigh"} {
+		if stem, ok := strings.CutSuffix(modelKey, suffix); ok && stem != "" {
+			for _, siblingSuffix := range []string{"-low", "-medium", "-high", "-xhigh"} {
+				cand := stem + siblingSuffix
+				if !slices.Contains(out, cand) {
+					out = append(out, cand)
+				}
+			}
+			break
+		}
+	}
+	return out
+}
+
+func matchingSummaryBucket(summary SummaryQuota, resetAt time.Time, failedItem *ModelQuota) (string, *float64) {
+	targetReset := resetAt
+	if targetReset.IsZero() && failedItem != nil {
+		targetReset, _ = parseRFC3339Ptr(failedItem.ResetTime)
+	}
+	if targetReset.IsZero() {
+		return "", nil
+	}
+	var (
+		bestID   string
+		bestFrac *float64
+		bestDiff time.Duration
+		found    bool
+	)
+	for _, group := range summary.Groups {
+		for _, bucket := range group.Buckets {
+			if strings.TrimSpace(bucket.BucketID) == "" {
+				continue
+			}
+			bt, okBT := parseRFC3339Ptr(bucket.ResetTime)
+			if !okBT {
+				continue
+			}
+			diff := absDuration(bt.Sub(targetReset))
+			if diff > 15*time.Minute {
+				continue
+			}
+			if bucket.RemainingFraction != nil && *bucket.RemainingFraction > 0.05 {
+				if failedItem == nil || failedItem.RemainingFraction == nil || math.Abs(*bucket.RemainingFraction-*failedItem.RemainingFraction) > 0.01 {
+					continue
+				}
+			}
+			if !found {
+				bestID = bucket.BucketID
+				bestFrac = cloneFloatPtr(bucket.RemainingFraction)
+				bestDiff = diff
+				found = true
+				continue
+			}
+			betterFrac := false
+			switch {
+			case bucket.RemainingFraction != nil && bestFrac != nil && *bucket.RemainingFraction+0.001 < *bestFrac:
+				betterFrac = true
+			case bucket.RemainingFraction != nil && bestFrac != nil && math.Abs(*bucket.RemainingFraction-*bestFrac) <= 0.001 && diff < bestDiff:
+				betterFrac = true
+			case bucket.RemainingFraction == nil && bestFrac == nil && diff < bestDiff:
+				betterFrac = true
+			}
+			if betterFrac {
+				bestID = bucket.BucketID
+				bestFrac = cloneFloatPtr(bucket.RemainingFraction)
+				bestDiff = diff
+			}
+		}
+	}
+	return bestID, bestFrac
+}
+
+// RecordQuotaExhausted marks model (and sibling models sharing its exhausted
+// quota bucket in the last passive snapshot) as durably exhausted for authID
+// until resetAt or until a newer quota snapshot reports usage rising above the
+// recovery threshold.
+func RecordQuotaExhausted(authID, model string, resetAt time.Time) {
+	authID = strings.TrimSpace(authID)
+	modelKey := strings.ToLower(strings.TrimSpace(model))
+	if authID == "" || modelKey == "" {
+		return
+	}
+	now := quotaNow().UTC()
+	quotaMu.Lock()
+	defer quotaMu.Unlock()
+
+	snap := entryLocked(authID).snapshot
+	var failedItem *ModelQuota
+	for i := range snap.Models.Items {
+		if strings.EqualFold(strings.TrimSpace(snap.Models.Items[i].Model), modelKey) {
+			cp := snap.Models.Items[i]
+			failedItem = &cp
+			break
+		}
+	}
+	if resetAt.IsZero() || !resetAt.After(now) {
+		if failedItem != nil {
+			if snapReset, ok := parseRFC3339Ptr(failedItem.ResetTime); ok && snapReset.After(now) && snapReset.Sub(now) <= exhaustedMaxHorizon {
+				if failedItem.RemainingFraction == nil || *failedItem.RemainingFraction <= exhaustedClearMinFraction {
+					resetAt = snapReset
+				}
+			}
+		}
+		if resetAt.IsZero() || !resetAt.After(now) {
+			return
+		}
+	}
+	resetAt = CeilTimeToSecond(resetAt)
+
+	bucketID, bucketFrac := matchingSummaryBucket(snap.Summary, resetAt, failedItem)
+	var observedFrac *float64
+	if failedItem != nil && failedItem.RemainingFraction != nil {
+		observedFrac = cloneFloatPtr(failedItem.RemainingFraction)
+	} else if bucketFrac != nil {
+		observedFrac = cloneFloatPtr(bucketFrac)
+	}
+
+	targetModels := []string{modelKey}
+	if failedItem != nil {
+		for _, item := range snap.Models.Items {
+			if sameQuotaBucket(*failedItem, item) {
+				if mk := strings.ToLower(strings.TrimSpace(item.Model)); mk != "" && !slices.Contains(targetModels, mk) {
+					targetModels = append(targetModels, mk)
+				}
+			}
+		}
+	} else {
+		for _, sibling := range effortSiblingModels(modelKey) {
+			if !slices.Contains(targetModels, sibling) {
+				targetModels = append(targetModels, sibling)
+			}
+		}
+	}
+
+	ex := exhaustedEntryLocked(authID)
+	for k, prev := range ex.models {
+		if !prev.ExhaustedUntil.After(now) {
+			delete(ex.models, k)
+		}
+	}
+	for _, mk := range targetModels {
+		rec := ExhaustedModelRecord{
+			Model:            mk,
+			BucketID:         bucketID,
+			ExhaustedUntil:   resetAt,
+			ObservedFraction: cloneFloatPtr(observedFrac),
+			RecordedAt:       now,
+		}
+		if prev, ok := ex.models[mk]; ok && prev.ExhaustedUntil.After(rec.ExhaustedUntil) {
+			rec.ExhaustedUntil = prev.ExhaustedUntil
+		}
+		ex.models[mk] = rec
+	}
+	kvstore.KVSetJSONBestEffort(context.Background(), exhaustedKVKey(authID), persistedExhaustedQuota{Models: ex.models}, 0)
+}
+
+func shouldClearExhausted(rec ExhaustedModelRecord, newFrac float64, newReset time.Time, hasNewReset bool) (clear bool, backfill bool) {
+	if rec.ObservedFraction != nil {
+		threshold := max(*rec.ObservedFraction+exhaustedClearDelta, exhaustedClearMinFraction)
+		return newFrac > threshold, false
+	}
+	if newFrac <= exhaustedClearMinFraction {
+		return false, true
+	}
+	if newFrac >= 0.95 || (hasNewReset && newReset.After(rec.ExhaustedUntil.Add(5*time.Minute))) {
+		return true, false
+	}
+	return false, true
+}
+
+func reconcileExhaustedQuotaLocked(authID, method string, snap QuotaSnapshot, now time.Time) []string {
+	ex := exhaustedEntryLocked(authID)
+	if len(ex.models) == 0 {
+		return nil
+	}
+	modelMap := make(map[string]ModelQuota, len(snap.Models.Items))
+	if method == MethodFetchAvailableModels || method == MethodFetchQuotaStatus {
+		for _, item := range snap.Models.Items {
+			if mk := strings.ToLower(strings.TrimSpace(item.Model)); mk != "" {
+				modelMap[mk] = item
+			}
+		}
+	}
+	bucketMap := make(map[string]QuotaBucket)
+	if method == MethodRetrieveUserQuotaSummary || method == MethodFetchQuotaStatus {
+		for _, group := range snap.Summary.Groups {
+			for _, bucket := range group.Buckets {
+				if id := strings.TrimSpace(bucket.BucketID); id != "" {
+					bucketMap[id] = bucket
+				}
+			}
+		}
+	}
+	changed := false
+	var cleared []string
+	for mk, rec := range ex.models {
+		if !rec.ExhaustedUntil.After(now) {
+			delete(ex.models, mk)
+			changed = true
+			continue
+		}
+		checked := false
+		if item, ok := modelMap[mk]; ok && item.RemainingFraction != nil {
+			checked = true
+			newReset, hasNewReset := parseRFC3339Ptr(item.ResetTime)
+			clear, backfill := shouldClearExhausted(rec, *item.RemainingFraction, newReset, hasNewReset)
+			if clear {
+				delete(ex.models, mk)
+				cleared = append(cleared, mk)
+				changed = true
+				continue
+			}
+			if backfill {
+				rec.ObservedFraction = cloneFloatPtr(item.RemainingFraction)
+				ex.models[mk] = rec
+				changed = true
+			}
+		}
+		if !checked && rec.BucketID != "" {
+			if bucket, ok := bucketMap[rec.BucketID]; ok && bucket.RemainingFraction != nil {
+				newReset, hasNewReset := parseRFC3339Ptr(bucket.ResetTime)
+				clear, backfill := shouldClearExhausted(rec, *bucket.RemainingFraction, newReset, hasNewReset)
+				if clear {
+					delete(ex.models, mk)
+					cleared = append(cleared, mk)
+					changed = true
+					continue
+				}
+				if backfill {
+					rec.ObservedFraction = cloneFloatPtr(bucket.RemainingFraction)
+					ex.models[mk] = rec
+					changed = true
+				}
+			}
+		}
+	}
+	if changed {
+		kvstore.KVSetJSONBestEffort(context.Background(), exhaustedKVKey(authID), persistedExhaustedQuota{Models: ex.models}, 0)
+	}
+	slices.Sort(cleared)
+	return cleared
+}
+
+// ClearModelQuotaExhausted clears an active durable exhaustion record for
+// (authID, model) after a generate call for that model succeeds.
+func ClearModelQuotaExhausted(authID, model string) {
+	authID = strings.TrimSpace(authID)
+	modelKey := strings.ToLower(strings.TrimSpace(model))
+	if authID == "" || modelKey == "" {
+		return
+	}
+	quotaMu.Lock()
+	defer quotaMu.Unlock()
+	ex := exhaustedEntryLocked(authID)
+	if _, ok := ex.models[modelKey]; !ok {
+		return
+	}
+	delete(ex.models, modelKey)
+	kvstore.KVSetJSONBestEffort(context.Background(), exhaustedKVKey(authID), persistedExhaustedQuota{Models: ex.models}, 0)
+}
+
+// ClearAuthQuotaExhausted drops all durable exhaustion records for authID,
+// for example when an operator resets quota on the credential.
+func ClearAuthQuotaExhausted(authID string) {
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return
+	}
+	quotaMu.Lock()
+	ex := exhaustedEntryLocked(authID)
+	if len(ex.models) == 0 {
+		quotaMu.Unlock()
+		return
+	}
+	ex.models = map[string]ExhaustedModelRecord{}
+	quotaMu.Unlock()
+	kvstore.KVDelBestEffort(context.Background(), exhaustedKVKey(authID))
+}
+
+// ModelQuotaExhaustedUntil reports whether (authID, model) is currently marked
+// exhausted (either from a prior 429 QUOTA_EXHAUSTED on that model/bucket or
+// from an explicit zero remaining_fraction with a future reset_time in the
+// passive quota snapshot).
+func ModelQuotaExhaustedUntil(authID, model string, now time.Time) (time.Time, bool) {
+	authID = strings.TrimSpace(authID)
+	modelKey := strings.ToLower(strings.TrimSpace(model))
+	if authID == "" || modelKey == "" {
+		return time.Time{}, false
+	}
+	if now.IsZero() {
+		now = quotaNow().UTC()
+	}
+	quotaMu.Lock()
+	defer quotaMu.Unlock()
+
+	ex := exhaustedEntryLocked(authID)
+	if rec, ok := ex.models[modelKey]; ok && rec.ExhaustedUntil.After(now) {
+		return rec.ExhaustedUntil, true
+	}
+	snap := entryLocked(authID).snapshot
+	for _, item := range snap.Models.Items {
+		if !strings.EqualFold(strings.TrimSpace(item.Model), modelKey) {
+			continue
+		}
+		if item.RemainingFraction != nil && *item.RemainingFraction <= 0 {
+			if resetAt, ok := parseRFC3339Ptr(item.ResetTime); ok && resetAt.After(now) {
+				return resetAt, true
+			}
+		}
+		break
+	}
+	return time.Time{}, false
+}
+
+// HasActiveQuotaExhaustion reports whether authID currently has any active
+// durable quota exhaustion record or an explicit zero-remaining quota bucket
+// with a future reset time. Used to avoid binding brand-new control-plane
+// sessions (model == "") to accounts that already exhausted a quota bucket.
+func HasActiveQuotaExhaustion(authID string, now time.Time) bool {
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return false
+	}
+	if now.IsZero() {
+		now = quotaNow().UTC()
+	}
+	quotaMu.Lock()
+	defer quotaMu.Unlock()
+
+	ex := exhaustedEntryLocked(authID)
+	for _, rec := range ex.models {
+		if rec.ExhaustedUntil.After(now) {
+			return true
+		}
+	}
+	snap := entryLocked(authID).snapshot
+	for _, item := range snap.Models.Items {
+		if item.RemainingFraction != nil && *item.RemainingFraction <= 0 {
+			if resetAt, ok := parseRFC3339Ptr(item.ResetTime); ok && resetAt.After(now) {
+				return true
+			}
+		}
+	}
+	for _, group := range snap.Summary.Groups {
+		for _, bucket := range group.Buckets {
+			if bucket.RemainingFraction != nil && *bucket.RemainingFraction <= 0 {
+				if resetAt, ok := parseRFC3339Ptr(bucket.ResetTime); ok && resetAt.After(now) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// EffectiveQuota returns Quota(authID) with actively exhausted models and
+// summary buckets clamped to remaining_fraction 0 so callers (such as the
+// management quota view) do not display a misleading 1% when requests on that
+// bucket already failed with QUOTA_EXHAUSTED.
+func EffectiveQuota(authID string, now time.Time) QuotaSnapshot {
+	authID = strings.TrimSpace(authID)
+	if now.IsZero() {
+		now = quotaNow().UTC()
+	}
+	quotaMu.Lock()
+	snap := entryLocked(authID).snapshot.clone().normalized()
+	ex := exhaustedEntryLocked(authID)
+	exhaustedModels := map[string]time.Time{}
+	exhaustedBuckets := map[string]time.Time{}
+	for mk, rec := range ex.models {
+		if !rec.ExhaustedUntil.After(now) {
+			continue
+		}
+		exhaustedModels[mk] = rec.ExhaustedUntil
+		if rec.BucketID != "" {
+			if prev, ok := exhaustedBuckets[rec.BucketID]; !ok || rec.ExhaustedUntil.After(prev) {
+				exhaustedBuckets[rec.BucketID] = rec.ExhaustedUntil
+			}
+		}
+	}
+	quotaMu.Unlock()
+
+	if len(exhaustedModels) == 0 && len(exhaustedBuckets) == 0 {
+		return snap
+	}
+	for i := range snap.Models.Items {
+		mk := strings.ToLower(strings.TrimSpace(snap.Models.Items[i].Model))
+		if until, ok := exhaustedModels[mk]; ok {
+			zero := 0.0
+			snap.Models.Items[i].RemainingFraction = &zero
+			if snap.Models.Items[i].ResetTime == nil {
+				s := until.UTC().Format(time.RFC3339)
+				snap.Models.Items[i].ResetTime = &s
+			}
+		}
+	}
+	for g := range snap.Summary.Groups {
+		for b := range snap.Summary.Groups[g].Buckets {
+			id := strings.TrimSpace(snap.Summary.Groups[g].Buckets[b].BucketID)
+			if until, ok := exhaustedBuckets[id]; ok {
+				zero := 0.0
+				snap.Summary.Groups[g].Buckets[b].RemainingFraction = &zero
+				if snap.Summary.Groups[g].Buckets[b].ResetTime == nil {
+					s := until.UTC().Format(time.RFC3339)
+					snap.Summary.Groups[g].Buckets[b].ResetTime = &s
+				}
+			}
+		}
+	}
+	return snap
 }
