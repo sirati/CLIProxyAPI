@@ -1,6 +1,7 @@
 package antigravityrelay
 
 import (
+	"context"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -412,20 +413,102 @@ func TestGenerateBindingSeparatesControlPlaneAndSurvivesRestart(t *testing.T) {
 		t.Fatal("control-plane session binding must not count as a generate binding")
 	}
 
-	RecordGenerateBinding("header:agy-relay:s:inst1", body, "ag-1")
-	if !HasGenerateBinding("header:agy-relay:s:inst1", body, "ag-1") {
-		t.Fatal("expected generate binding to match ag-1")
+	t1 := time.Date(2026, 12, 9, 5, 0, 0, 0, time.UTC)
+	RecordGenerateBinding("header:agy-relay:s:inst1", body, "ag-1", t1)
+	if gotAt, ok := LookupGenerateBinding("header:agy-relay:s:inst1", body, "ag-1"); !ok || !gotAt.Equal(t1) {
+		t.Fatalf("LookupGenerateBinding = (%v, %v), want (%v, true)", gotAt, ok, t1)
 	}
+	t2 := t1.Add(45 * time.Second)
+	RecordGenerateBinding("header:agy-relay:s:inst1", body, "ag-1", t2)
 	ResetIsolationForTest()
-	if !HasGenerateBinding("header:agy-relay:s:inst1", body, "ag-1") {
-		t.Fatal("expected generate binding to reload from KV after restart")
+	if gotAt, ok := LookupGenerateBinding("header:agy-relay:s:inst1", body, "ag-1"); !ok || !gotAt.Equal(t2) {
+		t.Fatalf("after restart LookupGenerateBinding = (%v, %v), want (%v, true)", gotAt, ok, t2)
 	}
 
-	RecordGenerateBinding("header:agy-relay:s:inst1", body, "ag-2")
+	// EnsureSwitchoverGate with an anchor older than cooldown returns an elapsed
+	// deadline without persisting a gate.
+	nowAfterIdle := t2.Add(10 * time.Minute)
+	if ready := EnsureSwitchoverGate("header:agy-relay:s:inst1", body, "ag-1", nowAfterIdle, t2, 5*time.Minute); ready.After(nowAfterIdle) {
+		t.Fatalf("idle anchor readyAt = %v, want <= %v", ready, nowAfterIdle)
+	}
+	if _, exists := LookupSwitchoverGate("header:agy-relay:s:inst1", body, "ag-1"); exists {
+		t.Fatal("expected no persisted switchover gate when anchor+cooldown already elapsed")
+	}
+
+	// Legacy KV records (written before last_generate_unix existed) still match with zero timestamp.
+	legacyKey := "session_key:header:agy-relay:s:legacy"
+	kvstore.KVSetJSONBestEffort(context.Background(), generateBindingKVPrefix+kvstore.HashKeyPart(legacyKey), persistedStringValue{Value: "ag-legacy"}, relayIsolationTTL)
+	if gotAt, ok := LookupGenerateBinding("header:agy-relay:s:legacy", nil, "ag-legacy"); !ok || !gotAt.IsZero() {
+		t.Fatalf("legacy LookupGenerateBinding = (%v, %v), want (zero, true)", gotAt, ok)
+	}
+
+	RecordGenerateBinding("header:agy-relay:s:inst1", body, "ag-2", nowAfterIdle)
 	if HasGenerateBinding("header:agy-relay:s:inst1", body, "ag-1") {
 		t.Fatal("expected generate binding for ag-1 to be replaced by ag-2")
 	}
-	if !HasGenerateBinding("header:agy-relay:s:inst1", body, "ag-2") {
-		t.Fatal("expected generate binding to match ag-2 after switch")
+	if gotAt, ok := LookupGenerateBinding("header:agy-relay:s:inst1", body, "ag-2"); !ok || !gotAt.Equal(nowAfterIdle) {
+		t.Fatalf("after switch LookupGenerateBinding = (%v, %v), want (%v, true)", gotAt, ok, nowAfterIdle)
+	}
+}
+
+func TestStaleSummaryBucketClampedToZeroOnExhaustion(t *testing.T) {
+	if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+		t.Fatal(errShutdown)
+	}
+	if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "relay-stale-summary.db")); errConfigure != nil {
+		t.Fatal(errConfigure)
+	}
+	t.Cleanup(func() {
+		if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+			t.Error(errShutdown)
+		}
+	})
+	ResetQuotaForTest()
+	t.Cleanup(ResetQuotaForTest)
+
+	base := time.Date(2026, 12, 8, 19, 54, 27, 0, time.UTC)
+	now := base
+	t.Cleanup(SetQuotaClockForTest(func() time.Time { return now }))
+
+	weeklyReset := time.Date(2026, 12, 13, 7, 1, 3, 0, time.UTC)
+	summaryBody := `{"groups":[{"displayName":"Gemini Models","buckets":[` +
+		`{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.06338126,"resetTime":"` + weeklyReset.Format(time.RFC3339) + `"},` +
+		`{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.75,"resetTime":"` + base.Add(time.Hour).Format(time.RFC3339) + `"}` +
+		`]}]}`
+	CaptureResponse("ag-stale", MethodRetrieveUserQuotaSummary, []byte(summaryBody))
+
+	// 9 hours later, models snapshot shows 0.13% and upstream returns 429 resetting 1s later.
+	now = time.Date(2026, 12, 9, 5, 2, 23, 0, time.UTC)
+	modelsBody := `{"models":{"gemini-4-neon-high":{"quotaInfo":{"remainingFraction":0.00128,"resetTime":"` + weeklyReset.Format(time.RFC3339) + `"}}}}`
+	CaptureResponse("ag-stale", MethodFetchAvailableModels, []byte(modelsBody))
+	RecordQuotaExhausted("ag-stale", "gemini-4-neon-high", weeklyReset.Add(time.Second))
+
+	if recAt, ok := ModelQuotaExhaustedRecordedAt("ag-stale", "gemini-4-neon-high", now); !ok || !recAt.Equal(now) {
+		t.Fatalf("ModelQuotaExhaustedRecordedAt = (%v, %v), want (%v, true)", recAt, ok, now)
+	}
+
+	eff := EffectiveQuota("ag-stale", now)
+	for _, b := range eff.Summary.Groups[0].Buckets {
+		if b.BucketID == "gemini-weekly" && (b.RemainingFraction == nil || *b.RemainingFraction != 0) {
+			t.Fatalf("stale gemini-weekly effective fraction = %v, want 0", b.RemainingFraction)
+		}
+		if b.BucketID == "gemini-5h" && (b.RemainingFraction == nil || *b.RemainingFraction != 0.75) {
+			t.Fatalf("gemini-5h effective fraction = %v, want 0.75", b.RemainingFraction)
+		}
+	}
+
+	// Simulate a legacy persisted exhaustion record without bucket_id (written before this fix).
+	quotaMu.Lock()
+	ex := exhaustedEntryLocked("ag-stale")
+	rec := ex.models["gemini-4-neon-high"]
+	rec.BucketID = ""
+	ex.models["gemini-4-neon-high"] = rec
+	quotaMu.Unlock()
+
+	effLegacy := EffectiveQuota("ag-stale", now)
+	for _, b := range effLegacy.Summary.Groups[0].Buckets {
+		if b.BucketID == "gemini-weekly" && (b.RemainingFraction == nil || *b.RemainingFraction != 0) {
+			t.Fatalf("legacy bucket_id-empty gemini-weekly effective fraction = %v, want 0", b.RemainingFraction)
+		}
 	}
 }
