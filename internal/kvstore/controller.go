@@ -4,20 +4,37 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	log "github.com/sirupsen/logrus"
+	"go.etcd.io/bbolt"
 )
 
 var (
-	controllerMu      sync.RWMutex
-	homeProvider      func() (KVClient, bool, error)
-	localEnabled      bool
-	localStore        *BoltStore
-	localPath         string
-	localConfig       boltStoreConfig
-	localOpts         []BoltStoreOption
-	localErr          error
-	openBoltStoreFunc = OpenBoltStore
+	controllerMu sync.RWMutex
+	homeProvider func() (KVClient, bool, error)
+	localEnabled bool
+	localStore   *BoltStore
+	localPath    string
+	localConfig  boltStoreConfig
+	localOpts    []BoltStoreOption
+	localErr     error
+	// localWaiting is set while another process holds the database file,
+	// usually the one this process took over from. Callers get in-memory
+	// storage until a background retry opens the file.
+	localWaiting bool
+	// localGen ends a background retry once the store is reconfigured.
+	localGen          uint64
+	openBoltStoreFunc = func(path string, opts ...BoltStoreOption) (*BoltStore, error) {
+		return openBoltStore(path, localOpenTimeout, opts...)
+	}
+)
+
+// Opening waits briefly for the file lock. A lock held longer, for example by
+// a predecessor that is still draining, is retried in the background.
+var (
+	localOpenTimeout  = 200 * time.Millisecond
+	localRetryTimeout = time.Second
 )
 
 // RegisterHomeProvider installs the Home KV lookup and returns the previous one.
@@ -51,13 +68,15 @@ func ConfigureLocal(enabled bool, rawPath string, opts ...BoltStoreOption) error
 			localConfig = boltStoreConfig{}
 			localOpts = nil
 		}
+		localGen++
+		localWaiting = false
 		localEnabled = true
 		localErr = errResolve
 		log.Errorf("local kv store resolve path failed: %v", errResolve)
 		return errResolve
 	}
 
-	if localStore != nil && localPath == resolvedPath && localConfig == desiredConfig && localErr == nil {
+	if (localStore != nil || localWaiting) && localPath == resolvedPath && localConfig == desiredConfig && localErr == nil {
 		localEnabled = true
 		return nil
 	}
@@ -75,8 +94,22 @@ func ConfigureLocal(enabled bool, rawPath string, opts ...BoltStoreOption) error
 		localConfig = boltStoreConfig{}
 		localOpts = nil
 	}
+	localGen++
+	localWaiting = false
 
 	store, errOpen := openBoltStoreFunc(resolvedPath, opts...)
+	if errors.Is(errOpen, bbolt.ErrTimeout) {
+		copiedOpts := append([]BoltStoreOption(nil), opts...)
+		localEnabled = true
+		localErr = nil
+		localPath = resolvedPath
+		localConfig = desiredConfig
+		localOpts = copiedOpts
+		localWaiting = true
+		log.Warnf("local kv store %s is locked by another process; using in-memory storage until it is released", resolvedPath)
+		go retryLocal(localGen, resolvedPath, localRetryTimeout, copiedOpts)
+		return nil
+	}
 	if errOpen != nil {
 		if samePathReconfigure {
 			restored, errRestore := openBoltStoreFunc(resolvedPath, prevOpts...)
@@ -128,7 +161,40 @@ func shutdownLocalLocked() error {
 	localConfig = boltStoreConfig{}
 	localOpts = nil
 	localErr = nil
+	localWaiting = false
+	localGen++
 	return errClose
+}
+
+// retryLocal opens a database file held by another process as soon as that
+// process releases it, unless the store was reconfigured in the meantime.
+func retryLocal(gen uint64, path string, lockTimeout time.Duration, opts []BoltStoreOption) {
+	for {
+		store, errOpen := openBoltStore(path, lockTimeout, opts...)
+		controllerMu.Lock()
+		if gen != localGen || !localWaiting {
+			controllerMu.Unlock()
+			if store != nil {
+				if errClose := store.Close(); errClose != nil {
+					log.Errorf("local kv store close failed: %v", errClose)
+				}
+			}
+			return
+		}
+		switch {
+		case errOpen == nil:
+			localStore, localWaiting = store, false
+			controllerMu.Unlock()
+			log.Infof("local kv store %s opened after the other process released it", path)
+			return
+		case !errors.Is(errOpen, bbolt.ErrTimeout):
+			localErr, localWaiting = errOpen, false
+			controllerMu.Unlock()
+			log.Errorf("local kv store open failed (path=%s): %v", path, errOpen)
+			return
+		}
+		controllerMu.Unlock()
+	}
 }
 
 // CurrentKVClient returns the active KVClient using the three-tier routing order:
@@ -143,7 +209,7 @@ func CurrentKVClient() (KVClient, bool, error) {
 	controllerMu.RLock()
 	defer controllerMu.RUnlock()
 
-	if !localEnabled {
+	if !localEnabled || localWaiting {
 		return nil, false, nil
 	}
 	if localErr != nil {
