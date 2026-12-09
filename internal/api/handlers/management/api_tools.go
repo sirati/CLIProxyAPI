@@ -12,6 +12,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -135,6 +136,12 @@ func (h *Handler) APICall(c *gin.Context) {
 
 	authIndex := firstNonEmptyString(body.AuthIndexSnake, body.AuthIndexCamel, body.AuthIndexPascal)
 	auth := h.authByIndex(authIndex)
+	// While the Antigravity relay is on, only the official Antigravity CLI
+	// calls Cloud Code with Antigravity credentials.
+	if auth != nil && antigravityrelay.Enabled() && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Antigravity credentials are reserved for the official Antigravity client while the Antigravity relay is enabled; see GET /v8/management/antigravity/quota for its quota."})
+		return
+	}
 
 	reqHeaders := body.Header
 	if reqHeaders == nil {
