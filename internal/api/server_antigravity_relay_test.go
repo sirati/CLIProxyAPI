@@ -1729,3 +1729,148 @@ func TestAntigravityRelaySwitchoverCooldownSkipsIdleSessionsAndUsesRemainingGap(
 		t.Fatalf("canary at t=15m = %d %s, want 200 from token-2", r.StatusCode, b)
 	}
 }
+
+func TestAntigravityRelayGenericNotFoundDoesNotCoolDownOrRotate(t *testing.T) {
+	const generic404 = `{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}`
+	var mu sync.Mutex
+	failOnce := false
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		if strings.HasSuffix(call.Path, ":streamGenerateContent") {
+			mu.Lock()
+			shouldFail := failOnce
+			if shouldFail {
+				failOnce = false
+			}
+			mu.Unlock()
+			if shouldFail {
+				w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, generic404)
+				return
+			}
+		}
+		answerOK(w, call)
+	})
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{
+		credentials: []*auth.Auth{
+			withPriority(relayCredential("ag-1", "one@example.com", "token-1"), "10"),
+			relayCredential("ag-2", "two@example.com", "token-2"),
+		},
+	})
+
+	req := relayRequest{
+		path: "/agy/notfound-session/v1internal:streamGenerateContent?alt=sse",
+		body: `{"model":"gemini-4-neon-high","request":{"labels":{"cascade_id":"notfound-1"}}}`,
+	}
+	if r, b := rt.agy(t, req); r.StatusCode != http.StatusOK {
+		t.Fatalf("initial call = %d %s, want 200", r.StatusCode, b)
+	}
+	if got := upstream.snapshot(); len(got) != 1 || got[0].Token != "token-1" {
+		t.Fatalf("initial upstream calls = %+v, want single call on token-1", got)
+	}
+
+	// Upstream returns a generic Cloud Code 404 on ag-1. Relay must pass the 404
+	// through without failing over to ag-2 or imposing a 12h cooldown on ag-1.
+	mu.Lock()
+	failOnce = true
+	mu.Unlock()
+	if r, b := rt.agy(t, req); r.StatusCode != http.StatusNotFound || !strings.Contains(b, "Requested entity was not found.") {
+		t.Fatalf("generic 404 call = %d %s, want upstream 404 passthrough", r.StatusCode, b)
+	}
+
+	// agy's immediate retry must still land on healthy ag-1 and succeed.
+	if r, b := rt.agy(t, req); r.StatusCode != http.StatusOK {
+		t.Fatalf("retry after generic 404 = %d %s, want 200", r.StatusCode, b)
+	}
+	calls := upstream.snapshot()
+	if len(calls) != 3 {
+		t.Fatalf("upstream call count = %d, want 3", len(calls))
+	}
+	for _, call := range calls {
+		if call.Token != "token-1" {
+			t.Fatalf("generic 404 rotated session to %q, want every call to stay on token-1", call.Token)
+		}
+	}
+}
+
+func TestAntigravityRelaySiblingModelExhaustionRebindsSessionAffinity(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	weeklyReset := now.Add(72 * time.Hour)
+	exhausted429 := fmt.Sprintf(`{"error":{"code":429,"message":"You have exhausted your capacity on this model. Your quota will reset after 72h0m0s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","domain":"cloudcode-pa.googleapis.com","metadata":{"model":"gemini-4-neon-high","quotaResetDelay":"259200s","quotaResetTimeStamp":%q}},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"259200s"}]}}`, weeklyReset.Format(time.RFC3339))
+
+	var mu sync.Mutex
+	exhaustToken1 := false
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		if strings.HasSuffix(call.Path, ":streamGenerateContent") && call.Token == "token-1" {
+			mu.Lock()
+			ex := exhaustToken1
+			mu.Unlock()
+			if ex {
+				answer429For(exhausted429, "token-1")(w, call)
+				return
+			}
+		}
+		answerOK(w, call)
+	})
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{
+		credentials: []*auth.Auth{
+			withPriority(relayCredential("ag-1", "one@example.com", "token-1"), "10"),
+			relayCredential("ag-2", "two@example.com", "token-2"),
+		},
+		configure: func(cfg *proxyconfig.Config) {
+			cfg.Routing.SessionAffinity = true
+			cfg.Routing.SessionAffinityRebindOn = "quota"
+		},
+	})
+
+	// Bind session to ag-1 on gemini-4-neon-high.
+	if r, b := rt.agy(t, relayRequest{
+		path: "/agy/sibling-rebind/v1internal:streamGenerateContent?alt=sse",
+		body: `{"model":"gemini-4-neon-high","request":{"labels":{"cascade_id":"sibling-1"}}}`,
+	}); r.StatusCode != http.StatusOK {
+		t.Fatalf("bind call = %d %s, want 200", r.StatusCode, b)
+	}
+	if got := upstream.snapshot(); len(got) != 1 || got[0].Token != "token-1" {
+		t.Fatalf("bind call tokens = %+v, want token-1", got)
+	}
+
+	// Exhaust ag-1 via a separate session on gemini-4-neon-high so ag-1's
+	// ModelStates only records gemini-4-neon-high while the durable relay bucket
+	// marks sibling gemini-4-neon-xhigh exhausted too.
+	mu.Lock()
+	exhaustToken1 = true
+	mu.Unlock()
+	if r, b := rt.agy(t, relayRequest{
+		path: "/agy/other-session/v1internal:streamGenerateContent?alt=sse",
+		body: `{"model":"gemini-4-neon-high","request":{"labels":{"cascade_id":"sibling-other"}}}`,
+	}); r.StatusCode != http.StatusOK {
+		t.Fatalf("exhaust trigger = %d %s, want failover 200", r.StatusCode, b)
+	}
+
+	// Original session now sends a sibling model (gemini-4-neon-xhigh). It must
+	// fail over AND rebind its session affinity to ag-2 so subsequent
+	// control-plane calls (model == "") also go to ag-2 instead of staying stuck
+	// on exhausted ag-1.
+	beforeSibling := len(upstream.snapshot())
+	if r, b := rt.agy(t, relayRequest{
+		path: "/agy/sibling-rebind/v1internal:streamGenerateContent?alt=sse",
+		body: `{"model":"gemini-4-neon-xhigh","request":{"labels":{"cascade_id":"sibling-1"}}}`,
+	}); r.StatusCode != http.StatusOK {
+		t.Fatalf("sibling failover = %d %s, want 200", r.StatusCode, b)
+	}
+	if got := upstream.snapshot()[beforeSibling:]; len(got) != 1 || got[0].Token != "token-2" {
+		t.Fatalf("sibling failover tokens = %+v, want direct failover to token-2", got)
+	}
+
+	beforeControl := len(upstream.snapshot())
+	if r, b := rt.agy(t, relayRequest{
+		method: http.MethodGet,
+		path:   "/agy/sibling-rebind/v1alpha:fetchConfig",
+	}); r.StatusCode != http.StatusOK {
+		t.Fatalf("post-rebind fetchConfig = %d %s, want 200", r.StatusCode, b)
+	}
+	calls := upstream.snapshot()[beforeControl:]
+	if len(calls) != 1 || calls[0].Token != "token-2" {
+		t.Fatalf("post-rebind fetchConfig tokens = %+v, want single call on rebound token-2", calls)
+	}
+}

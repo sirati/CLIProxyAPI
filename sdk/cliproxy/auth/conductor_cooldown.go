@@ -716,6 +716,9 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 	if auth == nil || strings.TrimSpace(record.AuthID) != auth.ID || !record.NextRetryAfter.After(now) || auth.Disabled || auth.Status == StatusDisabled || (disableCooling && !isForceCooldownRecordAt(record, now)) || hasUnauthorizedAuthFailure(auth) {
 		return false
 	}
+	if isStaleAntigravityGenericNotFoundCooldownRecord(auth, record, now) {
+		return false
+	}
 	updatedAt := record.UpdatedAt
 	if updatedAt.IsZero() {
 		updatedAt = now
@@ -5570,6 +5573,25 @@ func isRequestScopedNotFoundResultError(err *Error) bool {
 		return false
 	}
 	return clienterror.IsItemNotPersisted(err.Message)
+}
+
+func isStaleAntigravityGenericNotFoundCooldownRecord(auth *Auth, record CooldownStateRecord, now time.Time) bool {
+	if auth == nil || record.LastError == nil || record.LastError.Code == ErrorCodeForceCooldown {
+		return false
+	}
+	if !isAntigravityProvider(executorKeyFromAuth(auth)) && !isAntigravityProvider(record.Provider) {
+		return false
+	}
+	if isForceCooldownRecordAt(record, now) || record.IndependentState != nil || record.CredentialQuotaPropagated {
+		return false
+	}
+	if record.Quota.Exceeded && (record.Quota.NextRecoverAt.IsZero() || record.Quota.NextRecoverAt.After(now)) {
+		return false
+	}
+	if record.CredentialRetryAfter.After(now) || record.NonAuthCredentialRetryAfter.After(now) || record.QuotaForceCooldownUntil.After(now) {
+		return false
+	}
+	return antigravity.IsGenericNotFoundError(statusCodeFromResult(record.LastError), []byte(record.LastError.Message))
 }
 
 func isRequestScopedResultError(err *Error) bool {
