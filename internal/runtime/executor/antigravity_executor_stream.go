@@ -141,6 +141,19 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	aicodeFallbackUsed := false
 	translated = canonicalTranslated
 	reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
+	// One admission covers the micro-retries and continuation legs below.
+	releaseRisk, errRisk := e.admitAntigravityRiskAttempt(ctx, auth, requestPayload, opts.Headers, reporter)
+	if errRisk != nil {
+		err = errRisk
+		return nil, err
+	}
+	// The stream goroutine takes over the in-flight slot once it starts.
+	riskReleaseOwnedByStream := false
+	defer func() {
+		if !riskReleaseOwnedByStream {
+			releaseRisk()
+		}
+	}()
 	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "generate_stream")
 	sleepFn := antigravityTPURetrySleep
 	var httpResp *http.Response
@@ -331,8 +344,10 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	headersReady := make(chan http.Header, 1)
 	stopDeliverySupport := usage.SupportStreamDelivery(ctx)
 	handedOff = true
+	riskReleaseOwnedByStream = true
 	go func(initialResp *http.Response, initialAttempt int) {
 		defer releaseTurn()
+		defer releaseRisk()
 		resp := initialResp
 		attempt := initialAttempt
 		activeHeaders := initialResp.Header.Clone()
