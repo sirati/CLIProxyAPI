@@ -336,6 +336,8 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 		m.scheduler.upsertAuth(schedulerSnapshot)
 	}
 	m.structuralEpoch.Add(1)
+	m.resetOutageGatesForAuth(auth.ID, true)
+	m.codexThrottle().clearAuth(auth.ID)
 	m.queueRefreshReschedule(auth.ID)
 	m.hook.OnAuthRegistered(ctx, auth.Clone())
 	if cooldownStateChanged {
@@ -928,12 +930,18 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		authClone.Status == StatusDisabled ||
 		(authWeight(existingBeforeSave) > 0 && authWeight(authClone) <= 0) ||
 		executorKeyFromAuth(existingBeforeSave) != executorKeyFromAuth(authClone)
+	shouldResetOutageGates := (existingBeforeSave.Disabled || existingBeforeSave.Status == StatusDisabled) != (authClone.Disabled || authClone.Status == StatusDisabled) ||
+		(mode == updateModeReplace && credChanged)
 	forgetEpoch := authClone.RegistrationEpoch
 	forgetGen := authClone.Generation
 	m.mu.Unlock()
 	_ = schedulerSnapshot
 	if shouldForgetWeighted {
 		m.forgetWeightedAuthUpTo(authClone.ID, forgetEpoch, forgetGen)
+	}
+	if shouldResetOutageGates {
+		m.resetOutageGatesForAuth(authClone.ID, true)
+		m.codexThrottle().clearAuth(authClone.ID)
 	}
 	return auth.Clone(), true, baseSuperseded, cooldownStateChanged, nil
 }
@@ -1176,6 +1184,8 @@ func (m *Manager) RemoveIf(ctx context.Context, id string, predicate func(*Auth)
 		m.scheduler.RecordRemovalTombstone(id, tombstoneEpoch)
 	}
 	m.structuralEpoch.Add(1)
+	m.resetOutageGatesForAuth(id, true)
+	m.codexThrottle().clearAuth(id)
 	m.queueRefreshUnschedule(id)
 	m.invalidateSessionAffinity(id)
 

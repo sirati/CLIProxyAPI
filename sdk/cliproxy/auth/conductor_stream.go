@@ -12,6 +12,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
@@ -1160,7 +1161,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		}
 		durationStream := time.Since(startStream)
 		if errStream != nil {
-			if isHomeExecutorPluginUnavailableError(errStream) {
+			if isHomeExecutorPluginUnavailableError(errStream) || errors.Is(errStream, handoff.ErrFrozen) || isOutageDeferredError(errStream) {
 				abandonAttempt(streamResult)
 				return nil, errStream
 			}
@@ -1197,6 +1198,10 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 					}
 					durationRetry := time.Since(startRetry)
 					if errStream != nil {
+						if errors.Is(errStream, handoff.ErrFrozen) || isOutageDeferredError(errStream) {
+							abandonAttempt(streamResult)
+							return nil, errStream
+						}
 						if errCtx := execCtx.Err(); errCtx != nil {
 							abandonCanceledAttempt(streamResult, errStream)
 							return nil, errCtx
@@ -1274,7 +1279,13 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		buffered, closed, bootstrapErr := readStreamBootstrap(attemptCtx, streamResult.Chunks)
 		syncActiveAuth()
 		bootstrapErr = markUpstreamExecutionAttemptFromContext(attemptCtx, bootstrapErr)
-		if errCtx := execCtx.Err(); errCtx != nil {
+		// Only treat execCtx cancellation as a pre-stream abort when bootstrap did
+		// not already deliver a payload chunk. On Home websocket streams, a terminal
+		// error frame arriving immediately after the first event can end the Home
+		// selection (canceling execCtx while the caller context is still live);
+		// returning errCtx here would discard the started stream and trigger a
+		// duplicate upstream dispatch.
+		if errCtx := execCtx.Err(); errCtx != nil && (bootstrapErr != nil || closed || len(buffered) == 0) {
 			abandonCanceledAttempt(streamResult, bootstrapErr)
 			return nil, errCtx
 		}
@@ -1307,6 +1318,10 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 					retryStream, retryErr = validateStreamResult(retryStream, retryErr)
 					retryErr = markUpstreamExecutionAttemptFromContext(attemptCtx, retryErr)
 					if retryErr != nil {
+						if errors.Is(retryErr, handoff.ErrFrozen) || isOutageDeferredError(retryErr) {
+							abandonAttempt(retryStream)
+							return nil, retryErr
+						}
 						if errCtx := execCtx.Err(); errCtx != nil {
 							abandonCanceledAttempt(retryStream, retryErr)
 							return nil, errCtx
@@ -1320,7 +1335,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 						buffered, closed, bootstrapErr = readStreamBootstrap(attemptCtx, streamResult.Chunks)
 						syncActiveAuth()
 						bootstrapErr = markUpstreamExecutionAttemptFromContext(attemptCtx, bootstrapErr)
-						if errCtx := execCtx.Err(); errCtx != nil {
+						if errCtx := execCtx.Err(); errCtx != nil && (bootstrapErr != nil || closed || len(buffered) == 0) {
 							abandonCanceledAttempt(streamResult, bootstrapErr)
 							return nil, errCtx
 						}
