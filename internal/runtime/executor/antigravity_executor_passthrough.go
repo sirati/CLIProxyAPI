@@ -11,6 +11,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/riskguard"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -308,6 +309,7 @@ func (e *AntigravityExecutor) sendPassthrough(ctx context.Context, call *antigra
 		if errReq != nil {
 			return nil, errReq
 		}
+		cliproxyauth.RecordAntigravityBusinessExecutionAttempt(ctx, antigravityAuthID(call.auth))
 		httpResp, errDo := traced.Do(httpReq)
 		if errDo != nil {
 			return nil, errDo
@@ -371,6 +373,16 @@ func (e *AntigravityExecutor) sendPassthrough(ctx context.Context, call *antigra
 				se.requestScoped = true
 				se.retryAfter = nil
 			}
+		}
+		if antigravity.IsGenericNotFoundError(httpResp.StatusCode, decoded) {
+			// Google Cloud Code sporadically returns a generic 404
+			// ("Requested entity was not found.") on valid, active models (even
+			// mid-session), and the official agy CLI retries it immediately.
+			// Keep it request-scoped so it never imposes a 12-hour model
+			// cooldown or rotates the session off a healthy account.
+			se.requestScoped = true
+			se.requestStop = true
+			se.retryAfter = nil
 		}
 		return nil, antigravityPassthroughError{statusErr: se, status: httpResp.StatusCode, header: httpResp.Header.Clone(), body: raw}
 	}

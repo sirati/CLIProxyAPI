@@ -1658,6 +1658,11 @@ func isAuthBlockedByQuotaOrAuthForModelForRequest(ctx context.Context, auth *Aut
 			return true
 		}
 	}
+	if model != "" {
+		if _, exhausted := antigravityModelQuotaExhaustedUntil(auth, model, now); exhausted {
+			return true
+		}
+	}
 	if model != "" && len(auth.ModelStates) > 0 {
 		modelKey := canonicalModelLookupKey(model)
 		for stateModel, state := range auth.ModelStates {
