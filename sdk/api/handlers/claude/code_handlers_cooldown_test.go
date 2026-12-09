@@ -217,19 +217,16 @@ func TestClaudeCooldownMessagesRoute(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			router.ServeHTTP(recorder, request)
 
-			if recorder.Code != http.StatusTooManyRequests {
-				t.Fatalf("status = %d, want 429; body=%s", recorder.Code, recorder.Body.String())
+			if recorder.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, want 503; body=%s", recorder.Code, recorder.Body.String())
 			}
 			seconds, errSeconds := strconv.ParseInt(recorder.Header().Get("Retry-After"), 10, 64)
 			if errSeconds != nil || seconds <= 0 {
 				t.Fatalf("Retry-After = %q, want positive seconds", recorder.Header().Get("Retry-After"))
 			}
 			message := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String()
-			if !strings.Contains(message, "upstream quota exceeded") || !strings.Contains(message, "(retry after "+(time.Duration(seconds)*time.Second).String()+")") {
-				t.Fatalf("error.message = %q, want upstream cause and retry hint matching Retry-After %d", message, seconds)
-			}
-			if strings.Contains(message, "reset after") {
-				t.Fatalf("error.message = %q, must not label proxy cooldown as reset after", message)
+			if !strings.Contains(message, "Every Claude credential") || !strings.Contains(message, "reset after ") || recorder.Header().Get("x-should-retry") != "false" {
+				t.Fatalf("error.message = %q, want upstream cause and reset matching Retry-After %d", message, seconds)
 			}
 		})
 	}
@@ -294,8 +291,10 @@ func TestClaudeCooldownMessagesRoute_PassthroughUnifiedRateLimitHeaders(t *testi
 				router.ServeHTTP(recorder, request)
 				after := time.Now().Unix()
 
-				if recorder.Code != http.StatusTooManyRequests {
-					t.Fatalf("status = %d, want 429; body=%s", recorder.Code, recorder.Body.String())
+				// An exhausted pool answers with the fork's non-retried 503 that carries
+				// the wrapped 429 and reset time (see limit_reset.go).
+				if recorder.Code != http.StatusServiceUnavailable || recorder.Header().Get("x-should-retry") != "false" {
+					t.Fatalf("status = %d, want non-retried 503; body=%s", recorder.Code, recorder.Body.String())
 				}
 				seconds, errSeconds := strconv.ParseInt(recorder.Header().Get("Retry-After"), 10, 64)
 				if errSeconds != nil || seconds <= 0 {
