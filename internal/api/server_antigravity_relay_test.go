@@ -1283,6 +1283,80 @@ func TestAntigravityRelayRoutesAreAbsentWhileDisabled(t *testing.T) {
 	}
 }
 
+func TestAntigravityRelayRecoveryNotificationsOnExhaustion(t *testing.T) {
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, _ upstreamCall) {
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"code":429,"message":"You have exhausted your capacity on this model.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"300s"}]}}`)
+	})
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{
+		configure: func(cfg *proxyconfig.Config) {
+			cfg.Routing.RecoveryNotifications = true
+		},
+	})
+	extractID := func(body string) string {
+		t.Helper()
+		var parsed struct {
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(body), &parsed); err != nil {
+			t.Fatalf("invalid error JSON %q: %v", body, err)
+		}
+		const prefix = "[cliproxy-recovery:"
+		idx := strings.Index(parsed.Error.Message, prefix)
+		if idx < 0 {
+			t.Fatalf("missing recovery marker in error.message %q", parsed.Error.Message)
+		}
+		rest := parsed.Error.Message[idx+len(prefix):]
+		end := strings.IndexByte(rest, ']')
+		if end != 16 {
+			t.Fatalf("unexpected recovery ticket in %q", parsed.Error.Message)
+		}
+		return rest[:end]
+	}
+
+	// First call exhausts the sole credential via upstream 429 and attaches a recovery ticket.
+	resp, body := rt.agy(t, relayRequest{path: "/agy/one/v1internal:generateContent", body: `{"model":"` + relayModel + `"}`})
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("first exhausted call: %d %s", resp.StatusCode, body)
+	}
+	id1 := extractID(body)
+	status, ok := rt.manager.Recovery(id1, time.Now())
+	if !ok || status.State != "waiting" || status.RetryAt == nil {
+		t.Fatalf("upstream 429 recovery status = %+v (ok=%v), want waiting with retry_at", status, ok)
+	}
+
+	// Second call hits the local cooldown fast path and also attaches a recovery ticket.
+	resp2, body2 := rt.agy(t, relayRequest{path: "/agy/one/v1internal:streamGenerateContent?alt=sse", body: `{"model":"` + relayModel + `"}`})
+	if resp2.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("local cooldown call: %d %s", resp2.StatusCode, body2)
+	}
+	id2 := extractID(body2)
+	status2, ok2 := rt.manager.Recovery(id2, time.Now())
+	if !ok2 || status2.State != "waiting" || status2.RetryAt == nil {
+		t.Fatalf("local cooldown recovery status = %+v (ok=%v), want waiting with retry_at", status2, ok2)
+	}
+	// Management endpoint serves the ticket cleanly.
+	req, _ := http.NewRequest(http.MethodGet, rt.proxy.URL+"/v8/management/routing/recovery/"+id2, nil)
+	req.Header.Set("Authorization", "Bearer local-test")
+	mgmtResp, errMgmt := http.DefaultClient.Do(req)
+	if errMgmt != nil {
+		t.Fatal(errMgmt)
+	}
+	defer func() { _ = mgmtResp.Body.Close() }()
+	rawMgmt, _ := io.ReadAll(mgmtResp.Body)
+	if mgmtResp.StatusCode != http.StatusOK || !strings.Contains(string(rawMgmt), `"state":"waiting"`) {
+		t.Fatalf("GET /v8/management/routing/recovery/%s = %d %s", id2, mgmtResp.StatusCode, string(rawMgmt))
+	}
+	// Once the cooldown lapses, the ticket reports available.
+	after, okAfter := rt.manager.Recovery(id2, status2.RetryAt.Add(time.Second))
+	if !okAfter || after.State != "available" {
+		t.Fatalf("post-cooldown status = %+v (ok=%v), want available", after, okAfter)
+	}
+}
+
 func TestAntigravityRelayStripsCreditFieldsByDefault(t *testing.T) {
 	upstream := newFakeCloudCode(t, nil)
 	rt := newRelayFixture(t, upstream, relayFixtureOptions{})
@@ -1318,6 +1392,7 @@ func TestAntigravityRelaySwitchoverCooldownReportsSwitchoverTimeAndSwitches(t *t
 			relayCredential("ag-2", "two@example.com", "token-2"),
 		},
 		configure: func(cfg *proxyconfig.Config) {
+			cfg.Routing.RecoveryNotifications = true
 			cfg.Antigravity.Relay.SwitchoverCooldown = "5m"
 		},
 	})
@@ -1343,7 +1418,7 @@ func TestAntigravityRelaySwitchoverCooldownReportsSwitchoverTimeAndSwitches(t *t
 	}
 
 	// ag-1 hits 3h QUOTA_EXHAUSTED. With switchover-cooldown=5m, proxy stops the
-	// request without hitting ag-2 yet and reports the 5m switchover timestamp.
+	// request without hitting ag-2 yet and reports the 5m switchover timestamp + recovery ticket.
 	mu.Lock()
 	exhaustToken1 = true
 	mu.Unlock()
@@ -1361,6 +1436,20 @@ func TestAntigravityRelaySwitchoverCooldownReportsSwitchoverTimeAndSwitches(t *t
 	}
 	if gotRetry := resp.Header.Get("Retry-After"); gotRetry != "300" {
 		t.Fatalf("Retry-After = %q, want 300", gotRetry)
+	}
+	const markerPrefix = "[cliproxy-recovery:"
+	idx := strings.Index(body, markerPrefix)
+	if idx < 0 {
+		t.Fatalf("missing recovery ticket on switchover 429: %s", body)
+	}
+	ticketID := body[idx+len(markerPrefix) : idx+len(markerPrefix)+16]
+	recBefore, okBefore := rt.manager.Recovery(ticketID, now.Add(time.Minute))
+	if !okBefore || recBefore.State != "waiting" || recBefore.RetryAt == nil || recBefore.RetryAt.UTC().Format(time.RFC3339) != wantSwitchAt {
+		t.Fatalf("recovery ticket before switchover = %+v (ok=%v), want waiting until %s", recBefore, okBefore, wantSwitchAt)
+	}
+	recAt, okAt := rt.manager.Recovery(ticketID, now.Add(5*time.Minute))
+	if !okAt || recAt.State != "available" {
+		t.Fatalf("recovery ticket at switchover = %+v (ok=%v), want available", recAt, okAt)
 	}
 
 	// A brand-new unbound session starts immediately on healthy ag-2 without waiting.
@@ -1434,6 +1523,49 @@ func TestAntigravityRelaySwitchoverCooldownRespectsShorterBoundReset(t *testing.
 	// Bound account recovers in ~45s (< 5m switchover cooldown), so wait <= 46s instead of 300s.
 	if strings.Contains(body, `"quotaResetDelay":"300s"`) || !strings.Contains(body, `"reason":"QUOTA_EXHAUSTED"`) {
 		t.Fatalf("expected shorter bound reset (~45s) instead of 300s: %s", body)
+	}
+}
+
+func TestAntigravityRelayAllExhaustedUsesEarliestPoolRecoveryTime(t *testing.T) {
+	const twentyMin429 = `{"error":{"code":429,"message":"Individual quota reached. Resets in 20m0s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","domain":"cloudcode-pa.googleapis.com","metadata":{"model":"gemini-3-flash","quotaResetDelay":"1200s"}},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"1200s"}]}}`
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		if !strings.HasSuffix(call.Path, ":generateContent") {
+			answerOK(w, call)
+			return
+		}
+		if call.Token == "token-1" {
+			answer429For(twentyMin429, "token-1")(w, call)
+			return
+		}
+		// token-2 reports a much longer 3h reset than token-1's 20m reset.
+		answer429For(relayQuota429, "token-2")(w, call)
+	})
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{
+		credentials: []*auth.Auth{
+			withPriority(relayCredential("ag-1", "one@example.com", "token-1"), "10"),
+			relayCredential("ag-2", "two@example.com", "token-2"),
+		},
+		configure: func(cfg *proxyconfig.Config) {
+			cfg.Routing.RecoveryNotifications = true
+		},
+	})
+
+	resp, body := rt.agy(t, relayRequest{
+		path: "/agy/pool/v1internal:generateContent",
+		body: `{"model":"` + relayModel + `","request":{}}`,
+	})
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("all-exhausted call: %d %s, want 429", resp.StatusCode, body)
+	}
+	// Response must report token-1's ~20m earliest recovery, not token-2's 3h reset.
+	if strings.Contains(body, "3h0m0s") || strings.Contains(body, "10800s") {
+		t.Fatalf("all-exhausted 429 leaked slower 3h reset instead of earliest 20m pool recovery: %s", body)
+	}
+	if !strings.Contains(body, `"reason":"QUOTA_EXHAUSTED"`) || !strings.Contains(body, "[cliproxy-recovery:") {
+		t.Fatalf("all-exhausted 429 missing QUOTA_EXHAUSTED or recovery ticket: %s", body)
+	}
+	if gotRetry, errParse := time.ParseDuration(resp.Header.Get("Retry-After") + "s"); errParse != nil || gotRetry < 19*time.Minute || gotRetry > 21*time.Minute {
+		t.Fatalf("Retry-After = %q, want ~20m", resp.Header.Get("Retry-After"))
 	}
 }
 
