@@ -150,7 +150,7 @@ func (m *Manager) recordPassthroughSessionState(res Result) {
 		}
 		antigravityrelay.RecordConversationBinding(res.Options.Passthrough.Body, res.AuthID)
 		if isGenerate {
-			antigravityrelay.RecordGenerateBinding(sessionKey, res.Options.Passthrough.Body, res.AuthID)
+			antigravityrelay.RecordGenerateBinding(sessionKey, res.Options.Passthrough.Body, res.AuthID, passthroughNow())
 			antigravityrelay.ClearSwitchoverGate(sessionKey, res.Options.Passthrough.Body)
 		}
 		return
@@ -303,7 +303,8 @@ func (m *Manager) passthroughSwitchoverCooldown(ctx context.Context, providers [
 	// Only apply switchover cooldown to sessions that have actually generated on
 	// boundID; a brand-new session that only ran startup control-plane calls
 	// (userinfo/loadCodeAssist) on an exhausted account fails over immediately.
-	if !antigravityrelay.HasGenerateBinding(sessionKey, body, boundID) {
+	lastGenerateAt, hasGenerated := antigravityrelay.LookupGenerateBinding(sessionKey, body, boundID)
+	if !hasGenerated {
 		return nil
 	}
 
@@ -343,7 +344,22 @@ func (m *Manager) passthroughSwitchoverCooldown(ctx context.Context, providers [
 		return nil
 	}
 
-	gateReadyAt := antigravityrelay.EnsureSwitchoverGate(sessionKey, body, boundID, now, cooldown)
+	// Anchor the switchover cooldown on when this session last touched boundID
+	// (now if boundID was just attempted upstream in this request, otherwise
+	// the session's last generate call on boundID, falling back to when boundID
+	// exhausted for legacy records without a timestamp). Sessions that have
+	// already been idle for at least cooldown switch immediately.
+	anchor := now
+	if !triedBound {
+		if !lastGenerateAt.IsZero() {
+			anchor = lastGenerateAt
+		} else if recordedAt, okRec := antigravityrelay.ModelQuotaExhaustedRecordedAt(boundID, model, now); okRec {
+			anchor = recordedAt
+		} else if state := existingModelState(boundAuth, model); state != nil && !state.UpdatedAt.IsZero() {
+			anchor = state.UpdatedAt
+		}
+	}
+	gateReadyAt := antigravityrelay.EnsureSwitchoverGate(sessionKey, body, boundID, now, anchor, cooldown)
 	if !gateReadyAt.After(now) {
 		if altReadyNow {
 			return nil

@@ -1616,3 +1616,116 @@ func TestAntigravityRelayControlPlaneSkipsExhaustedAccountAndFreshSessionSkipsSw
 		t.Fatalf("recovered ag-1 generateContent: %d %s, want 200 from token-1", r.StatusCode, b)
 	}
 }
+
+func TestAntigravityRelaySwitchoverCooldownSkipsIdleSessionsAndUsesRemainingGap(t *testing.T) {
+	var mu sync.Mutex
+	exhaustToken1 := false
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		mu.Lock()
+		exhaust := exhaustToken1
+		mu.Unlock()
+		if exhaust && call.Token == "token-1" && strings.HasSuffix(call.Path, ":generateContent") {
+			answer429For(relayQuota429, "token-1")(w, call)
+			return
+		}
+		answerOK(w, call)
+	})
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{
+		credentials: []*auth.Auth{
+			withPriority(relayCredential("ag-1", "one@example.com", "token-1"), "10"),
+			relayCredential("ag-2", "two@example.com", "token-2"),
+		},
+		configure: func(cfg *proxyconfig.Config) {
+			cfg.Antigravity.Relay.SwitchoverCooldown = "5m"
+		},
+	})
+
+	base := time.Now().UTC().Truncate(time.Second)
+	var clockMu sync.Mutex
+	curNow := base
+	t.Cleanup(auth.SetPassthroughNowForTest(func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}))
+	setNow := func(ts time.Time) {
+		clockMu.Lock()
+		curNow = ts
+		clockMu.Unlock()
+	}
+
+	canaryReq := relayRequest{
+		path: "/agy/canary/v1internal:generateContent",
+		body: `{"model":"` + relayModel + `","request":{"labels":{"cascade_id":"66666666-6666-4666-8666-666666666661"}}}`,
+	}
+	idleReq := relayRequest{
+		path: "/agy/idle/v1internal:generateContent",
+		body: `{"model":"` + relayModel + `","request":{"labels":{"cascade_id":"66666666-6666-4666-8666-666666666662"}}}`,
+	}
+	recentReq := relayRequest{
+		path: "/agy/recent/v1internal:generateContent",
+		body: `{"model":"` + relayModel + `","request":{"labels":{"cascade_id":"66666666-6666-4666-8666-666666666663"}}}`,
+	}
+
+	// Bind canary and idle to ag-1 at t=0.
+	for _, req := range []relayRequest{canaryReq, idleReq} {
+		if r, b := rt.agy(t, req); r.StatusCode != http.StatusOK || !strings.Contains(b, "ok from token-1") {
+			t.Fatalf("seed %s: %d %s", req.path, r.StatusCode, b)
+		}
+	}
+
+	// Bind recent to ag-1 at t=8m.
+	setNow(base.Add(8 * time.Minute))
+	if r, b := rt.agy(t, recentReq); r.StatusCode != http.StatusOK || !strings.Contains(b, "ok from token-1") {
+		t.Fatalf("seed recent: %d %s", r.StatusCode, b)
+	}
+
+	// At t=10m, ag-1 exhausts quota.
+	setNow(base.Add(10 * time.Minute))
+	mu.Lock()
+	exhaustToken1 = true
+	mu.Unlock()
+
+	// canary directly hit ag-1 upstream at t=10m -> gets full 5m cooldown until t=15m.
+	rCanary, bCanary := rt.agy(t, canaryReq)
+	if rCanary.StatusCode != http.StatusTooManyRequests || !strings.Contains(bCanary, `"quotaResetDelay":"300s"`) {
+		t.Fatalf("canary 429 = %d %s, want 300s switchover cooldown", rCanary.StatusCode, bCanary)
+	}
+
+	// recent last generated at t=8m (2m ago) and did not touch ag-1 at t=10m -> waits only remaining 3m (until t=13m).
+	beforeRecent := len(upstream.snapshot())
+	rRecent, bRecent := rt.agy(t, recentReq)
+	if rRecent.StatusCode != http.StatusTooManyRequests || !strings.Contains(bRecent, `"quotaResetDelay":"180s"`) {
+		t.Fatalf("recent 429 = %d %s, want 180s remaining switchover cooldown", rRecent.StatusCode, bRecent)
+	}
+	if len(upstream.snapshot()) != beforeRecent {
+		t.Fatal("recent session should not have called exhausted ag-1 upstream")
+	}
+
+	// idle last generated at t=0 (10m ago, > 5m cooldown) -> switches immediately to ag-2 with zero 429!
+	beforeIdle := len(upstream.snapshot())
+	rIdle, bIdle := rt.agy(t, idleReq)
+	if rIdle.StatusCode != http.StatusOK || !strings.Contains(bIdle, "ok from token-2") {
+		t.Fatalf("idle session = %d %s, want immediate 200 from token-2", rIdle.StatusCode, bIdle)
+	}
+	for _, call := range upstream.snapshot()[beforeIdle:] {
+		if call.Token == "token-1" {
+			t.Fatal("idle session should not have called exhausted ag-1 upstream")
+		}
+	}
+
+	// At t=13m, recent switches to ag-2 while canary still has 2m left.
+	setNow(base.Add(13 * time.Minute))
+	if r, b := rt.agy(t, recentReq); r.StatusCode != http.StatusOK || !strings.Contains(b, "ok from token-2") {
+		t.Fatalf("recent at t=13m = %d %s, want 200 from token-2", r.StatusCode, b)
+	}
+	if r, b := rt.agy(t, canaryReq); r.StatusCode != http.StatusTooManyRequests || !strings.Contains(b, `"quotaResetDelay":"120s"`) {
+		t.Fatalf("canary at t=13m = %d %s, want 120s remaining", r.StatusCode, b)
+	}
+
+	// At t=15m, canary switches to ag-2.
+	setNow(base.Add(15 * time.Minute))
+	if r, b := rt.agy(t, canaryReq); r.StatusCode != http.StatusOK || !strings.Contains(b, "ok from token-2") {
+		t.Fatalf("canary at t=15m = %d %s, want 200 from token-2", r.StatusCode, b)
+	}
+}

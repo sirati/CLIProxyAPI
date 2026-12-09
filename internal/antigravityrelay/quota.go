@@ -649,10 +649,11 @@ func matchingSummaryBucket(summary SummaryQuota, resetAt time.Time, failedItem *
 		return "", nil
 	}
 	var (
-		bestID   string
-		bestFrac *float64
-		bestDiff time.Duration
-		found    bool
+		bestID      string
+		bestFrac    *float64
+		bestLowFrac bool
+		bestDiff    time.Duration
+		found       bool
 	)
 	for _, group := range summary.Groups {
 		for _, bucket := range group.Buckets {
@@ -667,30 +668,43 @@ func matchingSummaryBucket(summary SummaryQuota, resetAt time.Time, failedItem *
 			if diff > 15*time.Minute {
 				continue
 			}
-			if bucket.RemainingFraction != nil && *bucket.RemainingFraction > 0.05 {
-				if failedItem == nil || failedItem.RemainingFraction == nil || math.Abs(*bucket.RemainingFraction-*failedItem.RemainingFraction) > 0.01 {
-					continue
-				}
+			lowFrac := bucket.RemainingFraction != nil && *bucket.RemainingFraction <= 0.05
+			if !lowFrac && failedItem != nil && failedItem.RemainingFraction != nil && bucket.RemainingFraction != nil &&
+				math.Abs(*bucket.RemainingFraction-*failedItem.RemainingFraction) <= 0.01 {
+				lowFrac = true
+			}
+			// Stale summary snapshots can still show a higher remaining fraction
+			// (e.g. 6.3% hours before exhaustion) while carrying the exact same
+			// rolling reset_time; keep tight reset_time matches (<= 2m) so we
+			// still associate the bucket, preferring low-fraction buckets first.
+			if !lowFrac && diff > 2*time.Minute {
+				continue
 			}
 			if !found {
 				bestID = bucket.BucketID
 				bestFrac = cloneFloatPtr(bucket.RemainingFraction)
+				bestLowFrac = lowFrac
 				bestDiff = diff
 				found = true
 				continue
 			}
-			betterFrac := false
+			better := false
 			switch {
+			case lowFrac && !bestLowFrac:
+				better = true
+			case lowFrac != bestLowFrac:
+				better = false
 			case bucket.RemainingFraction != nil && bestFrac != nil && *bucket.RemainingFraction+0.001 < *bestFrac:
-				betterFrac = true
+				better = true
 			case bucket.RemainingFraction != nil && bestFrac != nil && math.Abs(*bucket.RemainingFraction-*bestFrac) <= 0.001 && diff < bestDiff:
-				betterFrac = true
+				better = true
 			case bucket.RemainingFraction == nil && bestFrac == nil && diff < bestDiff:
-				betterFrac = true
+				better = true
 			}
-			if betterFrac {
+			if better {
 				bestID = bucket.BucketID
 				bestFrac = cloneFloatPtr(bucket.RemainingFraction)
+				bestLowFrac = lowFrac
 				bestDiff = diff
 			}
 		}
@@ -739,7 +753,7 @@ func RecordQuotaExhausted(authID, model string, resetAt time.Time) {
 	var observedFrac *float64
 	if failedItem != nil && failedItem.RemainingFraction != nil {
 		observedFrac = cloneFloatPtr(failedItem.RemainingFraction)
-	} else if bucketFrac != nil {
+	} else if bucketFrac != nil && *bucketFrac <= 0.05 {
 		observedFrac = cloneFloatPtr(bucketFrac)
 	}
 
@@ -844,6 +858,13 @@ func reconcileExhaustedQuotaLocked(authID, method string, snap QuotaSnapshot, no
 				changed = true
 			}
 		}
+		if !checked && rec.BucketID == "" && len(bucketMap) > 0 {
+			if matchedID, _ := matchingSummaryBucket(snap.Summary, rec.ExhaustedUntil, nil); matchedID != "" {
+				rec.BucketID = matchedID
+				ex.models[mk] = rec
+				changed = true
+			}
+		}
 		if !checked && rec.BucketID != "" {
 			if bucket, ok := bucketMap[rec.BucketID]; ok && bucket.RemainingFraction != nil {
 				newReset, hasNewReset := parseRFC3339Ptr(bucket.ResetTime)
@@ -940,6 +961,27 @@ func ModelQuotaExhaustedUntil(authID, model string, now time.Time) (time.Time, b
 	return time.Time{}, false
 }
 
+// ModelQuotaExhaustedRecordedAt returns when the active durable exhaustion
+// record for (authID, model) was recorded, if known.
+func ModelQuotaExhaustedRecordedAt(authID, model string, now time.Time) (time.Time, bool) {
+	authID = strings.TrimSpace(authID)
+	modelKey := strings.ToLower(strings.TrimSpace(model))
+	if authID == "" || modelKey == "" {
+		return time.Time{}, false
+	}
+	if now.IsZero() {
+		now = quotaNow().UTC()
+	}
+	quotaMu.Lock()
+	defer quotaMu.Unlock()
+
+	ex := exhaustedEntryLocked(authID)
+	if rec, ok := ex.models[modelKey]; ok && rec.ExhaustedUntil.After(now) && !rec.RecordedAt.IsZero() {
+		return rec.RecordedAt.UTC(), true
+	}
+	return time.Time{}, false
+}
+
 // HasActiveQuotaExhaustion reports whether authID currently has any active
 // durable quota exhaustion record or an explicit zero-remaining quota bucket
 // with a future reset time. Used to avoid binding brand-new control-plane
@@ -993,8 +1035,13 @@ func EffectiveQuota(authID string, now time.Time) QuotaSnapshot {
 	quotaMu.Lock()
 	snap := entryLocked(authID).snapshot.clone().normalized()
 	ex := exhaustedEntryLocked(authID)
+	type exhaustedResetWindow struct {
+		until      time.Time
+		recordedAt time.Time
+	}
 	exhaustedModels := map[string]time.Time{}
 	exhaustedBuckets := map[string]time.Time{}
+	exhaustedResets := make([]exhaustedResetWindow, 0, 4)
 	for mk, rec := range ex.models {
 		if !rec.ExhaustedUntil.After(now) {
 			continue
@@ -1003,6 +1050,23 @@ func EffectiveQuota(authID string, now time.Time) QuotaSnapshot {
 		if rec.BucketID != "" {
 			if prev, ok := exhaustedBuckets[rec.BucketID]; !ok || rec.ExhaustedUntil.After(prev) {
 				exhaustedBuckets[rec.BucketID] = rec.ExhaustedUntil
+			}
+		} else {
+			seen := false
+			for i := range exhaustedResets {
+				if absDuration(exhaustedResets[i].until.Sub(rec.ExhaustedUntil)) <= 5*time.Second {
+					if rec.RecordedAt.After(exhaustedResets[i].recordedAt) {
+						exhaustedResets[i].recordedAt = rec.RecordedAt
+					}
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				exhaustedResets = append(exhaustedResets, exhaustedResetWindow{
+					until:      rec.ExhaustedUntil,
+					recordedAt: rec.RecordedAt,
+				})
 			}
 		}
 	}
@@ -1022,15 +1086,34 @@ func EffectiveQuota(authID string, now time.Time) QuotaSnapshot {
 			}
 		}
 	}
+	summaryQueriedAt, hasSummaryQueriedAt := parseRFC3339Ptr(snap.Summary.QueriedAt)
 	for g := range snap.Summary.Groups {
 		for b := range snap.Summary.Groups[g].Buckets {
-			id := strings.TrimSpace(snap.Summary.Groups[g].Buckets[b].BucketID)
-			if until, ok := exhaustedBuckets[id]; ok {
+			bucket := &snap.Summary.Groups[g].Buckets[b]
+			id := strings.TrimSpace(bucket.BucketID)
+			clampUntil, shouldClamp := exhaustedBuckets[id]
+			if !shouldClamp && len(exhaustedResets) > 0 {
+				if bt, okBT := parseRFC3339Ptr(bucket.ResetTime); okBT {
+					for _, w := range exhaustedResets {
+						if absDuration(bt.Sub(w.until)) > 2*time.Minute {
+							continue
+						}
+						isStale := !hasSummaryQueriedAt || w.recordedAt.IsZero() || !summaryQueriedAt.After(w.recordedAt.Add(time.Minute))
+						isLow := bucket.RemainingFraction != nil && *bucket.RemainingFraction <= exhaustedClearMinFraction
+						if isStale || isLow {
+							clampUntil = w.until
+							shouldClamp = true
+							break
+						}
+					}
+				}
+			}
+			if shouldClamp {
 				zero := 0.0
-				snap.Summary.Groups[g].Buckets[b].RemainingFraction = &zero
-				if snap.Summary.Groups[g].Buckets[b].ResetTime == nil {
-					s := until.UTC().Format(time.RFC3339)
-					snap.Summary.Groups[g].Buckets[b].ResetTime = &s
+				bucket.RemainingFraction = &zero
+				if bucket.ResetTime == nil {
+					s := clampUntil.UTC().Format(time.RFC3339)
+					bucket.ResetTime = &s
 				}
 			}
 		}
