@@ -784,8 +784,10 @@ func LookupSwitchoverGate(sessionKey string, body []byte, fromAuthID string) (ti
 
 // EnsureSwitchoverGate returns an existing non-stale switchover deadline for
 // leaving fromAuthID (never pushing an existing deadline backwards), or records
-// a new deadline at CeilTimeToSecond(now+cooldown).
-func EnsureSwitchoverGate(sessionKey string, body []byte, fromAuthID string, now time.Time, cooldown time.Duration) time.Time {
+// a new deadline at CeilTimeToSecond(anchor+cooldown). When anchor+cooldown has
+// already elapsed by now, it returns the elapsed deadline without persisting a
+// new gate so idle sessions switch immediately.
+func EnsureSwitchoverGate(sessionKey string, body []byte, fromAuthID string, now, anchor time.Time, cooldown time.Duration) time.Time {
 	fromAuthID = strings.TrimSpace(fromAuthID)
 	if fromAuthID == "" || cooldown <= 0 {
 		return now
@@ -795,7 +797,13 @@ func EnsureSwitchoverGate(sessionKey string, body []byte, fromAuthID string, now
 			return existing
 		}
 	}
-	readyAt := CeilTimeToSecond(now.Add(cooldown))
+	if anchor.IsZero() || anchor.After(now) {
+		anchor = now
+	}
+	readyAt := CeilTimeToSecond(anchor.Add(cooldown))
+	if !readyAt.After(now) {
+		return readyAt
+	}
 	keys := switchoverGateKeys(sessionKey, body)
 	if len(keys) == 0 {
 		return readyAt
@@ -839,11 +847,35 @@ func ClearSwitchoverGate(sessionKey string, body []byte) {
 	kvstore.KVDelBestEffort(context.Background(), kvKeys...)
 }
 
-// RecordGenerateBinding records that (sessionKey, body) has actually completed
-// a generate call on authID. Switchover cooldown only pauses sessions that have
-// generated on the exhausted account; brand-new sessions that only ran startup
-// control-plane calls (userinfo/loadCodeAssist) fail over immediately.
-func RecordGenerateBinding(sessionKey string, body []byte, authID string) {
+type persistedGenerateBinding struct {
+	Value            string `json:"value"`
+	LastGenerateUnix int64  `json:"last_generate_unix,omitempty"`
+}
+
+const generateBindingKVBucketSeconds = 30
+
+func decodeGenerateBinding(raw string) (persistedGenerateBinding, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return persistedGenerateBinding{}, false
+	}
+	if strings.HasPrefix(raw, "{") {
+		var parsed persistedGenerateBinding
+		if err := json.Unmarshal([]byte(raw), &parsed); err == nil && strings.TrimSpace(parsed.Value) != "" {
+			parsed.Value = strings.TrimSpace(parsed.Value)
+			return parsed, true
+		}
+		return persistedGenerateBinding{}, false
+	}
+	return persistedGenerateBinding{Value: raw}, true
+}
+
+// RecordGenerateBinding records that (sessionKey, body) completed a generate
+// call on authID at time at. Switchover cooldown only pauses sessions that
+// generated on the exhausted account within the cooldown window; brand-new
+// sessions and threads already idle longer than the cooldown fail over
+// immediately.
+func RecordGenerateBinding(sessionKey string, body []byte, authID string, at time.Time) {
 	authID = strings.TrimSpace(authID)
 	if authID == "" {
 		return
@@ -852,52 +884,97 @@ func RecordGenerateBinding(sessionKey string, body []byte, authID string) {
 	if len(keys) == 0 {
 		return
 	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	atUnix := at.UTC().Unix()
+	record := persistedGenerateBinding{
+		Value:            authID,
+		LastGenerateUnix: atUnix,
+	}
+	encoded, errMarshal := json.Marshal(record)
+	if errMarshal != nil {
+		return
+	}
+	encodedStr := string(encoded)
 	ctx := context.Background()
 	for _, key := range keys {
+		persistKV := false
 		isolationMu.Lock()
-		existing, ok := generateBindings.Get(key)
-		if !ok || existing != authID {
-			lruSet(generateBindings, key, authID)
-			isolationMu.Unlock()
-			kvstore.KVSetJSONBestEffort(ctx, generateBindingKVPrefix+kvstore.HashKeyPart(key), persistedStringValue{Value: authID}, relayIsolationTTL)
-		} else {
-			isolationMu.Unlock()
+		rawExisting, ok := generateBindings.Get(key)
+		existing, okParsed := decodeGenerateBinding(rawExisting)
+		if !ok || !okParsed || existing.Value != authID {
+			lruSet(generateBindings, key, encodedStr)
+			persistKV = true
+		} else if atUnix > existing.LastGenerateUnix {
+			lruSet(generateBindings, key, encodedStr)
+			if existing.LastGenerateUnix == 0 || atUnix/generateBindingKVBucketSeconds != existing.LastGenerateUnix/generateBindingKVBucketSeconds {
+				persistKV = true
+			}
+		}
+		isolationMu.Unlock()
+		if persistKV {
+			kvstore.KVSetJSONBestEffort(ctx, generateBindingKVPrefix+kvstore.HashKeyPart(key), record, relayIsolationTTL)
 		}
 	}
+}
+
+// LookupGenerateBinding reports whether (sessionKey, body) previously completed
+// a generate call on authID and returns the most recent recorded generate
+// timestamp (or zero for legacy records stored before timestamps were added).
+func LookupGenerateBinding(sessionKey string, body []byte, authID string) (time.Time, bool) {
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return time.Time{}, false
+	}
+	keys := switchoverGateKeys(sessionKey, body)
+	if len(keys) == 0 {
+		return time.Time{}, false
+	}
+	ctx := context.Background()
+	var (
+		matched bool
+		latest  time.Time
+	)
+	recordMatch := func(b persistedGenerateBinding) {
+		if b.Value != authID {
+			return
+		}
+		matched = true
+		if b.LastGenerateUnix > 0 {
+			ts := time.Unix(b.LastGenerateUnix, 0).UTC()
+			if ts.After(latest) {
+				latest = ts
+			}
+		}
+	}
+	for _, key := range keys {
+		isolationMu.Lock()
+		stored, ok := generateBindings.Get(key)
+		isolationMu.Unlock()
+		if ok {
+			if parsed, okParsed := decodeGenerateBinding(stored); okParsed {
+				recordMatch(parsed)
+				continue
+			}
+		}
+		var persisted persistedGenerateBinding
+		if _, found := kvstore.KVGetJSONBestEffort(ctx, generateBindingKVPrefix+kvstore.HashKeyPart(key), &persisted); found && strings.TrimSpace(persisted.Value) != "" {
+			persisted.Value = strings.TrimSpace(persisted.Value)
+			if encoded, err := json.Marshal(persisted); err == nil {
+				isolationMu.Lock()
+				lruSet(generateBindings, key, string(encoded))
+				isolationMu.Unlock()
+			}
+			recordMatch(persisted)
+		}
+	}
+	return latest, matched
 }
 
 // HasGenerateBinding reports whether (sessionKey, body) previously completed a
 // generate call on authID.
 func HasGenerateBinding(sessionKey string, body []byte, authID string) bool {
-	authID = strings.TrimSpace(authID)
-	if authID == "" {
-		return false
-	}
-	keys := switchoverGateKeys(sessionKey, body)
-	if len(keys) == 0 {
-		return false
-	}
-	ctx := context.Background()
-	for _, key := range keys {
-		isolationMu.Lock()
-		stored, ok := generateBindings.Get(key)
-		isolationMu.Unlock()
-		if ok && stored != "" {
-			if stored == authID {
-				return true
-			}
-			continue
-		}
-		var persisted persistedStringValue
-		if _, found := kvstore.KVGetJSONBestEffort(ctx, generateBindingKVPrefix+kvstore.HashKeyPart(key), &persisted); found && strings.TrimSpace(persisted.Value) != "" {
-			val := strings.TrimSpace(persisted.Value)
-			isolationMu.Lock()
-			lruSet(generateBindings, key, val)
-			isolationMu.Unlock()
-			if val == authID {
-				return true
-			}
-		}
-	}
-	return false
+	_, ok := LookupGenerateBinding(sessionKey, body, authID)
+	return ok
 }
