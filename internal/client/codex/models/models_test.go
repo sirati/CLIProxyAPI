@@ -378,6 +378,36 @@ func TestCodexClientModelsResponse_FiltersMaxAndUltraForOlderClients(t *testing.
 	}
 }
 
+func TestCodexClientModelsResponse_PersistentEffortVersionGate(t *testing.T) {
+	hasPersistent := func(clientVersion string) bool {
+		resp := BuildResponseForClient([]map[string]any{{"id": "gpt-6.3-astra"}}, nil, false, clientVersion)
+		models, ok := resp["models"].([]map[string]any)
+		if !ok || len(models) != 1 {
+			t.Fatalf("models(%q) = %#v, want 1 entry", clientVersion, resp["models"])
+		}
+		levels, ok := models[0]["supported_reasoning_levels"].([]any)
+		if !ok {
+			t.Fatalf("supported_reasoning_levels(%q) = %T, want []any", clientVersion, models[0]["supported_reasoning_levels"])
+		}
+		for _, rawLevel := range levels {
+			if level, okMap := rawLevel.(map[string]any); okMap && stringModelValue(level, "effort") == "persistent" {
+				return true
+			}
+		}
+		return false
+	}
+
+	if !hasPersistent("") {
+		t.Fatal("empty client version should preserve persistent effort for gpt-6.3-astra")
+	}
+	if !hasPersistent("0.177.0") {
+		t.Fatal("client version 0.177.0 should preserve persistent effort for gpt-6.3-astra")
+	}
+	if hasPersistent("0.176.9") {
+		t.Fatal("client version 0.176.9 should omit persistent effort for gpt-6.3-astra")
+	}
+}
+
 func TestSupportsExtendedReasoningLevels(t *testing.T) {
 	tests := []struct {
 		version string
