@@ -14,7 +14,7 @@ const (
 
 // DefaultAntigravityRelayClientVersions lists the Antigravity CLI versions the
 // relay accepts when supported-client-versions is unset.
-var DefaultAntigravityRelayClientVersions = []string{"1.5.18", "1.5.25"}
+var DefaultAntigravityRelayClientVersions = []string{"1.5.18", "1.5.25", "1.5.29"}
 
 // AntigravityRelayConfig configures the relay for the official Antigravity CLI
 // (agy) in Google-account mode. A relayed call runs through the normal
@@ -41,7 +41,7 @@ type AntigravityRelayConfig struct {
 	UserinfoURL string `yaml:"userinfo-url,omitempty" json:"userinfo-url,omitempty"`
 
 	// SupportedClientVersions lists the Antigravity CLI versions allowed to use
-	// the relay. Defaults to ["1.5.18", "1.5.25"].
+	// the relay. Defaults to ["1.5.18", "1.5.25", "1.5.29"].
 	SupportedClientVersions []string `yaml:"supported-client-versions,omitempty" json:"supported-client-versions,omitempty"`
 
 	// BlockOtherClients keeps every non-relay request away from Antigravity
