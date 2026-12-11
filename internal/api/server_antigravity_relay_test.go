@@ -34,8 +34,9 @@ import (
 const (
 	relayUA         = "antigravity/cli/1.5.18 (aidev_client; os_type=linux; arch=amd64; cl=1030252320; auth_method=consumer; host_path=t3-code/0.0.1)"
 	relayUA1525     = "antigravity/cli/1.5.25 (aidev_client; os_type=linux; arch=amd64; cl=1036773067; auth_method=consumer; datacollection_opt_in=false; host_path=t3-code/0.0.1)"
+	relayUA1529     = "antigravity/cli/1.5.29 (aidev_client; os_type=linux; arch=amd64; cl=1041714785; auth_method=consumer; datacollection_opt_in=false; host_path=t3-code/0.0.1)"
 	relayToken      = "agy-relay-token"
-	relayRejectBody = `{"error":{"code":403,"message":"Make sure you use the official Antigravity client, latest supported version 1.5.25.","status":"PERMISSION_DENIED"}}`
+	relayRejectBody = `{"error":{"code":403,"message":"Make sure you use the official Antigravity client, latest supported version 1.5.29.","status":"PERMISSION_DENIED"}}`
 	relayModel      = "gemini-3-flash"
 )
 
@@ -963,6 +964,7 @@ func TestAntigravityRelayAcceptsOnlyTheOfficialClient(t *testing.T) {
 		"antigravity/cli/1.5.17 (aidev_client; os_type=linux)",
 		"antigravity/cli/1.5.19 (aidev_client; os_type=linux)",
 		"antigravity/cli/1.5.26 (aidev_client; os_type=linux)",
+		"antigravity/cli/1.5.30 (aidev_client; os_type=linux)",
 		"antigravity/1.5.18 (aidev_client)",
 		"curl/8.5.0",
 		"GeminiCLI/0.1.0",
@@ -979,8 +981,8 @@ func TestAntigravityRelayAcceptsOnlyTheOfficialClient(t *testing.T) {
 		t.Fatalf("upstream calls = %d, want 0", len(calls))
 	}
 
-	// Both default supported versions are accepted.
-	for _, userAgent := range []string{relayUA, relayUA1525} {
+	// All default supported versions are accepted.
+	for _, userAgent := range []string{relayUA, relayUA1525, relayUA1529} {
 		resp, body := rt.agy(t, relayRequest{path: "/agy/one/v1internal:loadCodeAssist", body: `{}`, userAgent: userAgent})
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("loadCodeAssist with %q: %d %s", userAgent, resp.StatusCode, body)
@@ -993,7 +995,7 @@ func TestAntigravityRelayAcceptsOnlyTheOfficialClient(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "user@example.com") {
 		t.Fatalf("userinfo: %d %s", resp.StatusCode, body)
 	}
-	if calls := upstream.snapshot(); len(calls) != 3 || calls[2].Path != "/oauth2/v2/userinfo" || calls[2].Token != "token-1" {
+	if calls := upstream.snapshot(); len(calls) != 4 || calls[3].Path != "/oauth2/v2/userinfo" || calls[3].Token != "token-1" {
 		t.Fatalf("upstream calls = %+v, want userinfo with the credential's token", calls)
 	}
 }
@@ -1048,7 +1050,7 @@ func TestAntigravityRelayBlocksOtherClientsWhileOtherProvidersServe(t *testing.T
 	}
 
 	status, body := generate("relay-ag-only-model")
-	if status != http.StatusForbidden || !strings.Contains(body, "Make sure you use the official Antigravity client, latest supported version 1.5.25.") {
+	if status != http.StatusForbidden || !strings.Contains(body, "Make sure you use the official Antigravity client, latest supported version 1.5.29.") {
 		t.Fatalf("Antigravity-only model: %d %s", status, body)
 	}
 	status, body = generate("relay-shared-model")

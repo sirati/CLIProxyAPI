@@ -1525,7 +1525,7 @@ oauth:
       #   upstream-url: "https://daily-cloudcode-pa.googleapis.com" # Cloud Code behind v1internal
       #   aicode-url: "https://aicode.googleapis.com"             # aicode behind v1alpha
       #   userinfo-url: "https://www.googleapis.com/oauth2/v2/userinfo"
-      #   supported-client-versions: ["1.5.18", "1.5.25"]          # other agy versions and clients get 403
+      #   supported-client-versions: ["1.5.18", "1.5.25", "1.5.29"] # other agy versions and clients get 403
       #   block-other-clients: true                               # non-relay requests may not use Antigravity
       #                                                           # credentials; other providers still serve
       #                                                           # models they share (default: true)
