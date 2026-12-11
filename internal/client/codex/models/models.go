@@ -37,6 +37,18 @@ var (
 )
 
 var codexClientAllowedReasoningLevels = map[string]struct{}{
+	"none":       {},
+	"minimal":    {},
+	"low":        {},
+	"medium":     {},
+	"high":       {},
+	"xhigh":      {},
+	"max":        {},
+	"ultra":      {},
+	"persistent": {},
+}
+
+var codexClientPrePersistentAllowedReasoningLevels = map[string]struct{}{
 	"none":    {},
 	"minimal": {},
 	"low":     {},
@@ -912,6 +924,12 @@ func normalizeCodexClientReasoningLevel(rawLevel string, clientVersion string) s
 		}
 		return level
 	}
+	if !supportsPersistentReasoningLevel(clientVersion) {
+		if _, ok := codexClientPrePersistentAllowedReasoningLevels[level]; !ok {
+			return ""
+		}
+		return level
+	}
 	if _, ok := codexClientAllowedReasoningLevels[level]; !ok {
 		return ""
 	}
@@ -927,6 +945,21 @@ func supportsExtendedReasoningLevels(clientVersion string) bool {
 		return true
 	}
 	cmp, ok := compareDottedVersions(clientVersion, "0.144.0")
+	if !ok {
+		return true
+	}
+	return cmp >= 0
+}
+
+// supportsPersistentReasoningLevel reports whether the given clientVersion supports
+// the "persistent" reasoning effort level introduced with gpt-6.3-astra (Codex CLI >= 0.177.0).
+// If the version is empty or unparseable, it returns true to preserve modern features.
+func supportsPersistentReasoningLevel(clientVersion string) bool {
+	clientVersion = strings.TrimSpace(clientVersion)
+	if clientVersion == "" {
+		return true
+	}
+	cmp, ok := compareDottedVersions(clientVersion, "0.177.0")
 	if !ok {
 		return true
 	}
@@ -1001,6 +1034,10 @@ func codexClientReasoningDescription(level string) string {
 		return "Extra high reasoning depth for complex problems"
 	case "max":
 		return "Maximum available reasoning depth for complex problems"
+	case "ultra":
+		return "Maximum reasoning with automatic task delegation"
+	case "persistent":
+		return "Keep working on long-running tasks"
 	default:
 		return level
 	}

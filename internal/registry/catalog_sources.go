@@ -394,6 +394,7 @@ func publishCatalogBytes(data []byte) ([]string, error) {
 	if len(parsed.Meta) == 0 && old != nil {
 		parsed.Meta = old.Meta
 	}
+	preserveEmbeddedCodexAstra63(&parsed)
 	changed := detectChangedProviders(old, &parsed)
 	modelsCatalogStore.mu.Lock()
 	modelsCatalogStore.data = &parsed
@@ -418,7 +419,7 @@ var generalCatalogUpdater = &catalogUpdater{
 var codexCatalogUpdater = &catalogUpdater{
 	fetchWithSource: dynamicCatalogFetcherWithSource(embeddedCodexClientModelsJSON, &codexClientModelsURLs, ValidateCodexClientModelsJSON),
 	publish: func(data []byte) ([]string, error) {
-		_, errLoad := loadCodexClientModelsFromBytes(data, "catalog")
+		_, errLoad := loadCodexClientModelsFromBytes(preserveEmbeddedCodexClientAstra63(data), "catalog")
 		return nil, errLoad
 	},
 }
