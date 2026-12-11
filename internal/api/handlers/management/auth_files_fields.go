@@ -244,6 +244,10 @@ func setSourceAuthFileDisabled(path string, disabled bool) error {
 	}
 	coreauth.NormalizeCredentialMetadata(metadata)
 	metadata["disabled"] = disabled
+	if !disabled {
+		delete(metadata, coreauth.TerminalReasonMetadataKey)
+		delete(metadata, "terminal_at")
+	}
 	raw, errMarshal := json.Marshal(metadata)
 	if errMarshal != nil {
 		return fmt.Errorf("marshal auth file: %w", errMarshal)
@@ -268,6 +272,9 @@ func applyAuthDisabledState(auth *coreauth.Auth, disabled bool) {
 		auth.StatusMessage = ""
 		auth.Unavailable = false
 		auth.LastError = nil
+		// An operator re-enable ends a terminal suspension (after an appeal or
+		// account validation), so background refresh resumes.
+		coreauth.ClearTerminalAccountState(auth)
 	} else if auth.Status == "" {
 		auth.Status = coreauth.StatusActive
 	}
