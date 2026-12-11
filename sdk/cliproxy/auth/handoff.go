@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdkhandoff "github.com/router-for-me/CLIProxyAPI/v8/sdk/handoff"
@@ -113,6 +114,15 @@ func (m *Manager) ApplyHandoffResult(ctx context.Context, data json.RawMessage) 
 	// Ignore synthetic handoff freeze errors forwarded by an older binary so
 	// they never cool down healthy credentials in the new process.
 	if !forwarded.Success && forwarded.Error != nil && strings.Contains(forwarded.Error.Message, handoff.ErrFrozen.Error()) {
+		return nil
+	}
+	// Ignore generic Cloud Code 404 ("Requested entity was not found.")
+	// failures forwarded by an older binary during handoff drain so they cannot
+	// trigger a 12-hour model cooldown in the new process.
+	if !forwarded.Success && forwarded.Error != nil &&
+		forwarded.Error.Code != ErrorCodeForceCooldown &&
+		isAntigravityProvider(forwarded.Provider) &&
+		antigravity.IsGenericNotFoundError(statusCodeFromResult(forwarded.Error), []byte(forwarded.Error.Message)) {
 		return nil
 	}
 	m.MarkResult(ctx, Result{

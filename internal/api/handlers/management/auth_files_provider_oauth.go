@@ -923,19 +923,23 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 			return
 		}
 
-		fetchedProjectID, errProject := authSvc.FetchProjectID(ctx, accessToken)
-		if errProject != nil {
-			log.Errorf("antigravity: failed to fetch project ID: %s", redactSessionProxyInString(errProject.Error(), sessionProxyURL))
-			SetOAuthSessionError(state, "Failed to fetch project ID")
-			return
+		// While the Antigravity relay is on, the official CLI discovers its project.
+		projectID := ""
+		if !antigravity.ProjectDiscoveryOff() {
+			fetchedProjectID, errProject := authSvc.FetchProjectID(ctx, accessToken)
+			if errProject != nil {
+				log.Errorf("antigravity: failed to fetch project ID: %s", redactSessionProxyInString(errProject.Error(), sessionProxyURL))
+				SetOAuthSessionError(state, "Failed to fetch project ID")
+				return
+			}
+			projectID = strings.TrimSpace(fetchedProjectID)
+			if projectID == "" {
+				log.Error("antigravity: project ID discovery returned empty project")
+				SetOAuthSessionError(state, "Failed to fetch project ID")
+				return
+			}
+			log.Infof("antigravity: obtained project ID %s", util.HideAPIKey(projectID))
 		}
-		projectID := strings.TrimSpace(fetchedProjectID)
-		if projectID == "" {
-			log.Error("antigravity: project ID discovery returned empty project")
-			SetOAuthSessionError(state, "Failed to fetch project ID")
-			return
-		}
-		log.Infof("antigravity: obtained project ID %s", util.HideAPIKey(projectID))
 
 		now := time.Now()
 		metadata := map[string]any{
@@ -995,10 +999,16 @@ func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context,
 		SetOAuthSessionError(state, "Failed to verify Google account identity")
 		return
 	}
-	project, errProject := service.FetchLoginProject(credentialCtx, accessToken)
-	if errProject != nil || !antigravity.ValidLoginProjectID(project.ID) {
-		SetOAuthSessionError(state, "Failed to verify project or account eligibility")
-		return
+	// While the Antigravity relay is on, the official CLI discovers its project
+	// and the credential is stored without one.
+	var project antigravity.LoginProject
+	if !antigravity.ProjectDiscoveryOff() {
+		var errProject error
+		project, errProject = service.FetchLoginProject(credentialCtx, accessToken)
+		if errProject != nil || !antigravity.ValidLoginProjectID(project.ID) {
+			SetOAuthSessionError(state, "Failed to verify project or account eligibility")
+			return
+		}
 	}
 	record := sdkAuth.BuildAntigravityLoginAuth(token, email, subject, project)
 	if record == nil || credentialCtx.Err() != nil {
