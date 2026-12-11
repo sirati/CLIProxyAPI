@@ -2,6 +2,7 @@ package claude
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -148,8 +149,10 @@ func TestClaudeLastCredential429AppendsPoolResetTime(t *testing.T) {
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, req)
 
-			if rec.Code != http.StatusTooManyRequests {
-				t.Fatalf("status = %d, want 429; body=%s", rec.Code, rec.Body.String())
+			// An exhausted pool answers with the fork's non-retried 503 that carries
+			// the wrapped 429 and reset time (see limit_reset.go).
+			if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("x-should-retry") != "false" {
+				t.Fatalf("status = %d, want non-retried 503; body=%s", rec.Code, rec.Body.String())
 			}
 			seconds, errParse := strconv.ParseInt(rec.Header().Get("Retry-After"), 10, 64)
 			if errParse != nil || seconds <= 0 {
@@ -164,10 +167,10 @@ func TestClaudeLastCredential429AppendsPoolResetTime(t *testing.T) {
 			if gotType := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.type").String(); gotType != "rate_limit_error" {
 				t.Fatalf("error.type = %q, want rate_limit_error", gotType)
 			}
-			wantDelay := (time.Duration(seconds) * time.Second).String()
-			wantMessage := "This request would exceed your account's monthly spend limit. Please try again later. (retry after " + wantDelay + ")"
-			if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); gotMsg != wantMessage {
-				t.Fatalf("error.message = %q, want %q", gotMsg, wantMessage)
+			reset := time.Duration(seconds) * time.Second
+			wantReset := fmt.Sprintf("(reset after %dh %dm %ds)", int(reset.Hours()), int(reset.Minutes())%60, int(reset.Seconds())%60)
+			if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); !strings.HasPrefix(gotMsg, "[cliproxy] [429]: ") || !strings.Contains(gotMsg, wantReset) {
+				t.Fatalf("error.message = %q, want wrapped 429 with %s", gotMsg, wantReset)
 			}
 		})
 	}
@@ -216,16 +219,17 @@ func TestClaudeLastCredential429PreservesUpstreamResetText(t *testing.T) {
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("status = %d, want 429; body=%s", rec.Code, rec.Body.String())
+	// An exhausted pool answers with the fork's non-retried 503 that wraps the
+	// upstream 429 text and pool reset time (see limit_reset.go).
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("x-should-retry") != "false" {
+		t.Fatalf("status = %d, want non-retried 503; body=%s", rec.Code, rec.Body.String())
 	}
 	seconds, errParse := strconv.ParseInt(rec.Header().Get("Retry-After"), 10, 64)
 	if errParse != nil || seconds <= 0 {
 		t.Fatalf("Retry-After = %q, want positive integer seconds", rec.Header().Get("Retry-After"))
 	}
-	wantDelay := (time.Duration(seconds) * time.Second).String()
-	wantMessage := "Rate limit reached. Quota will reset after 2h. (retry after " + wantDelay + ")"
-	if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); gotMsg != wantMessage {
-		t.Fatalf("error.message = %q, want %q", gotMsg, wantMessage)
+	gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String()
+	if !strings.HasPrefix(gotMsg, "[cliproxy] [429]: ") || !strings.Contains(gotMsg, "Every Claude credential") || !strings.Contains(gotMsg, "(reset after ") {
+		t.Fatalf("error.message = %q, want wrapped 429 with pool reset time", gotMsg)
 	}
 }
