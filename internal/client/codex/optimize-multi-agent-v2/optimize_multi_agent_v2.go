@@ -638,7 +638,7 @@ func codexReasoningMetadata(metadata map[string]any) ([]string, string) {
 func normalizeCodexReasoningEffort(effort string) string {
 	effort = strings.ToLower(strings.TrimSpace(effort))
 	switch effort {
-	case "none", "low", "medium", "high", "xhigh", "max", "ultra":
+	case "none", "low", "medium", "high", "xhigh", "max", "ultra", "persistent":
 		return effort
 	default:
 		return ""
