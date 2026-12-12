@@ -2242,6 +2242,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	scheduleUnauthorizedRefresh := false
 	terminalAntigravityGrant := false
 	codexUsageResetObserved := false
+	sharedClaudeLimit := false
 	subscriptionLapseChanged := false
 	releasedCredentialQuota := false
 	appliedVerification := false
@@ -2284,6 +2285,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		}
 		now = time.Now()
 		responseHeaders := internallogging.GetResponseHeaders(ctx)
+		if auth.Provider == "claude" && !result.SkipQuotaObservation {
+			sharedClaudeLimit = claudeSharedLimit(responseHeaders)
+		}
 		var cooldownRecordsBefore []CooldownStateRecord
 		trackCooldownState := m.cooldownStore != nil
 		if trackCooldownState {
@@ -3162,6 +3166,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	}
 	m.publishErrorEvent(result, authSnapshot)
 	m.updateSessionAffinity(result)
+	if authSnapshot != nil && authSnapshot.Provider == "claude" && (sharedClaudeLimit || (!result.Success && result.CredentialScope && statusCodeFromResult(result.Error) == http.StatusTooManyRequests && !shouldSkipCredentialCooldown(result.Error))) {
+		m.scheduleBankedReset(authSnapshot)
+	}
 	return appliedVerification
 }
 

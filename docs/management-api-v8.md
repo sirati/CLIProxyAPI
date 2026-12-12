@@ -493,6 +493,30 @@ Use Once keeps a credential enabled for refresh and usage observation after it s
 
 The response is `{"status":"ok","disabled":false}`. A bad target or unsupported provider returns 400; an unknown credential returns 404. Existing credentials disabled by older Use Once versions can be restarted with this operation. Manually disabling a credential still disables its normal credential lifecycle.
 
+### Claude banked resets
+
+Use the Quota card to authorize individual uses on one Claude OAuth account. The
+proxy stores the queue in its local KV store. It starts off and works with the
+panel closed. Each entry permits one use. The panel suggests the soonest expiry
+first and defaults to 12 hours. An empty queue revokes permission.
+
+Read `GET /v8/management/credentials/banked-reset?name=claude.json&auth_index=INDEX`.
+Send a `PUT` to the same URL with the revision from the read, ordered grant IDs
+(up to 64), and optionally an absolute RFC 3339 expiry. Without an expiry the
+queue lasts until consumed or cancelled. A conflict requires a fresh read.
+
+```json
+{"revision":"","grants":["first","second"],"until":"2027-01-03T12:00:00Z"}
+```
+
+Arming, shared limit signals and exhausted usage checks trigger a fresh usage
+check. The provider must confirm a shared five-hour or weekly limit and a usable
+grant covering every exhausted shared window. Only the first eligible queued
+entry is submitted. The triggering request may still return a rate limit.
+Following success, remaining entries wait for a healthy usage observation.
+An uncertain or declined claim pauses automation. Verify the provider's balance
+before authorizing another use. Revocation cannot recall a submitted claim.
+
 ### Automatic usage recovery
 
 Enabled Claude and Codex OAuth credentials without usage guards are checked every 15 minutes. Credentials with `use_once` or a positive `min_remaining` stay on a five-minute schedule. A replenishment seen in a Codex usage response or normal response headers triggers an immediate usage check of its other enabled OAuth credentials, even if their next check is not due. A sweep checks each credential at most once.

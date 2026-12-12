@@ -2,13 +2,13 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	log "github.com/sirupsen/logrus"
@@ -207,7 +207,9 @@ func firstGJSON(object ojson.Result, paths ...string) ojson.Result {
 }
 
 type usageGuard struct {
-	cancel context.CancelFunc
+	ctx       context.Context
+	resetting sync.Map
+	cancel    context.CancelFunc
 
 	mu sync.Mutex
 	// holds maps auth ID to the recovery time of the hold this guard set, so a
@@ -229,7 +231,7 @@ func (m *Manager) StartUsageGuard(parent context.Context) {
 		parent = context.Background()
 	}
 	ctx, cancel := context.WithCancel(parent)
-	guard := &usageGuard{cancel: cancel, holds: make(map[string]time.Time), wake: make(chan string, 1)}
+	guard := &usageGuard{ctx: ctx, cancel: cancel, holds: make(map[string]time.Time), wake: make(chan string, 1)}
 	m.mu.Lock()
 	previous := m.usageGuard
 	m.usageGuard = guard
@@ -375,6 +377,13 @@ func (m *Manager) applyUsageCheck(ctx context.Context, guard *usageGuard, auth *
 		return reset // Keep observing usage without restarting request routing.
 	}
 	decision := decideUsageGuard(settings, remaining)
+	if auth.Provider == "claude" && decision.action == usageGuardAllow {
+		if observation.exhausted {
+			m.scheduleBankedReset(auth)
+		} else if observation.available {
+			m.rearmBankedReset(ctx, auth)
+		}
+	}
 	if decision.setLastRemaining {
 		m.setUsageGuardMetadata(ctx, auth.ID, metadataUseOnceLastRemaining, decision.lastRemaining)
 	}
