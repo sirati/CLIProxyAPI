@@ -29,7 +29,17 @@ type BankedResetPlan struct {
 var grantIDPattern = regexp.MustCompile(`^[a-z0-9_-]{1,40}$`)
 
 func resetKey(a *Auth) string {
-	if a == nil || a.Provider != "claude" || a.AuthKind() != AuthKindOAuth {
+	if a == nil || a.AuthKind() != AuthKindOAuth {
+		return ""
+	}
+	if a.Provider == "codex" {
+		account := authMetadataString(a, "account_id")
+		if account == "" {
+			return ""
+		}
+		return "codex-reset:" + kvstore.HashKeyPart(a.ID+"/"+account)
+	}
+	if a.Provider != "claude" {
 		return ""
 	}
 	org := authMetadataString(a, "organization_uuid")
@@ -103,7 +113,7 @@ func (m *Manager) ConfigureBankedReset(ctx context.Context, a *Auth, edit *Banke
 			return r.BankedResetPlan, errors.New("account or permission unavailable")
 		}
 		for _, id := range edit.Grants {
-			if !grantIDPattern.MatchString(id) {
+			if !grantIDPattern.MatchString(id) || (a.Provider == "codex" && id != "codex_rate_limits") {
 				return r.BankedResetPlan, errors.New("invalid grant")
 			}
 		}
@@ -167,6 +177,10 @@ func (s resetStatus) selectGrant(queue []string, now time.Time) int {
 			if g.ID != id || g.Left == 0 || g.Paused || !g.Usable || (g.Starts != nil && g.Starts.After(now)) || (g.Ends != nil && !g.Ends.After(now)) {
 				continue
 			}
+			// A combined grant is a weekly reset even when it also clears five hours.
+			if *long < 100 && (len(g.Clears) != 1 || g.Clears[0] != "five_hour") {
+				continue
+			}
 			if *short >= 100 && !slices.Contains(g.Clears, "five_hour") || *long >= 100 && !slices.Contains(g.Clears, "seven_day") {
 				continue
 			}
@@ -181,13 +195,20 @@ func (m *Manager) resetRequest(ctx context.Context, a *Auth, path string, data [
 	if data != nil {
 		method = http.MethodPost
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "https://api.anthropic.com"+path, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, method, path, bytes.NewReader(data))
 	if err != nil {
 		return false
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Anthropic-Beta", "oauth-2025-04-20")
-	req.Header.Set("User-Agent", "claude-cli/2.1.280 (external, cli)")
+	if a.Provider == "codex" {
+		req.Header.Set("Chatgpt-Account-Id", authMetadataString(a, "account_id"))
+		req.Header.Set("User-Agent", codexUsageUserAgent)
+		req.Header.Set("Originator", "codex-tui")
+		req.Header.Set("Accept", "application/json")
+	} else {
+		req.Header.Set("Anthropic-Beta", "oauth-2025-04-20")
+		req.Header.Set("User-Agent", "claude-cli/2.1.280 (external, cli)")
+	}
 	resp, err := m.HttpRequest(ctx, a, req)
 	if err != nil {
 		return false
@@ -246,19 +267,33 @@ func (m *Manager) tryBankedReset(ctx context.Context, a *Auth) {
 	if err != nil || r.State != "armed" || len(r.Grants) == 0 || !canReset(a) {
 		return
 	}
-	var status resetStatus
-	if !m.resetRequest(ctx, a, "/api/oauth/usage?cedar_ember=1&skip_spend=1", nil, &status) {
-		return
-	}
-	i := status.selectGrant(r.Grants, time.Now())
-	if i < 0 {
-		return
+	var i int
+	var endpoint string
+	var payload map[string]string
+	if a.Provider == "codex" {
+		var usage codexResetUsage
+		if !m.resetRequest(ctx, a, codexUsageURL, nil, &usage) || !usage.canSpend(time.Now()) {
+			return
+		}
+		endpoint = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume"
+		payload = map[string]string{"redeem_request_id": uuid.NewString()}
+	} else {
+		var status resetStatus
+		if !m.resetRequest(ctx, a, claudeUsageURL+"?cedar_ember=1&skip_spend=1", nil, &status) {
+			return
+		}
+		i = status.selectGrant(r.Grants, time.Now())
+		if i < 0 {
+			return
+		}
+		endpoint = "https://api.anthropic.com/api/organizations/" + authMetadataString(a, "organization_uuid") + "/reset_rate_limits"
+		payload = map[string]string{"program": "cedar_ember", "grant_id": r.Grants[i], "request_id": uuid.NewString()}
 	}
 	current, _ := m.GetByID(a.ID)
 	if !canReset(current) || resetKey(current) != r.key || current.RegistrationEpoch != a.RegistrationEpoch || current.CredentialVersion != a.CredentialVersion || handoffFrozen(ctx) != nil {
 		return
 	}
-	data, err := json.Marshal(map[string]string{"program": "cedar_ember", "grant_id": r.Grants[i], "request_id": uuid.NewString()})
+	data, err := json.Marshal(payload)
 	if err != nil {
 		return
 	}
@@ -269,11 +304,21 @@ func (m *Manager) tryBankedReset(ctx context.Context, a *Auth) {
 	}
 	var result struct {
 		Result string `json:"result"`
+		Code   string `json:"code"`
 	}
 	if r.Until != nil && !r.Until.After(time.Now()) {
 		return
 	}
-	if !m.resetRequest(ctx, current, "/api/organizations/"+authMetadataString(current, "organization_uuid")+"/reset_rate_limits", data, &result) {
+	if !m.resetRequest(ctx, current, endpoint, data, &result) {
+		return
+	}
+	if a.Provider == "codex" {
+		result.Result = result.Code
+		if result.Code == "already_redeemed" {
+			result.Result = "reset"
+		}
+	}
+	if result.Result == "" {
 		return
 	}
 	if result.Result != "reset" {
@@ -306,4 +351,51 @@ func (m *Manager) rearmBankedReset(ctx context.Context, a *Auth) {
 	if err := r.save(ctx); err != nil {
 		log.Warn("banked reset: failed to resume queue")
 	}
+}
+
+// Codex chooses the credit. Only an explicitly identified account-wide week
+// can authorize the consume endpoint, never a short or additional model window.
+type codexResetWindow struct {
+	Seconds int64   `json:"limit_window_seconds"`
+	Used    float64 `json:"used_percent"`
+	ResetAt *int64  `json:"reset_at"`
+}
+type codexResetUsage struct {
+	Rate struct {
+		Primary   *codexResetWindow `json:"primary_window"`
+		Secondary *codexResetWindow `json:"secondary_window"`
+		Allowed   *bool             `json:"allowed"`
+		Reached   *bool             `json:"limit_reached"`
+	} `json:"rate_limit"`
+	Credits struct {
+		Available  *int `json:"available_count"`
+		Applicable *int `json:"applicable_available_count"`
+	} `json:"rate_limit_reset_credits"`
+}
+
+func (u codexResetUsage) canSpend(now time.Time) bool {
+	r, c := u.Rate, u.Credits
+	if r.Reached == nil || !*r.Reached || (r.Allowed != nil && *r.Allowed) {
+		return false
+	}
+	if c.Available != nil && *c.Available <= 0 || c.Applicable != nil && *c.Applicable <= 0 {
+		return false
+	}
+	for _, w := range []*codexResetWindow{r.Primary, r.Secondary} {
+		if w != nil && w.Seconds == codexWeekSeconds && w.Used == 100 && (w.ResetAt == nil || *w.ResetAt > now.Unix()) {
+			return true
+		}
+	}
+	return false
+}
+
+func codexWeeklyLimit(headers http.Header) bool {
+	for _, prefix := range []string{"X-Codex-Primary-", "X-Codex-Secondary-"} {
+		if headers.Get(prefix+"Window-Minutes") == "10080" {
+			if used, err := strconv.ParseFloat(headers.Get(prefix+"Used-Percent"), 64); err == nil && used >= 100 {
+				return true
+			}
+		}
+	}
+	return false
 }

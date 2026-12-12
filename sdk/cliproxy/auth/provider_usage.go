@@ -331,13 +331,21 @@ func parseUsageObservation(provider string, body []byte) (usageObservation, erro
 		return observation, err
 	}
 	rate := firstGJSON(ojson.ParseBytes(body), "rate_limit", "rateLimit")
+	observation.exhausted = observation.weeklyUsed >= 100
 	observation.signals = make(map[string]string)
 	observation.available = true
+	// Some Codex accounts have just a weekly primary window.
+	primary := firstGJSON(rate, "primary_window", "primaryWindow")
+	weeklyOnly := firstGJSON(primary, "limit_window_seconds", "limitWindowSeconds").Int() == codexWeekSeconds &&
+		firstGJSON(rate, "secondary_window", "secondaryWindow").Type == ojson.Null
 	for _, entry := range []struct {
 		name string
 		keys []string
 	}{{"primary", []string{"primary_window", "primaryWindow"}}, {"secondary", []string{"secondary_window", "secondaryWindow"}}} {
 		window := firstGJSON(rate, entry.keys...)
+		if weeklyOnly && entry.name == "secondary" {
+			continue
+		}
 		used := firstGJSON(window, "used_percent", "usedPercent")
 		if used.Type != ojson.Number || used.Float() < 0 || used.Float() >= 100 {
 			observation.available = false

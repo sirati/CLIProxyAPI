@@ -377,7 +377,7 @@ func (m *Manager) applyUsageCheck(ctx context.Context, guard *usageGuard, auth *
 		return reset // Keep observing usage without restarting request routing.
 	}
 	decision := decideUsageGuard(settings, remaining)
-	if auth.Provider == "claude" && decision.action == usageGuardAllow {
+	if decision.action == usageGuardAllow {
 		if observation.exhausted {
 			m.scheduleBankedReset(auth)
 		} else if observation.available {

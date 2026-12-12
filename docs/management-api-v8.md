@@ -503,9 +503,9 @@ Use Once keeps a credential enabled for refresh and usage observation after it s
 
 The response is `{"status":"ok","disabled":false}`. A bad target or unsupported provider returns 400; an unknown credential returns 404. Existing credentials disabled by older Use Once versions can be restarted with this operation. Manually disabling a credential still disables its normal credential lifecycle.
 
-### Claude banked resets
+### Claude banked resets and Codex reset credits
 
-Use the Quota card to authorize individual uses on one Claude OAuth account. The
+Use the Quota card to authorize individual uses on one Claude or Codex OAuth account. The
 proxy stores the queue in its local KV store. It starts off and works with the
 panel closed. Each entry permits one use. The panel suggests the soonest expiry
 first and defaults to 12 hours. An empty queue revokes permission.
@@ -519,9 +519,15 @@ queue lasts until consumed or cancelled. A conflict requires a fresh read.
 {"revision":"","grants":["first","second"],"until":"2027-01-03T12:00:00Z"}
 ```
 
+For Codex, repeat `"codex_rate_limits"` once per authorized use in `grants`.
+Codex chooses the credit. The proxy requires a confirmed account limit and
+100% usage on an explicit seven-day window in the base rate limit. Five-hour,
+monthly and model-specific windows cannot trigger redemption on their own.
+
 Arming, shared limit signals and exhausted usage checks trigger a fresh usage
-check. The provider must confirm a shared five-hour or weekly limit and a usable
-grant covering every exhausted shared window. Only the first eligible queued
+check. Claude must confirm a usable grant covering every exhausted shared window.
+While weekly budget remains, only a grant clearing the five-hour window alone
+can be spent. Only the first eligible queued
 entry is submitted. The triggering request may still return a rate limit.
 Following success, remaining entries wait for a healthy usage observation.
 An uncertain or declined claim pauses automation. Verify the provider's balance

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 )
@@ -30,6 +31,9 @@ func (e *bankedExecutor) HttpRequest(ctx context.Context, a *Auth, req *http.Req
 	if req.Method == "POST" {
 		raw, _ := io.ReadAll(req.Body)
 		e.grant.Store(ojson.GetBytes(raw, "grant_id").String())
+		if a.Provider == "codex" && req.URL.String() == "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume" && req.Header.Get("Chatgpt-Account-Id") == "acct" && ojson.GetBytes(raw, "redeem_request_id").String() != "" {
+			e.grant.Store("codex_rate_limits")
+		}
 		e.posts.Add(1)
 		body = e.answer
 	} else if e.before != nil {
@@ -121,6 +125,7 @@ func TestBankedReset(t *testing.T) {
 		t.Fatal("spent twice on one exhaustion")
 	}
 	m.rearmBankedReset(ctx, current)
+	e.status = strings.Replace(fullStatus, "40", "100", 1)
 	e.answer = "invalid"
 	m.tryBankedReset(ctx, current)
 	m.tryBankedReset(ctx, current)
@@ -137,5 +142,72 @@ func TestBankedResetSharedSignals(t *testing.T) {
 				t.Fatalf("incorrect scope for %s %s", key, suffix)
 			}
 		}
+	}
+}
+
+func TestBankedResetProtectsWeeklyGrant(t *testing.T) {
+	var s resetStatus
+	if err := json.Unmarshal([]byte(fullStatus), &s); err != nil {
+		t.Fatal(err)
+	}
+	if s.selectGrant([]string{"a"}, time.Now()) != -1 {
+		t.Fatal("combined reset would be spent on five-hour exhaustion")
+	}
+	if s.selectGrant([]string{"a", "b"}, time.Now()) != 1 {
+		t.Fatal("should skip weekly grant and spend short-only grant")
+	}
+	*s.Long.Used = 100
+	if s.selectGrant([]string{"b", "a"}, time.Now()) != 1 {
+		t.Fatal("both windows need a combined reset")
+	}
+}
+
+func TestCodexWeeklyBankedReset(t *testing.T) {
+	if err := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "state.db")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := kvstore.ShutdownLocal(); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx := t.Context()
+	a := &Auth{ID: "codex-test", Provider: "codex", Metadata: map[string]any{"account_id": "acct"}}
+	m, base, _ := newUsageGuardManager(t, "codex", "gpt", a)
+	e := &bankedExecutor{usageGuardExecutor: base, answer: `{"code":"reset"}`}
+	m.RegisterExecutor(e)
+	a, _ = m.GetByID(a.ID)
+	const weekly = `{"rate_limit":{"allowed":false,"limit_reached":true,"primary_window":{"used_percent":100,"limit_window_seconds":18000},"secondary_window":{"used_percent":100,"limit_window_seconds":604800}},"rate_limit_reset_credits":{"available_count":2,"applicable_available_count":1}}`
+	e.status = weekly
+	m.tryBankedReset(ctx, a)
+	if e.posts.Load() != 0 {
+		t.Fatal("spent without permission")
+	}
+	if _, err := m.ConfigureBankedReset(ctx, a, &BankedResetPlan{Grants: []string{"codex_rate_limits", "codex_rate_limits"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{
+		strings.Replace(weekly, "100,\"limit_window_seconds\":604800", "99,\"limit_window_seconds\":604800", 1),
+		strings.Replace(weekly, "604800", "18000", 1),
+		strings.Replace(weekly, "604800", "2592000", 1),
+		strings.Replace(weekly, "604800", "604800,\"reset_at\":1", 1),
+		strings.Replace(weekly, "true", "false", 1),
+		strings.Replace(weekly, "count\":1", "count\":0", 1),
+		strings.Replace(weekly, "rate_limit\"", "additional_rate_limits\"", 1),
+	} {
+		e.status = body
+		m.tryBankedReset(ctx, a)
+		if e.posts.Load() != 0 {
+			t.Fatalf("unsafe claim: %s", body)
+		}
+	}
+	e.status = `{"rate_limit":{"allowed":false,"limit_reached":true,"primary_window":{"used_percent":100,"limit_window_seconds":604800},"secondary_window":null}}`
+	exhaustUsage(t, m, a, "gpt")
+	m.tryBankedReset(ctx, a)
+	m.tryBankedReset(ctx, a)
+	p, err := m.ConfigureBankedReset(ctx, a, nil)
+	current, _ := m.GetByID(a.ID)
+	if err != nil || p.State != "waiting" || len(p.Grants) != 1 || current.Quota.Exceeded || e.posts.Load() != 1 || e.grant.Load() != "codex_rate_limits" {
+		t.Fatalf("claim failure %+v %v", p, err)
 	}
 }
