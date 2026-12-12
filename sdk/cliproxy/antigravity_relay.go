@@ -29,8 +29,10 @@ func (s *Service) applyAntigravityRelayConfig(cfg *config.Config) {
 	if s != nil && s.coreManager != nil {
 		if relay.Enabled {
 			antigravityrelay.SetQuotaRecoveryCallback(s.coreManager.ClearAntigravityModelQuotaCooldowns)
+			antigravityrelay.SetSummaryCallback(s.coreManager.ObserveGeminiSummary)
 		} else {
 			antigravityrelay.SetQuotaRecoveryCallback(nil)
+			antigravityrelay.SetSummaryCallback(nil)
 		}
 	}
 	misc.SetAntigravityVersionFetchPaused(relay.Enabled)

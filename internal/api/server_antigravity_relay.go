@@ -124,9 +124,14 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 			return
 		}
 
-		principal, ok := s.authenticateAntigravityRelay(c, relayCfg)
-		if !ok {
-			return
+		pin, private := c.Request.Context().Value(weeklyPin{}).(weeklyPin)
+		principal := "weekly-" + instance
+		if !private {
+			var ok bool
+			principal, ok = s.authenticateAntigravityRelay(c, relayCfg)
+			if !ok {
+				return
+			}
 		}
 		versions := relayCfg.EffectiveSupportedClientVersions()
 		// agy makes its userinfo call with Go's default user agent, so only the
@@ -166,6 +171,17 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 		}
 
 		model := antigravityrelay.ExtractRequestModel(api, body)
+		if private {
+			if configured, ok := metadata[cliproxyexecutor.PinnedAuthMetadataKey]; ok && configured != pin.id {
+				c.AbortWithStatus(http.StatusForbidden)
+				return
+			}
+			if antigravityrelay.GenerateMethod(call) && (pin.model == "" || model != pin.model) {
+				c.AbortWithStatus(http.StatusForbidden)
+				return
+			}
+			metadata[cliproxyexecutor.PinnedAuthMetadataKey] = pin.id
+		}
 		stream := call == "streamGenerateContent" || strings.Contains(c.Request.URL.RawQuery, "alt=sse")
 
 		var answerMu sync.Mutex

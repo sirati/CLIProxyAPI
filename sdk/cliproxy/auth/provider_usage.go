@@ -32,6 +32,7 @@ const (
 )
 
 type usageObservation struct {
+	week       *weeklyReading
 	exhausted  bool
 	weeklyUsed float64
 	available  bool
@@ -241,7 +242,7 @@ func (m *Manager) ObserveUsageCheck(ctx context.Context, before *Auth, target *u
 	if guard == nil {
 		return // Not running locally, for example during a handoff.
 	}
-	guard.recordUsageCheck(before.ID, now)
+	guard.recordUsageCheck(before, now)
 	settings, _ := usageGuardSettingsOf(before)
 	if m.applyUsageCheck(ctx, guard, before, settings, observation) {
 		m.wakeCodexUsagePeers(before.ID)
@@ -350,6 +351,9 @@ func parseUsageObservation(provider string, body []byte) (usageObservation, erro
 		if used.Type != ojson.Number || used.Float() < 0 || used.Float() >= 100 {
 			observation.available = false
 		}
+		if used.Type == ojson.Number && firstGJSON(window, "limit_window_seconds", "limitWindowSeconds").Int() == codexWeekSeconds {
+			observation.week = &weeklyReading{Used: used.Float(), Reset: firstGJSON(window, "reset_at", "resetAt").Int()}
+		}
 		if used.Type == ojson.Number {
 			observation.signals[http.CanonicalHeaderKey("x-codex-"+entry.name+"-used-percent")] = used.Raw
 		}
@@ -410,15 +414,35 @@ func (u *usageGuard) observeCodexUsage(auth *Auth, signals map[string]string) bo
 func (u *usageGuard) usageCheckDue(auth *Auth, now time.Time) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return !u.lastChecks[auth.ID].Add(credentialUsageInterval(auth)).After(now)
+	d, ok := u.schedule[auth.ID]
+	base := credentialUsageInterval(auth)
+	if !ok {
+		// Check guards immediately so the initial threshold is enforced before use.
+		if u.jitter == nil || base != usageRecoveryInterval {
+			return true
+		}
+		u.setDeadline(auth.ID, now, base)
+		return false
+	}
+	if d.interval != base {
+		u.setDeadline(auth.ID, d.last, base)
+	}
+	return !u.schedule[auth.ID].next.After(now)
 }
-func (u *usageGuard) recordUsageCheck(authID string, now time.Time) {
+func (u *usageGuard) setDeadline(id string, now time.Time, base time.Duration) {
+	if u.schedule == nil {
+		u.schedule = make(map[string]usageDeadline)
+	}
+	wait := base
+	if u.jitter != nil {
+		wait = u.jitter(base)
+	}
+	u.schedule[id] = usageDeadline{last: now, next: now.Add(wait), interval: base}
+}
+func (u *usageGuard) recordUsageCheck(a *Auth, now time.Time) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.lastChecks == nil {
-		u.lastChecks = make(map[string]time.Time)
-	}
-	u.lastChecks[authID] = now
+	u.setDeadline(a.ID, now, credentialUsageInterval(a))
 }
 
 // wakeCodexUsagePeers is nonblocking on the request path. The single usage
