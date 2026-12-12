@@ -47,6 +47,7 @@ func (s *Server) registerManagementV8Routes() {
 	v8.GET("/routing/model-definitions/:channel", s.mgmt.GetStaticModelDefinitions)
 	v8.POST("/routing/model-definitions/refresh", s.mgmt.RefreshModelDefinitions)
 	v8.GET("/antigravity/quota", s.mgmt.GetAntigravityQuota)
+	v8.POST("/antigravity/quota/refresh", s.antigravityQuotaRefresh(s.runWeeklyHarness))
 	v8.GET("/antigravity/relay/sessions", s.mgmt.GetAntigravityRelaySessions)
 	v8.POST("/models/refresh", s.mgmt.RefreshModelDefinitions)
 
