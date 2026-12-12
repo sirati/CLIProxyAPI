@@ -2754,7 +2754,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	recheckRefresh := false
 	terminalAntigravityGrant := false
 	codexUsageResetObserved := false
-	sharedClaudeLimit := false
+	sharedResetLimit := false
 	subscriptionLapseChanged := false
 	releasedCredentialQuota := false
 	appliedVerification := false
@@ -2799,7 +2799,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		now = time.Now()
 		responseHeaders := internallogging.GetResponseHeaders(ctx)
 		if auth.Provider == "claude" && !result.SkipQuotaObservation {
-			sharedClaudeLimit = claudeSharedLimit(responseHeaders)
+			sharedResetLimit = claudeSharedLimit(responseHeaders)
+		} else if auth.Provider == "codex" && !result.SkipQuotaObservation {
+			sharedResetLimit = codexWeeklyLimit(responseHeaders)
 		}
 		var cooldownRecordsBefore []CooldownStateRecord
 		trackCooldownState := m.cooldownStore != nil
@@ -2909,7 +2911,8 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	if snapshot == nil {
 		m.updateSessionAffinity(result)
 	}
-	if authSnapshot != nil && authSnapshot.Provider == "claude" && (sharedClaudeLimit || (!result.Success && result.CredentialScope && statusCodeFromResult(result.Error) == http.StatusTooManyRequests && !shouldSkipCredentialCooldown(result.Error))) {
+	quotaFailure := !result.Success && statusCodeFromResult(result.Error) == http.StatusTooManyRequests && !shouldSkipCredentialCooldown(result.Error)
+	if authSnapshot != nil && (sharedResetLimit || quotaFailure && (result.CredentialScope || authSnapshot.Provider == "codex" && explicitUsageExhaustion(result.Error))) {
 		m.scheduleBankedReset(authSnapshot)
 	}
 	return appliedVerification

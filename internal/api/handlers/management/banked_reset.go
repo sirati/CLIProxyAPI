@@ -10,8 +10,8 @@ import (
 func (h *Handler) BankedReset(c *gin.Context) {
 	index := c.Query("auth_index")
 	a, ok := h.lookupAuthFile(c.Query("name"), index)
-	if index == "" || !ok || a.Provider != "claude" || a.AuthKind() != coreauth.AuthKindOAuth {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Claude OAuth account required"})
+	if index == "" || !ok || (a.Provider != "claude" && a.Provider != "codex") || a.AuthKind() != coreauth.AuthKindOAuth {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Claude or Codex OAuth account required"})
 		return
 	}
 	var edit *coreauth.BankedResetPlan
