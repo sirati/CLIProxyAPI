@@ -133,6 +133,7 @@ var (
 	quotaEntries          = map[string]*quotaEntry{}
 	exhaustedEntries      = map[string]*exhaustedEntry{}
 	quotaRecoveryCallback func(authID string, models []string)
+	summaryCallback       func(string)
 	quotaNow              = time.Now
 )
 
@@ -204,6 +205,12 @@ func SetQuotaRecoveryCallback(cb func(authID string, models []string)) {
 	quotaMu.Unlock()
 }
 
+func SetSummaryCallback(cb func(string)) {
+	quotaMu.Lock()
+	defer quotaMu.Unlock()
+	summaryCallback = cb
+}
+
 func quotaKVKey(authID string) string { return quotaKVPrefix + kvstore.HashKeyPart(authID) }
 
 // entryLocked returns the entry of authID, reading the persisted snapshot the
@@ -245,12 +252,14 @@ func CaptureQuota(authID, method string, body []byte) bool {
 	}
 	queriedAt := quotaNow().UTC().Format(time.RFC3339)
 	var apply func(*QuotaSnapshot)
+	freshSummary := false
 	switch method {
 	case MethodFetchAvailableModels:
 		items := parseModelQuota(root.Get("models"))
 		apply = func(s *QuotaSnapshot) { s.Models = ModelsQuota{QueriedAt: &queriedAt, Items: items} }
 	case MethodRetrieveUserQuotaSummary:
 		groups := parseQuotaSummary(root)
+		freshSummary = len(groups) > 0
 		apply = func(s *QuotaSnapshot) { s.Summary = SummaryQuota{QueriedAt: &queriedAt, Groups: groups} }
 	case MethodLoadCodeAssist:
 		credits := parseCredits(root)
@@ -265,6 +274,7 @@ func CaptureQuota(authID, method string, body []byte) bool {
 		apply = func(s *QuotaSnapshot) { s.Credits = credits }
 	case MethodFetchQuotaStatus:
 		groups := parseQuotaSummary(root)
+		freshSummary = len(groups) > 0
 		items := parseModelQuota(root.Get("models"))
 		if len(groups) == 0 && len(items) == 0 {
 			return false
@@ -292,9 +302,13 @@ func CaptureQuota(authID, method string, body []byte) bool {
 		recovered = reconcileExhaustedQuotaLocked(authID, method, entry.snapshot, now)
 		cb = quotaRecoveryCallback
 	}
+	notify := summaryCallback
 	quotaMu.Unlock()
 	if len(recovered) > 0 && cb != nil {
 		cb(authID, recovered)
+	}
+	if freshSummary && notify != nil {
+		notify(authID)
 	}
 	return true
 }
@@ -306,6 +320,7 @@ func ResetQuotaForTest() {
 	exhaustedEntries = map[string]*exhaustedEntry{}
 	projectEntries = map[string]*projectEntry{}
 	quotaRecoveryCallback = nil
+	summaryCallback = nil
 	quotaMu.Unlock()
 	ResetIsolationForTest()
 }

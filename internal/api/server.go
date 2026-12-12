@@ -307,6 +307,9 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 		ReadHeaderTimeout: muxSniffDeadline,
 	}
 	s.configureHandoff()
+	if authManager != nil {
+		authManager.SetWeeklyHarness(s.runWeeklyHarness)
+	}
 
 	return s
 }

@@ -174,6 +174,7 @@ retain the corresponding business operation's fields.
 | `/routing/session-affinity` | DELETE | Release session-affinity bindings for one `session_id` or one credential (`auth_index` / `name`). |
 | `/routing/outage-backoff` | GET, DELETE | List (`GET`) or clear (`DELETE`, optional `auth_index` and/or `model` query or JSON filters) active outage backoffs: `{observed_at, backoffs: [{auth_index, model, interval_ms, next_retry_in_ms, waiting, probing}]}`. |
 | `/routing/model-definitions/<channel>` | GET | Get model definitions. |
+| `/antigravity/quota/refresh` | POST | Run the official AGY usage command for eligible relay accounts. |
 | `/antigravity/quota` | GET | Quota of each Antigravity credential, read from answers the Antigravity relay passed on; see [Antigravity relay](#antigravity-relay). |
 | `/antigravity/relay/sessions` | GET | Which Antigravity account each relayed agy instance is bound to; see [Antigravity relay](#antigravity-relay). |
 | `/observability/logs` | GET, DELETE | Read or clear application logs. |
@@ -224,6 +225,8 @@ then one session bound to one account. While the relay is enabled,
 official CLI may call Google with them.
 
 #### Antigravity quota
+
+`POST /v8/management/antigravity/quota/refresh` accepts an empty object. With the relay enabled, it runs `agy usage --json` for eligible OAuth accounts, honoring any configured credential pin. At most four checks run at once. The response gives counts such as `{"refreshed":2,"failed":1}`. Read the quota endpoint below for the resulting samples and their timestamps. Failed checks leave previous readings available. A concurrent refresh returns 409 and a disabled relay returns 404.
 
 `GET /v8/management/antigravity/quota` lists the quota of every Antigravity
 credential as the relay read it from Cloud Code answers on their way to agy.
@@ -528,15 +531,41 @@ Arming, shared limit signals and exhausted usage checks trigger a fresh usage
 check. Claude must confirm a usable grant covering every exhausted shared window.
 While weekly budget remains, only a grant clearing the five-hour window alone
 can be spent. Only the first eligible queued
-entry is submitted. The triggering request may still return a rate limit.
+entry is submitted. A request rejected before output waits for a confirmed reset and retries
+once on the same credential. Concurrent requests share the claim. A declined
+or uncertain reset follows normal error handling. Streams that already sent
+output cannot be replayed safely.
 Following success, remaining entries wait for a healthy usage observation.
 An uncertain or declined claim pauses automation. Verify the provider's balance
 before authorizing another use. Revocation cannot recall a submitted claim.
 
 ### Automatic usage recovery
 
-Enabled Claude and Codex OAuth credentials without usage guards are checked every 15 minutes. Credentials with `use_once` or a positive `min_remaining` stay on a five-minute schedule. A replenishment seen in a Codex usage response or normal response headers triggers an immediate usage check of its other enabled OAuth credentials, even if their next check is not due. A sweep checks each credential at most once.
+Each ordinary Claude and Codex check is scheduled independently 8–22 minutes
+after the last check, with millisecond jitter. Credentials with `use_once` or
+a positive `min_remaining` are checked immediately at startup and then every
+4–6 minutes. Lapsed subscriptions keep their separate schedule. A replenishment seen in a Codex usage response or normal response headers triggers an immediate usage check of its other enabled OAuth credentials, even if their next check is not due. A sweep checks each credential at most once.
 
 Fresh successful usage responses can release upstream quota cooldowns before their stored deadlines. Both base usage windows must show quota remaining. Incomplete responses, rate-limit responses, newer failures, permanent authentication failures, independent model cooldowns, and Use Once routing stops do not get cleared by these checks.
 
 Claude's `oauth_not_allowed_for_organization` error stops automatic usage polling and persists `usage_polling_blocked: "oauth_not_allowed_for_organization"` in the auth file. Generic 429s do not set this stop. After renewing the subscription, replace or reauthenticate the credential and remove this field using the credential fields API. Any still-recorded organization-access rejection must also be cleared before automatic polling resumes. Manual status requests remain available.
+
+### Weekly starter conversations
+
+Under `routing`, set `agy-usage-polling: true` to run `agy usage --json` on
+the ordinary randomized schedule for each eligible Antigravity relay account.
+Set `codex-weekly-starter: gpt-6.3-astra` or
+`gemini-weekly-starter: gemini-4-neon-high` to start that provider's week.
+The Gemini option also enables AGY checks. Omit the model to disable prompts.
+
+A fresh weekly reading going from used to entirely unused triggers two
+billable turns, "Hi" and then "How are you doing?" in the same conversation.
+The first reading only establishes a baseline. The local KV store records the
+transition before launch so restarts cannot repeat it. A confirmed Codex credit
+used for a waiting request suppresses the extra conversation. Five-hour,
+monthly and model-specific readings do not start a week.
+
+The server requires Codex on PATH and, for AGY, the NixOS
+`/run/wrappers/bin/agy-namespace` launcher and an enabled relay. Each CLI gets
+a temporary home and private loopback endpoint pinned to the selected account.
+No provider credentials are copied into the temporary home.

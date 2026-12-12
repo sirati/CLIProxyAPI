@@ -2473,6 +2473,12 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	}
 	m.publishErrorEvent(result, authSnapshot)
 	m.updateSessionAffinity(result)
+	if authSnapshot != nil && !result.SkipQuotaObservation && result.Success && authSnapshot.Provider == "codex" && m.starterModel(authSnapshot) != "" {
+		// A successful client turn is already the first use of any new window.
+		if w := codexHeaderWeek(internallogging.GetResponseHeaders(ctx)); w != nil {
+			m.recordWeek(ctx, authSnapshot, *w)
+		}
+	}
 	quotaFailure := !result.Success && statusCodeFromResult(result.Error) == http.StatusTooManyRequests && !shouldSkipCredentialCooldown(result.Error)
 	if authSnapshot != nil && (sharedResetLimit || quotaFailure && (result.CredentialScope || authSnapshot.Provider == "codex" && explicitUsageExhaustion(result.Error))) {
 		m.scheduleBankedReset(authSnapshot)

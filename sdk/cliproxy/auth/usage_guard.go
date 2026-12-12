@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"sync"
@@ -209,20 +210,52 @@ func firstGJSON(object ojson.Result, paths ...string) ojson.Result {
 type usageGuard struct {
 	ctx       context.Context
 	resetting sync.Map
+	completed sync.Map
+	jobs      sync.Map
 	cancel    context.CancelFunc
 
 	mu sync.Mutex
 	// holds maps auth ID to the recovery time of the hold this guard set, so a
 	// release never clears a cooldown that came from an upstream 429.
 	holds         map[string]time.Time
-	lastChecks    map[string]time.Time
+	schedule      map[string]usageDeadline
+	jitter        func(time.Duration) time.Duration
 	codexUsage    map[string]map[string]string
 	wake          chan string
 	probeFailures map[string]usageProbeFailure
 }
 
-// StartUsageGuard checks guarded credentials every five minutes and other OAuth
-// credentials every fifteen minutes, revalidating upstream quota cooldowns.
+type usageDeadline struct {
+	last, next time.Time
+	interval   time.Duration
+}
+
+func jitterUsage(base time.Duration) time.Duration {
+	var spread time.Duration
+	switch base {
+	case usageGuardInterval:
+		spread = time.Minute
+	case usageRecoveryInterval:
+		spread = 7 * time.Minute
+	default:
+		return base
+	}
+	return base - spread + time.Duration(rand.Int64N(2*spread.Milliseconds()+1))*time.Millisecond
+}
+
+func (u *usageGuard) nextDelay(now time.Time) time.Duration {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	delay := time.Minute // Also discover newly registered credentials and changed guards.
+	for _, d := range u.schedule {
+		if left := d.next.Sub(now); left > 0 && left < delay {
+			delay = left
+		}
+	}
+	return delay
+}
+
+// StartUsageGuard assigns an independent deadline after each check.
 func (m *Manager) StartUsageGuard(parent context.Context) {
 	if m == nil {
 		return
@@ -231,7 +264,7 @@ func (m *Manager) StartUsageGuard(parent context.Context) {
 		parent = context.Background()
 	}
 	ctx, cancel := context.WithCancel(parent)
-	guard := &usageGuard{ctx: ctx, cancel: cancel, holds: make(map[string]time.Time), wake: make(chan string, 1)}
+	guard := &usageGuard{jitter: jitterUsage, ctx: ctx, cancel: cancel, holds: make(map[string]time.Time), wake: make(chan string, 1)}
 	m.mu.Lock()
 	previous := m.usageGuard
 	m.usageGuard = guard
@@ -240,14 +273,15 @@ func (m *Manager) StartUsageGuard(parent context.Context) {
 		previous.cancel()
 	}
 	go func() {
-		ticker := time.NewTicker(usageGuardInterval)
-		defer ticker.Stop()
+		timer := time.NewTimer(time.Minute)
+		defer timer.Stop()
 		m.pollUsageGuards(ctx, guard, time.Now(), false, "", false)
 		for {
+			timer.Reset(guard.nextDelay(time.Now()))
 			select {
 			case <-ctx.Done():
 				return
-			case now := <-ticker.C:
+			case now := <-timer.C:
 				m.pollUsageGuards(ctx, guard, now, false, "", false)
 			case source := <-guard.wake:
 				m.pollUsageGuards(ctx, guard, time.Now(), true, source, false)
@@ -285,7 +319,7 @@ func (m *Manager) pollUsageGuards(ctx context.Context, guard *usageGuard, now ti
 			return
 		}
 		checked[auth.ID] = true
-		guard.recordUsageCheck(auth.ID, now)
+		guard.recordUsageCheck(auth, now)
 		settings, enabled := usageGuardSettingsOf(auth)
 		if !enabled {
 			if until, held := guard.held(auth.ID); held {
@@ -302,6 +336,13 @@ func (m *Manager) pollUsageGuards(ctx context.Context, guard *usageGuard, now ti
 	for _, auth := range m.List() {
 		if ctx.Err() != nil {
 			return
+		}
+		if auth.Provider == "antigravity" && m.agyUsageEnabled(auth) {
+			if !forceCodex && guard.usageCheckDue(auth, now) {
+				guard.recordUsageCheck(auth, now)
+				m.runWeeklyHarness(ctx, guard, auth, true)
+			}
+			continue
 		}
 		if !automaticUsageEligible(auth, now) {
 			continue
@@ -377,6 +418,9 @@ func (m *Manager) applyUsageCheck(ctx context.Context, guard *usageGuard, auth *
 		return reset // Keep observing usage without restarting request routing.
 	}
 	decision := decideUsageGuard(settings, remaining)
+	if observation.week != nil && guard.ctx != nil && observation.week.Used > 0 {
+		m.recordWeek(guard.ctx, auth, *observation.week)
+	}
 	if decision.action == usageGuardAllow {
 		if observation.exhausted {
 			m.scheduleBankedReset(auth)
@@ -404,13 +448,16 @@ func (m *Manager) applyUsageCheck(ctx context.Context, guard *usageGuard, auth *
 			m.releaseUsageHold(ctx, guard, auth.ID, until)
 		}
 	}
+	if observation.week != nil && guard.ctx != nil && decision.action == usageGuardAllow && observation.week.Used == 0 && observation.available {
+		m.observeWeek(guard.ctx, guard, auth, *observation.week)
+	}
 	return reset
 }
 
 func (m *Manager) applyUsageHold(ctx context.Context, guard *usageGuard, authID, reason string) {
 	var until time.Time
 	errMutate := m.mutateAuthAvailability(ctx, authID, func(auth *Auth, now time.Time) bool {
-		until = now.Add(credentialUsageInterval(auth) + time.Minute)
+		until = now.Add(credentialUsageInterval(auth) + 2*time.Minute)
 		applyCooldownFields(&auth.Quota, QuotaState{
 			Exceeded:      true,
 			Reason:        "credential_quota",

@@ -2185,6 +2185,14 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				})
 			}
 			syncActiveAuth()
+			if errIntercept == nil && m.retryAfterReset(execCtx, auth, errExec, startExec) {
+				execCtx = refreshExecCtx(m.newUpstreamAttemptContext(execCtx))
+				executionSeq = m.nextExecutionSeq()
+				resp, errExec = paced(m, execCtx, auth, execOpts, func(ctx context.Context) (cliproxyexecutor.Response, error) {
+					return executor.Execute(ctx, auth, execReq, execOpts)
+				})
+				syncActiveAuth()
+			}
 			if errors.Is(errExec, handoff.ErrFrozen) {
 				outageLoop.releaseActive()
 				return cliproxyexecutor.Response{}, errExec

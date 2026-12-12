@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -243,29 +244,92 @@ func claudeSharedLimit(headers http.Header) bool {
 	return false
 }
 
-func (m *Manager) scheduleBankedReset(a *Auth) {
-	if !canReset(a) {
-		return
-	}
-	m.mu.RLock()
-	guard := m.usageGuard
-	m.mu.RUnlock()
-	if guard == nil || guard.ctx == nil || !guard.usageProbeAllowed(a, time.Now()) {
-		return
-	}
-	if _, busy := guard.resetting.LoadOrStore(a.ID, true); busy {
-		return
-	}
-	go func() {
-		defer guard.resetting.Delete(a.ID)
-		m.tryBankedReset(guard.ctx, a)
-	}()
+type resetFlight struct {
+	done      chan struct{}
+	success   bool
+	requested atomic.Bool
 }
 
-func (m *Manager) tryBankedReset(ctx context.Context, a *Auth) {
+func (m *Manager) scheduleBankedReset(a *Auth) {
+	m.startReset(a, false)
+}
+
+// All callers share one claim, including a claim started by a usage check.
+// A cancelled client stops waiting without cancelling the account operation.
+func (m *Manager) startReset(a *Auth, requested bool) *resetFlight {
+	if !canReset(a) {
+		return nil
+	}
+	m.mu.RLock()
+	g := m.usageGuard
+	m.mu.RUnlock()
+	if g == nil || g.ctx == nil || !g.usageProbeAllowed(a, time.Now()) {
+		return nil
+	}
+	key := resetKey(a)
+	f := &resetFlight{done: make(chan struct{})}
+	f.requested.Store(requested)
+	if existing, loaded := g.resetting.LoadOrStore(key, f); loaded {
+		flight := existing.(*resetFlight)
+		if requested {
+			flight.requested.Store(true)
+		}
+		return flight
+	}
+	go func() {
+		defer g.resetting.Delete(key)
+		defer close(f.done)
+		f.success = m.tryBankedReset(g.ctx, a)
+		if f.success {
+			if a.Provider == "codex" && f.requested.Load() {
+				m.recordWeek(g.ctx, a, weeklyReading{})
+			}
+			g.completed.Store(key, time.Now())
+		}
+	}()
+	return f
+}
+
+func (m *Manager) retryAfterReset(ctx context.Context, a *Auth, err error, started time.Time) bool {
+	if err == nil || ctx.Err() != nil || statusCodeFromError(err) != 429 || !canReset(a) || isRequestScopedError(err) || isCodexRateLimit(err) {
+		return false
+	}
+	if !isCredentialScopedError(err) && !(a.Provider == "codex" && explicitUsageExhaustion(resultErrorFromError(err))) {
+		return false
+	}
+	m.mu.RLock()
+	g := m.usageGuard
+	m.mu.RUnlock()
+	if g == nil || g.ctx == nil {
+		return false
+	}
+	key := resetKey(a)
+	completed := func() bool { at, ok := g.completed.Load(key); return ok && !at.(time.Time).Before(started) }
+	if !completed() {
+		f := m.startReset(a, true)
+		if f == nil {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-f.done:
+			if !f.success && !completed() {
+				return false
+			}
+		}
+	}
+	if a.Provider == "codex" {
+		m.recordWeek(ctx, a, weeklyReading{})
+	}
+	current, ok := m.GetByID(a.ID)
+	return ok && ctx.Err() == nil && handoffFrozen(ctx) == nil && current.RegistrationEpoch == a.RegistrationEpoch && current.CredentialVersion == a.CredentialVersion && resetKey(current) == key && canReset(current)
+}
+
+func (m *Manager) tryBankedReset(ctx context.Context, a *Auth) bool {
 	r, err := readReset(ctx, a)
 	if err != nil || r.State != "armed" || len(r.Grants) == 0 || !canReset(a) {
-		return
+		return false
 	}
 	var i int
 	var endpoint string
@@ -273,44 +337,44 @@ func (m *Manager) tryBankedReset(ctx context.Context, a *Auth) {
 	if a.Provider == "codex" {
 		var usage codexResetUsage
 		if !m.resetRequest(ctx, a, codexUsageURL, nil, &usage) || !usage.canSpend(time.Now()) {
-			return
+			return false
 		}
 		endpoint = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume"
 		payload = map[string]string{"redeem_request_id": uuid.NewString()}
 	} else {
 		var status resetStatus
 		if !m.resetRequest(ctx, a, claudeUsageURL+"?cedar_ember=1&skip_spend=1", nil, &status) {
-			return
+			return false
 		}
 		i = status.selectGrant(r.Grants, time.Now())
 		if i < 0 {
-			return
+			return false
 		}
 		endpoint = "https://api.anthropic.com/api/organizations/" + authMetadataString(a, "organization_uuid") + "/reset_rate_limits"
 		payload = map[string]string{"program": "cedar_ember", "grant_id": r.Grants[i], "request_id": uuid.NewString()}
 	}
 	current, _ := m.GetByID(a.ID)
 	if !canReset(current) || resetKey(current) != r.key || current.RegistrationEpoch != a.RegistrationEpoch || current.CredentialVersion != a.CredentialVersion || handoffFrozen(ctx) != nil {
-		return
+		return false
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {
-		return
+		return false
 	}
 	// Reserve durably before POST. An interrupted or uncertain claim cannot replay.
 	r.State = "unknown"
 	if r.Until != nil && !r.Until.After(time.Now()) || r.save(ctx) != nil {
-		return
+		return false
 	}
 	var result struct {
 		Result string `json:"result"`
 		Code   string `json:"code"`
 	}
 	if r.Until != nil && !r.Until.After(time.Now()) {
-		return
+		return false
 	}
 	if !m.resetRequest(ctx, current, endpoint, data, &result) {
-		return
+		return false
 	}
 	if a.Provider == "codex" {
 		result.Result = result.Code
@@ -319,7 +383,7 @@ func (m *Manager) tryBankedReset(ctx context.Context, a *Auth) {
 		}
 	}
 	if result.Result == "" {
-		return
+		return false
 	}
 	if result.Result != "reset" {
 		r.State = "declined"
@@ -335,7 +399,9 @@ func (m *Manager) tryBankedReset(ctx context.Context, a *Auth) {
 	}
 	if result.Result == "reset" {
 		m.applyUsageObservation(ctx, current, usageObservation{available: true})
+		return true
 	}
+	return false
 }
 
 // A second grant needs fresh evidence that the first exhaustion ended.

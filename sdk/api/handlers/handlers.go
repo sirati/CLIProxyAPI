@@ -746,6 +746,9 @@ func (h *BaseAPIHandler) GetContextWithCancel(handler interfaces.APIHandler, c *
 	}
 
 	if requestCtx != nil {
+		if pin := pinnedAuthIDFromContext(requestCtx); pin != "" {
+			parentCtx = WithPinnedAuthID(parentCtx, pin)
+		}
 		parentCtx = httptransport.InheritDecorator(parentCtx, requestCtx)
 		parentCtx = logging.InheritDeferredCapture(parentCtx, requestCtx)
 	}
