@@ -32,6 +32,7 @@ const (
 )
 
 type usageObservation struct {
+	exhausted  bool
 	weeklyUsed float64
 	available  bool
 	signals    map[string]string
@@ -321,6 +322,7 @@ func parseUsageObservation(provider string, body []byte) (usageObservation, erro
 		// Require both base windows; absent or malformed data cannot release a hold.
 		short := ojson.GetBytes(body, "five_hour.utilization")
 		long := ojson.GetBytes(body, "seven_day.utilization")
+		observation.exhausted = short.Type == ojson.Number && long.Type == ojson.Number && (short.Float() >= 100 || long.Float() >= 100)
 		observation.available = short.Type == ojson.Number && short.Float() >= 0 && short.Float() < 100 && long.Type == ojson.Number && long.Float() >= 0 && long.Float() < 100
 		return observation, nil
 	}
