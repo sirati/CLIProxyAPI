@@ -1618,6 +1618,37 @@ oauth:
     #       replacement: ""
 
 # Image and video behavior.
+# Peer-to-peer CLIProxyAPI linking.
+# Linked proxies never share raw upstream credentials. Each proxy explicitly
+# selects which providers or accounts to expose to each inbound peer token, and
+# consumes exposed accounts from outbound peers as native providers with joint
+# session affinity, usage/budget signals, backoff coordination, multi-hop
+# shortest-path routing, and automatic fallback to native endpoints.
+# peers:
+#   sync-interval: "15s"
+#   max-hops: 8
+#   inbound:
+#     - id: "laptop"
+#       name: "Laptop Proxy"
+#       token: "cpapeer_replace_with_random_secret"
+#       enabled: true
+#       expose:
+#         providers:
+#           - "claude"
+#           - "codex"
+#           - "antigravity"
+#         accounts: []
+#         exclude-accounts: []
+#         allow-transit: true
+#         share-session-affinity: true
+#   outbound:
+#     - id: "papa"
+#       name: "Papa Proxy"
+#       url: "http://papa:8317"
+#       token: "cpapeer_replace_with_remote_token"
+#       enabled: true
+#       priority: 0
+
 multimedia:
   # Experimental: stage MP4 files in memory for Codex OAuth video reads.
   # Requires authenticated callers. See docs/codex-video.md before enabling.

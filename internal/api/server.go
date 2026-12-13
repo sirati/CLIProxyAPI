@@ -27,6 +27,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/githubauth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/managementasset"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/peer"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/wstunnel"
@@ -97,6 +98,12 @@ type Server struct {
 
 	// pluginHost owns dynamic plugin Management API route dispatch.
 	pluginHost *pluginhost.Host
+
+	// peerManager coordinates peer-to-peer proxy links and routing.
+	peerManager *peer.Manager
+
+	// configReloadHook notifies the host service when management mutates config.
+	configReloadHook func(context.Context, *config.Config)
 
 	// interceptorHost is the resolved PluginInterceptorHost installed on request
 	// handlers. When a caller provides their own host via
@@ -183,6 +190,8 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 		envManagementSecret:          envManagementSecret,
 		wsRoutes:                     make(map[string]struct{}),
 		pluginHost:                   optionState.pluginHost,
+		peerManager:                  optionState.peerManager,
+		configReloadHook:             optionState.configReloadHook,
 		exampleAPIKeySafeModeEnabled: optionState.exampleAPIKeySafeMode,
 	}
 
