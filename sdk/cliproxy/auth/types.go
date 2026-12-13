@@ -1012,6 +1012,15 @@ func (a *Auth) AccountInfo() (string, string) {
 			return "api_key", apiKey
 		}
 		return "api_key", ""
+	case AuthKindPeer:
+		peerName := a.PeerName()
+		if a.Label != "" && peerName != "" {
+			return "peer", peerName + "/" + a.Label
+		}
+		if peerName != "" {
+			return "peer", peerName
+		}
+		return "peer", a.ID
 	default:
 		return "", ""
 	}

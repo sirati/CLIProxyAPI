@@ -9,6 +9,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/peer"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
@@ -96,6 +97,7 @@ func (s *Service) Run(ctx context.Context) error {
 
 	s.registerPluginAuthParser()
 	if s.coreManager != nil && !homeEnabled {
+		s.peerManager = peer.NewManager(s.coreManager, registry.GetGlobalRegistry())
 		if errLoad := s.coreManager.Load(ctx); errLoad != nil {
 			log.Warnf("failed to load auth store: %v", errLoad)
 		}
@@ -147,7 +149,14 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 
 	// handlers no longer depend on legacy clients; pass nil slice initially
-	s.server = api.NewServer(cfg, s.coreManager, s.accessManager, s.configPath, s.serverOptions...)
+	serverOpts := append([]api.ServerOption(nil), s.serverOptions...)
+	if s.peerManager != nil {
+		serverOpts = append(serverOpts, api.WithPeerManager(s.peerManager))
+	}
+	s.server = api.NewServer(cfg, s.coreManager, s.accessManager, s.configPath, serverOpts...)
+	if s.peerManager != nil {
+		s.peerManager.Start(ctx, cfg)
+	}
 	s.attachHandoffServer()
 	s.syncPluginRuntimeConfig(ctx)
 	if homeEnabled {
@@ -405,6 +414,10 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		}
 
 		// no legacy clients to persist
+
+		if s.peerManager != nil {
+			s.peerManager.Stop()
+		}
 
 		if s.server != nil {
 			if errStop := s.server.Stop(ctx); errStop != nil {

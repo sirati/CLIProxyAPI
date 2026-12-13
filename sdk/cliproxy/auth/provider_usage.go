@@ -69,7 +69,7 @@ func ClaudeSubscriptionLapsed(auth *Auth) bool {
 
 // RoutingStopped reports an enabled credential that must not receive requests.
 func RoutingStopped(auth *Auth) bool {
-	return UseOnceStopped(auth) || ClaudeSubscriptionLapsed(auth)
+	return UseOnceStopped(auth) || ClaudeSubscriptionLapsed(auth) || PeerRoutingStopped(auth)
 }
 
 func claudeSubscriptionLapseText(text string) bool {
@@ -122,7 +122,7 @@ func lapsedSubscriptionCheckDue(auth *Auth, now time.Time) bool {
 }
 
 func automaticUsageEligible(auth *Auth, now time.Time) bool {
-	return auth != nil && usageGuardProviders[strings.ToLower(auth.Provider)] && !auth.Disabled && auth.Status != StatusDisabled &&
+	return auth != nil && !auth.IsPeer() && usageGuardProviders[strings.ToLower(auth.Provider)] && !auth.Disabled && auth.Status != StatusDisabled &&
 		auth.AuthKind() != AuthKindAPIKey && !hasUnauthorizedAuthFailure(auth) && auth.HasValidAccessToken(now)
 }
 

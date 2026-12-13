@@ -101,7 +101,7 @@ func validAntigravityRelayInstance(instance string) bool {
 func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		cfg := s.getConfig()
-		if cfg == nil || !cfg.Antigravity.Relay.Enabled {
+		if cfg == nil {
 			closeUnconsumedRequestOnAbort(c)
 			c.AbortWithStatus(http.StatusNotFound)
 			return
@@ -124,15 +124,31 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 			return
 		}
 
-		principal, ok := s.authenticateAntigravityRelay(c, relayCfg)
-		if !ok {
-			return
+		var principal string
+		peerAuthenticated := false
+		if inboundPeer, handled := s.tryAuthenticateInboundPeer(c, false); handled {
+			if c.IsAborted() {
+				return
+			}
+			principal = "peer:" + inboundPeer.ID
+			peerAuthenticated = true
+		} else {
+			if !relayCfg.Enabled {
+				closeUnconsumedRequestOnAbort(c)
+				c.AbortWithStatus(http.StatusNotFound)
+				return
+			}
+			var ok bool
+			principal, ok = s.authenticateAntigravityRelay(c, relayCfg)
+			if !ok {
+				return
+			}
 		}
 		versions := relayCfg.EffectiveSupportedClientVersions()
 		// agy makes its userinfo call with Go's default user agent, so only the
 		// Cloud Code and aicode calls are checked for the official client; the
 		// relay token already authenticated userinfo.
-		if userAgent := c.GetHeader("User-Agent"); api != antigravityrelay.APIUserinfo && !antigravityrelay.ClientAllowed(userAgent, versions) {
+		if userAgent := c.GetHeader("User-Agent"); !peerAuthenticated && api != antigravityrelay.APIUserinfo && !antigravityrelay.ClientAllowed(userAgent, versions) {
 			log.Infof("antigravity relay: rejected client with user agent %q", userAgent)
 			closeUnconsumedRequestOnAbort(c)
 			writeAntigravityRelayBody(c, http.StatusForbidden, antigravityrelay.RejectBody(versions))
@@ -155,7 +171,17 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 			return
 		}
 		metadata := map[string]any{cliproxyexecutor.RequestPathMetadataKey: c.Request.URL.Path}
-		if want := strings.TrimSpace(relayCfg.Credential); want != "" {
+		if peerPinned, ok := c.Get(peerPinnedAuthContextKey); ok {
+			if pinnedID, okStr := peerPinned.(string); okStr && pinnedID != "" {
+				metadata[cliproxyexecutor.PinnedAuthMetadataKey] = pinnedID
+			}
+		}
+		if peerCB, ok := c.Get(peerSelectedCBContextKey); ok {
+			if cb, okFn := peerCB.(func(string)); okFn && cb != nil {
+				metadata[cliproxyexecutor.SelectedAuthCallbackMetadataKey] = cb
+			}
+		}
+		if want := strings.TrimSpace(relayCfg.Credential); want != "" && !peerAuthenticated {
 			pinned := antigravityRelayPinnedCredential(manager, want)
 			if pinned == "" {
 				log.Warnf("antigravity relay: configured credential %q is not an Antigravity credential", want)

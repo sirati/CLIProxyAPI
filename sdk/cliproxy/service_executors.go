@@ -293,6 +293,9 @@ func (s *Service) registerAvailableExecutors(ctx context.Context, opts executorR
 	if opts.includePlugins && s.pluginHost != nil {
 		registerPluginExecutors(s.pluginHost, s.coreManager)
 	}
+	if s.peerManager != nil {
+		s.registerExecutor(executor.NewPeerExecutor(s.currentConfig(), s.peerManager))
+	}
 }
 
 func baselineExecutorAuths() []*coreauth.Auth {
@@ -350,6 +353,9 @@ func (s *Service) registerExecutorsForAuths(auths []*coreauth.Auth, forceReplace
 
 func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 	if s == nil || s.coreManager == nil || a == nil {
+		return
+	}
+	if a.IsPeer() {
 		return
 	}
 	s.cfgMu.RLock()
