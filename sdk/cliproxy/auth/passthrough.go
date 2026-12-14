@@ -680,33 +680,47 @@ func hasAnyActiveModelQuotaCooldown(auth *Auth, now time.Time) bool {
 }
 
 // preferUnexhaustedPassthroughControlPlaneAuths filters unbound control-plane
-// passthrough candidates (model == "", such as userinfo and loadCodeAssist) to
-// accounts with no active model quota cooldown or durable Antigravity quota
-// exhaustion. When every candidate has an exhausted bucket, all candidates are
-// returned so startup control-plane calls still succeed (for example when only
-// Gemini is exhausted and the session intends to use Claude).
+// passthrough candidates (model == "", such as userinfo and loadCodeAssist) by
+// quota health:
+//  1. accounts with no active model quota cooldown or durable Antigravity quota
+//     exhaustion;
+//  2. otherwise, accounts that still have at least one usable quota bucket
+//     (for example Gemini available while Claude is exhausted on every account),
+//     avoiding fully exhausted accounts that would immediately fail over on the
+//     first generate call;
+//  3. otherwise, all candidates so startup control-plane calls still succeed.
 func preferUnexhaustedPassthroughControlPlaneAuths(candidates []*Auth, now time.Time) []*Auth {
 	if len(candidates) <= 1 {
 		return candidates
 	}
 	clean := make([]*Auth, 0, len(candidates))
+	partial := make([]*Auth, 0, len(candidates))
 	for _, auth := range candidates {
 		if auth == nil {
 			continue
 		}
-		if hasAnyActiveModelQuotaCooldown(auth, now) {
+		isAntigravity := strings.EqualFold(strings.TrimSpace(auth.Provider), antigravityRelayProvider)
+		hasCooldown := hasAnyActiveModelQuotaCooldown(auth, now)
+		hasExhaustion := isAntigravity && antigravityrelay.HasActiveQuotaExhaustion(auth.ID, now)
+		if !hasCooldown && !hasExhaustion {
+			clean = append(clean, auth)
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(auth.Provider), antigravityRelayProvider) &&
-			antigravityrelay.HasActiveQuotaExhaustion(auth.ID, now) {
-			continue
+		if isAntigravity {
+			if avail, known := antigravityrelay.HasAvailableQuotaBucket(auth.ID, now); (known && avail) || (!known && !auth.Quota.Exceeded) {
+				partial = append(partial, auth)
+			}
+		} else if !auth.Quota.Exceeded {
+			partial = append(partial, auth)
 		}
-		clean = append(clean, auth)
 	}
-	if len(clean) == 0 {
-		return candidates
+	if len(clean) > 0 {
+		return clean
 	}
-	return clean
+	if len(partial) > 0 {
+		return partial
+	}
+	return candidates
 }
 
 // ClearAntigravityModelQuotaCooldowns clears in-memory quota-only model

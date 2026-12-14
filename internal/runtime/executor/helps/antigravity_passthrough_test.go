@@ -5,6 +5,8 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
+	"net/http"
+	"os"
 	"strings"
 	"testing"
 
@@ -252,4 +254,55 @@ func TestCompactRelayErrorSummary(t *testing.T) {
 			t.Fatalf("unexpected truncation: len=%d summary=%q", len(summary), summary)
 		}
 	})
+}
+
+func TestWriteAntigravityRelay400CaptureRedactsSecretsAndPrunesOldFiles(t *testing.T) {
+	dir := t.TempDir()
+	restore := SetAntigravityRelay400CaptureDirForTest(dir)
+	t.Cleanup(restore)
+
+	var lastPath string
+	for i := 0; i < 12; i++ {
+		path, err := WriteAntigravityRelay400Capture(AntigravityRelay400Capture{
+			AuthID:      "antigravity-test.json",
+			API:         antigravityrelay.APICloudCode,
+			Call:        "streamGenerateContent",
+			Model:       "gemini-4-neon-xhigh",
+			Stream:      true,
+			HTTPStatus:  http.StatusOK,
+			ErrorStatus: http.StatusBadRequest,
+			RPCStatus:   "INVALID_ARGUMENT",
+			ErrorFrame:  `{"error":{"code":400,"status":"INVALID_ARGUMENT"}}`,
+			RequestHeaders: SanitizeRelayDiagnosticHeaders(http.Header{
+				"Authorization": {"Bearer super-secret-token"},
+				"Cookie":        {"sid=secret-cookie"},
+				"Content-Type":  {"application/json"},
+			}),
+			RequestBodyPrepared: `{"model":"gemini-4-neon-xhigh"}`,
+			ResponseBodyDecoded: `data: {"error":{"code":400,"status":"INVALID_ARGUMENT"}}`,
+		})
+		if err != nil {
+			t.Fatalf("WriteAntigravityRelay400Capture(%d) error = %v", i, err)
+		}
+		lastPath = path
+	}
+
+	entries, errReadDir := os.ReadDir(dir)
+	if errReadDir != nil {
+		t.Fatalf("ReadDir() error = %v", errReadDir)
+	}
+	if len(entries) != antigravityRelay400CaptureMaxFiles {
+		t.Fatalf("capture file count = %d, want %d", len(entries), antigravityRelay400CaptureMaxFiles)
+	}
+	raw, errRead := os.ReadFile(lastPath)
+	if errRead != nil {
+		t.Fatalf("ReadFile() error = %v", errRead)
+	}
+	text := string(raw)
+	if strings.Contains(text, "super-secret-token") || strings.Contains(text, "secret-cookie") {
+		t.Fatalf("capture file leaked secret header: %s", text)
+	}
+	if !strings.Contains(text, "[REDACTED]") || !strings.Contains(text, "application/json") {
+		t.Fatalf("capture file missing redacted/preserved headers: %s", text)
+	}
 }
