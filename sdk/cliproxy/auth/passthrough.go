@@ -661,6 +661,22 @@ func clearAntigravityAuthQuotaExhausted(authID string) {
 	antigravityrelay.ClearAuthQuotaExhausted(authID)
 }
 
+func activeModelQuotaCooldownCount(auth *Auth, now time.Time) int {
+	if auth == nil {
+		return 0
+	}
+	count := 0
+	for _, state := range auth.ModelStates {
+		if state == nil {
+			continue
+		}
+		if state.Quota.Exceeded && (state.Quota.NextRecoverAt.IsZero() || state.Quota.NextRecoverAt.After(now)) {
+			count++
+		}
+	}
+	return count
+}
+
 func hasAnyActiveModelQuotaCooldown(auth *Auth, now time.Time) bool {
 	if auth == nil {
 		return false
@@ -668,15 +684,7 @@ func hasAnyActiveModelQuotaCooldown(auth *Auth, now time.Time) bool {
 	if auth.Quota.Exceeded && (auth.Quota.NextRecoverAt.IsZero() || auth.Quota.NextRecoverAt.After(now)) {
 		return true
 	}
-	for _, state := range auth.ModelStates {
-		if state == nil {
-			continue
-		}
-		if state.Quota.Exceeded && (state.Quota.NextRecoverAt.IsZero() || state.Quota.NextRecoverAt.After(now)) {
-			return true
-		}
-	}
-	return false
+	return activeModelQuotaCooldownCount(auth, now) > 0
 }
 
 // preferUnexhaustedPassthroughControlPlaneAuths filters unbound control-plane
@@ -684,41 +692,99 @@ func hasAnyActiveModelQuotaCooldown(auth *Auth, now time.Time) bool {
 // quota health:
 //  1. accounts with no active model quota cooldown or durable Antigravity quota
 //     exhaustion;
-//  2. otherwise, accounts that still have at least one usable quota bucket
-//     (for example Gemini available while Claude is exhausted on every account),
-//     avoiding fully exhausted accounts that would immediately fail over on the
-//     first generate call;
+//  2. otherwise, accounts with usable quota ranked by fewest exhausted buckets,
+//     most usable buckets, and fewest active model cooldowns (for example
+//     preferring accounts where only Claude is exhausted over accounts where
+//     both Claude and Gemini Pro are exhausted and only Flash remains);
 //  3. otherwise, all candidates so startup control-plane calls still succeed.
 func preferUnexhaustedPassthroughControlPlaneAuths(candidates []*Auth, now time.Time) []*Auth {
 	if len(candidates) <= 1 {
 		return candidates
 	}
+	type rankedCandidate struct {
+		auth      *Auth
+		tier      int // 0 = known usable buckets, 1 = unknown snapshot & not credential-quota exceeded
+		exhausted int
+		usable    int
+		cooldowns int
+	}
 	clean := make([]*Auth, 0, len(candidates))
-	partial := make([]*Auth, 0, len(candidates))
+	ranked := make([]rankedCandidate, 0, len(candidates))
 	for _, auth := range candidates {
 		if auth == nil {
 			continue
 		}
 		isAntigravity := strings.EqualFold(strings.TrimSpace(auth.Provider), antigravityRelayProvider)
-		hasCooldown := hasAnyActiveModelQuotaCooldown(auth, now)
+		cooldowns := activeModelQuotaCooldownCount(auth, now)
+		hasCooldown := cooldowns > 0 || (auth.Quota.Exceeded && (auth.Quota.NextRecoverAt.IsZero() || auth.Quota.NextRecoverAt.After(now)))
 		hasExhaustion := isAntigravity && antigravityrelay.HasActiveQuotaExhaustion(auth.ID, now)
 		if !hasCooldown && !hasExhaustion {
 			clean = append(clean, auth)
 			continue
 		}
 		if isAntigravity {
-			if avail, known := antigravityrelay.HasAvailableQuotaBucket(auth.ID, now); (known && avail) || (!known && !auth.Quota.Exceeded) {
-				partial = append(partial, auth)
+			usable, exhausted, known := antigravityrelay.QuotaBucketHealth(auth.ID, now)
+			if known {
+				if usable > 0 {
+					ranked = append(ranked, rankedCandidate{
+						auth:      auth,
+						tier:      0,
+						exhausted: exhausted,
+						usable:    usable,
+						cooldowns: cooldowns,
+					})
+				}
+			} else if !auth.Quota.Exceeded {
+				ranked = append(ranked, rankedCandidate{
+					auth:      auth,
+					tier:      1,
+					exhausted: cooldowns,
+					usable:    0,
+					cooldowns: cooldowns,
+				})
 			}
 		} else if !auth.Quota.Exceeded {
-			partial = append(partial, auth)
+			ranked = append(ranked, rankedCandidate{
+				auth:      auth,
+				tier:      1,
+				exhausted: cooldowns,
+				usable:    0,
+				cooldowns: cooldowns,
+			})
 		}
 	}
 	if len(clean) > 0 {
 		return clean
 	}
-	if len(partial) > 0 {
-		return partial
+	if len(ranked) == 0 {
+		return candidates
+	}
+	better := func(a, b rankedCandidate) bool {
+		if a.tier != b.tier {
+			return a.tier < b.tier
+		}
+		if a.exhausted != b.exhausted {
+			return a.exhausted < b.exhausted
+		}
+		if a.usable != b.usable {
+			return a.usable > b.usable
+		}
+		return a.cooldowns < b.cooldowns
+	}
+	best := ranked[0]
+	for _, item := range ranked[1:] {
+		if better(item, best) {
+			best = item
+		}
+	}
+	out := make([]*Auth, 0, len(ranked))
+	for _, item := range ranked {
+		if !better(best, item) && !better(item, best) {
+			out = append(out, item.auth)
+		}
+	}
+	if len(out) > 0 {
+		return out
 	}
 	return candidates
 }
