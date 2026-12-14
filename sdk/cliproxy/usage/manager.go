@@ -134,9 +134,9 @@ const FailureForceCooldownCode = "force_cooldown"
 
 // Failure carries one execution outcome from the provider to usage sinks and Home.
 type Failure struct {
-	StatusCode      int    `json:"status_code"`
-	Body            string `json:"body"`
-	Code            string `json:"code,omitempty"`
+	StatusCode int    `json:"status_code"`
+	Body       string `json:"body"`
+	Code       string `json:"code,omitempty"`
 	// Class is the provider-specific upstream failure classification (for
 	// example "fingerprint_429", "quota", "terminal_tos_violation"). It is
 	// telemetry only and never drives scheduling.
