@@ -285,6 +285,9 @@ func (a *CodexAuthenticator) buildAuthRecord(authSvc *codex.CodexAuth, authBundl
 		"email":     tokenStorage.Email,
 		"plan_type": planType,
 	}
+	if authBundle != nil && strings.TrimSpace(authBundle.TokenData.RefreshExpire) != "" {
+		metadata["refresh_expires_at"] = strings.TrimSpace(authBundle.TokenData.RefreshExpire)
+	}
 
 	return &coreauth.Auth{
 		ID:       fileName,

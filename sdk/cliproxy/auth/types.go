@@ -1350,6 +1350,10 @@ func CodexOuterNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh
 	}
 	if hasExpiry && !expiry.IsZero() {
 		due := expiry.Add(-*lead)
+		refreshExpiry, _ := a.RefreshTokenExpirationTime()
+		if keepalive, ok := refreshTokenKeepaliveDueAt(provider, lastRefresh, refreshExpiry, lead); ok && keepalive.Before(due) {
+			due = keepalive
+		}
 		if !due.After(now) {
 			return now, true, true
 		}
@@ -1357,6 +1361,10 @@ func CodexOuterNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh
 	}
 	if !lastRefresh.IsZero() {
 		due := lastRefresh.Add(*lead)
+		refreshExpiry, _ := a.RefreshTokenExpirationTime()
+		if keepalive, ok := refreshTokenKeepaliveDueAt(provider, lastRefresh, refreshExpiry, lead); ok && keepalive.Before(due) {
+			due = keepalive
+		}
 		if !due.After(now) {
 			return now, true, true
 		}
@@ -1411,6 +1419,11 @@ func codexSIWCNeedsRefresh(a *Auth, now time.Time, managedByHome bool) (dueAt ti
 			due = expiry.Add(-CodexSIWCRefreshLead)
 		} else if lastRefresh, okLast := lookupMetadataTime(siwcMap, "last_refresh", "lastRefresh"); okLast && !lastRefresh.IsZero() {
 			due = lastRefresh.Add(CodexSIWCRefreshLead)
+		}
+		lastSIWC, _ := lookupMetadataTime(siwcMap, "last_refresh", "lastRefresh")
+		refreshExpiry, _ := a.SIWCRefreshTokenExpirationTime()
+		if keepalive, ok := siwcRefreshTokenKeepaliveDueAt(lastSIWC, refreshExpiry); ok && keepalive.Before(due) {
+			due = keepalive
 		}
 	}
 	if earliest, okEarliest := a.SIWCEarliestRefreshTime(); okEarliest && earliest.After(due) {

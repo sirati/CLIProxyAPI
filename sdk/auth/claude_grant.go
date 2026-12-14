@@ -41,6 +41,11 @@ func RefreshClaude(ctx context.Context, cfg *config.Config, auth *cliproxyauth.A
 	claudeauth.StoreMetadataString(&auth.Metadata, "organization_name", td.OrganizationName)
 	SyncClaudePlanMetadata(auth, td.OrganizationType, td.RateLimitTier, td.ProfileResolved)
 	claudeauth.StoreMetadataValue(&auth.Metadata, "expired", td.Expire)
+	if strings.TrimSpace(td.RefreshExpire) != "" {
+		claudeauth.StoreMetadataValue(&auth.Metadata, "refresh_expires_at", strings.TrimSpace(td.RefreshExpire))
+	} else if strings.TrimSpace(td.RefreshToken) != "" {
+		claudeauth.DeleteMetadataKey(&auth.Metadata, "refresh_expires_at")
+	}
 	claudeauth.StoreMetadataValue(&auth.Metadata, "type", "claude")
 	claudeauth.StoreMetadataValue(&auth.Metadata, "last_refresh", time.Now().Format(time.RFC3339))
 	return auth, nil

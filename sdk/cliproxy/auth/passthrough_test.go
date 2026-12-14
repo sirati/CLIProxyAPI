@@ -11,9 +11,10 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
-// While the relay is on, the proactive refresh loop leaves Antigravity
-// credentials alone; they refresh only when a relayed call needs a token.
-func TestAntigravityRelayOwnsTheRefreshOfAntigravityCredentials(t *testing.T) {
+// Even while the relay is on, the proactive refresh loop keeps Antigravity
+// OAuth tokens fresh (Refresh only contacts oauth2.googleapis.com/token, never
+// Cloud Code/AICode) so idle credentials do not let their refresh tokens lapse.
+func TestAntigravityRelayKeepsProactiveOAuthRefreshScheduled(t *testing.T) {
 	m := NewManager(nil, nil, nil)
 	now := time.Now()
 	antigravity := &Auth{ID: "ag", Provider: "antigravity", Metadata: map[string]any{
@@ -25,8 +26,8 @@ func TestAntigravityRelayOwnsTheRefreshOfAntigravityCredentials(t *testing.T) {
 		t.Fatal("an expiring Antigravity credential is not scheduled while the relay is off")
 	}
 	antigravityrelay.Configure(antigravityrelay.Settings{Enabled: true})
-	if _, scheduled := m.nextRefreshCheckAt(now, antigravity, time.Minute); scheduled {
-		t.Fatal("an Antigravity credential is scheduled for proactive refresh while the relay is on")
+	if _, scheduled := m.nextRefreshCheckAt(now, antigravity, time.Minute); !scheduled {
+		t.Fatal("an Antigravity credential stopped scheduling proactive OAuth refresh while the relay is on")
 	}
 }
 

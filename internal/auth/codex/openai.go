@@ -25,6 +25,8 @@ type CodexTokenData struct {
 	Email string `json:"email"`
 	// Expire is the timestamp of the token expire
 	Expire string `json:"expired"`
+	// RefreshExpire is the optional timestamp of the refresh token expiry
+	RefreshExpire string `json:"refresh_expires_at,omitempty"`
 	// PlanType is the subscription plan type (e.g. "free", "plus", "pro", "team")
 	PlanType string `json:"plan_type,omitempty"`
 }
@@ -39,6 +41,7 @@ type CodexSIWCTokenData struct {
 	Scopes            []string `json:"scopes,omitempty"`
 	Expire            string   `json:"expired"`
 	ExpiresAt         string   `json:"expires_at,omitempty"`
+	RefreshExpire     string   `json:"refresh_expires_at,omitempty"`
 	EarliestRefreshAt any      `json:"earliest_refresh_at,omitempty"`
 	LastRefresh       string   `json:"last_refresh"`
 	DeviceID          string   `json:"device_id,omitempty"`
@@ -58,6 +61,9 @@ func (d *CodexSIWCTokenData) ToMap() map[string]any {
 	}
 	if d.ExpiresAt != "" {
 		out["expires_at"] = d.ExpiresAt
+	}
+	if d.RefreshExpire != "" {
+		out["refresh_expires_at"] = d.RefreshExpire
 	}
 	if d.EarliestRefreshAt != nil {
 		out["earliest_refresh_at"] = d.EarliestRefreshAt

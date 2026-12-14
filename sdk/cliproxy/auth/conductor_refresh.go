@@ -184,7 +184,21 @@ func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 
 // Workers check the mode again after queueing and after obtaining a refresh lease.
 func (m *Manager) skipLazyBackgroundRefresh(a *Auth) bool {
-	return a != nil && !m.antigravityRefreshPolicy(a).Background(a.Provider) && !refreshRetryBlocked(a)
+	return m.skipLazyBackgroundRefreshAt(a, time.Now())
+}
+
+func (m *Manager) skipLazyBackgroundRefreshAt(a *Auth, now time.Time) bool {
+	if a == nil {
+		return false
+	}
+	policy := m.antigravityRefreshPolicy(a)
+	if policy.Background(a.Provider) || refreshRetryBlocked(a) {
+		return false
+	}
+	if keepalive, ok := policy.lazyRefreshKeepaliveDueAt(a); ok && !keepalive.After(now) {
+		return false
+	}
+	return true
 }
 
 func authPreferredInterval(a *Auth) time.Duration {
@@ -340,7 +354,7 @@ func lookupMetadataTime(meta map[string]any, keys ...string) (time.Time, bool) {
 func (m *Manager) markRefreshPending(loop *authAutoRefreshLoop, id string, registrationEpoch uint64, now time.Time) *authRefreshJob {
 	m.mu.Lock()
 	auth := m.auths[id]
-	if auth == nil || auth.RegistrationEpoch != registrationEpoch || hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || hasClaudeAccountOnHoldDisabled(auth) || m.shouldSkipAntigravityTOSRefresh(auth) || m.skipLazyBackgroundRefresh(auth) {
+	if auth == nil || auth.RegistrationEpoch != registrationEpoch || hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || hasClaudeAccountOnHoldDisabled(auth) || m.shouldSkipAntigravityTOSRefresh(auth) || m.skipLazyBackgroundRefreshAt(auth, now) {
 		m.mu.Unlock()
 		return nil
 	}

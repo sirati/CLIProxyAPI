@@ -242,11 +242,12 @@ const AntigravityDefaultCallbackPort = antigravity.CallbackPort
 
 // AntigravityTokenResponse captures the tokens returned by Antigravity OAuth exchange.
 type AntigravityTokenResponse struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	ExpiresIn    int64  `json:"expires_in"`
-	TokenType    string `json:"token_type"`
-	Scope        string `json:"scope"`
+	AccessToken           string `json:"access_token"`
+	RefreshToken          string `json:"refresh_token"`
+	ExpiresIn             int64  `json:"expires_in"`
+	RefreshTokenExpiresIn int64  `json:"refresh_token_expires_in,omitempty"`
+	TokenType             string `json:"token_type"`
+	Scope                 string `json:"scope"`
 }
 
 // AntigravityDefaultCallbackURI returns the default loopback redirect URI for Antigravity OAuth.
@@ -328,11 +329,12 @@ func ExchangeAntigravityCodeWithPKCE(ctx context.Context, code, redirectURI, cod
 		return nil, fmt.Errorf("antigravity: empty token response")
 	}
 	return &AntigravityTokenResponse{
-		AccessToken:  tokenResp.AccessToken,
-		RefreshToken: tokenResp.RefreshToken,
-		ExpiresIn:    tokenResp.ExpiresIn,
-		TokenType:    tokenResp.TokenType,
-		Scope:        tokenResp.Scope,
+		AccessToken:           tokenResp.AccessToken,
+		RefreshToken:          tokenResp.RefreshToken,
+		ExpiresIn:             tokenResp.ExpiresIn,
+		RefreshTokenExpiresIn: tokenResp.RefreshTokenExpiresIn,
+		TokenType:             tokenResp.TokenType,
+		Scope:                 tokenResp.Scope,
 	}, nil
 }
 
@@ -363,6 +365,9 @@ func BuildAntigravityAuthWithTier(tokenResp *AntigravityTokenResponse, email, pr
 		"expired":       now.Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
 		// first_seen_at dates the credential for the risk-guard warm-up profile.
 		"first_seen_at": now.UTC().Format(time.RFC3339),
+	}
+	if tokenResp.RefreshTokenExpiresIn > 0 {
+		metadata["refresh_expires_at"] = now.Add(time.Duration(tokenResp.RefreshTokenExpiresIn) * time.Second).Format(time.RFC3339)
 	}
 	email = strings.TrimSpace(email)
 	if email != "" {
