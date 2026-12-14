@@ -110,11 +110,13 @@ func (e *AntigravityExecutor) executePassthrough(ctx context.Context, auth *clip
 		if call.generate && call.auth != nil {
 			helps.RecordRelayResponseThoughtSignatures(observeCtx, antigravitySignatureOwnershipScope(call.auth), decoded, false)
 		}
-		failure := e.passthroughInBandError(observeCtx, call, decoded)
+		failure := e.passthroughInBandError(observeCtx, call, httpResp.Header, decoded, true)
 		e.observePassthroughAnswer(observeCtx, call, decoded, failure)
 		if terminal, ok := passthroughTerminalFailure(failure); ok {
 			return resp, antigravityPassthroughError{statusErr: terminal, status: httpResp.StatusCode, header: httpResp.Header.Clone(), body: body}
 		}
+	} else if call.generate {
+		logAntigravityRelayDecodeFailure(call, httpResp.Header, httpResp.Header.Get("Content-Encoding"), len(body), true, nil, nil)
 	}
 	if call.pt.Response != nil {
 		call.pt.Response(httpResp.StatusCode, httpResp.Header.Clone())
@@ -143,18 +145,39 @@ func (e *AntigravityExecutor) executePassthroughStream(ctx context.Context, auth
 	// reading goroutine before Read returns EOF or Close returns, so Turn 2
 	// never races with signature ownership or project capture.
 	var failure *statusErr
+	var lastReadErr error
+	var bytesRead int64
+	observed := false
 	body := helps.ObserveRelayBody(httpResp.Body, func(copied []byte, complete bool) {
+		observed = true
 		decoded, ok := helps.DecodeRelayBody(copied, encoding)
 		if !ok {
+			if call.generate {
+				logAntigravityRelayDecodeFailure(call, httpResp.Header, encoding, len(copied), complete, lastReadErr, ctx.Err())
+			}
 			return
 		}
 		if call.generate && call.auth != nil {
 			helps.RecordRelayResponseThoughtSignatures(publishCtx, antigravitySignatureOwnershipScope(call.auth), decoded, true)
 		}
+		// Inspect for in-band error frames even when !complete: clients such as
+		// agy abort and close the stream immediately upon receiving an SSE error
+		// event, cancelling ctx before upstream reaches io.EOF.
+		failure = e.passthroughInBandError(publishCtx, call, httpResp.Header, decoded, complete)
 		if !complete {
+			if failure != nil {
+				if call.generate && call.reporter != nil {
+					detail, _ := helps.RelayUsage(decoded, call.stream)
+					call.reporter.PublishFailureWithDetail(publishCtx, detail, *failure)
+				}
+			} else if call.generate {
+				logAntigravityRelayIncompleteStream(call, httpResp.Header, httpResp.Trailer, encoding, len(copied), lastReadErr, ctx.Err())
+			}
 			return
 		}
-		failure = e.passthroughInBandError(publishCtx, call, decoded)
+		if failure == nil && call.generate {
+			logAntigravityRelayGRPCErrorTrailer(call, httpResp.Header, httpResp.Trailer)
+		}
 		e.observePassthroughAnswer(publishCtx, call, decoded, failure)
 	})
 	out := make(chan cliproxyexecutor.StreamChunk)
@@ -166,11 +189,25 @@ func (e *AntigravityExecutor) executePassthroughStream(ctx context.Context, auth
 			if errClose := body.Close(); errClose != nil {
 				log.Debugf("antigravity relay: close stream body: %v", errClose)
 			}
+			if !observed && bytesRead > 0 && call.generate {
+				fields := log.Fields{
+					"auth_id":          antigravityAuthID(call.auth),
+					"api":              call.pt.API,
+					"call":             call.pt.Call,
+					"model":            call.model,
+					"stream":           call.stream,
+					"bytes_read":       bytesRead,
+					"content_encoding": encoding,
+				}
+				addAntigravityRelayHeaderDiagnostics(fields, httpResp.Header)
+				log.WithFields(fields).Warn("antigravity relay: stream response exceeded observation copy limit")
+			}
 		}()
 		buf := make([]byte, 32<<10)
 		for {
 			n, errRead := body.Read(buf)
 			if n > 0 {
+				bytesRead += int64(n)
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Payload: bytes.Clone(buf[:n])}:
 				case <-ctx.Done():
@@ -189,6 +226,7 @@ func (e *AntigravityExecutor) executePassthroughStream(ctx context.Context, auth
 					}
 					return
 				}
+				lastReadErr = errRead
 				if ctx.Err() == nil {
 					select {
 					case out <- cliproxyexecutor.StreamChunk{Err: errRead}:
@@ -363,7 +401,7 @@ func (e *AntigravityExecutor) sendPassthrough(ctx context.Context, call *antigra
 		if httpResp.StatusCode == http.StatusUnauthorized {
 			log.WithField("auth_id", call.auth.ID).Debug("antigravity relay: upstream rejected the access token")
 		} else {
-			logAntigravityRelayHTTPError(call, httpResp.StatusCode, decoded)
+			logAntigravityRelayHTTPError(call, httpResp.StatusCode, httpResp.Header, decoded, len(raw), okDecode)
 		}
 		if se.validationRequired || se.tosViolation || httpResp.StatusCode == http.StatusPaymentRequired || se.riskClass == riskguard.ClassFingerprint {
 			// A relayed session stays on its credential for terminal account,
@@ -475,7 +513,7 @@ func newPassthroughHTTPRequest(ctx context.Context, pt *cliproxyexecutor.Passthr
 // passthroughInBandError returns the error frame an HTTP 200 generate answer
 // carries (the JSON body's "error", or the first server-sent event with one),
 // classified and passed through the risk guards, or nil.
-func (e *AntigravityExecutor) passthroughInBandError(ctx context.Context, call *antigravityPassthroughCall, body []byte) *statusErr {
+func (e *AntigravityExecutor) passthroughInBandError(ctx context.Context, call *antigravityPassthroughCall, header http.Header, body []byte, complete bool) *statusErr {
 	if !call.generate {
 		return nil
 	}
@@ -488,14 +526,23 @@ func (e *AntigravityExecutor) passthroughInBandError(ctx context.Context, call *
 		return nil
 	}
 	status := antigravityInBandErrorStatusCode(errorResult)
-	logAntigravityRelayInBandError(call, status, frame, body)
+	logAntigravityRelayInBandError(call, header, status, frame, body, complete)
 	failure := e.applyAntigravityRiskGuards(ctx, call.auth, newAntigravityStatusErr(status, frame))
 	return &failure
 }
 
 const antigravityRelayErrorLogLimit = 2048
 
-func logAntigravityRelayInBandError(call *antigravityPassthroughCall, errorStatus int, frame, fullBody []byte) {
+func addAntigravityRelayHeaderDiagnostics(fields log.Fields, header http.Header) {
+	if traceID := antigravityHeaderValue(header, "X-Cloudaicompanion-Trace-Id"); traceID != "" {
+		fields["trace_id"] = traceID
+	}
+	if sherlogLink := antigravityHeaderValue(header, "X-Goog-Sherlog-Link"); sherlogLink != "" {
+		fields["sherlog_link"] = sherlogLink
+	}
+}
+
+func logAntigravityRelayInBandError(call *antigravityPassthroughCall, header http.Header, errorStatus int, frame, fullBody []byte, complete bool) {
 	rpcStatus, summary := helps.CompactRelayErrorSummary(frame, antigravityRelayErrorLogLimit)
 	fields := log.Fields{
 		"auth_id":      antigravityAuthID(call.auth),
@@ -503,9 +550,11 @@ func logAntigravityRelayInBandError(call *antigravityPassthroughCall, errorStatu
 		"call":         call.pt.Call,
 		"model":        call.model,
 		"stream":       call.stream,
+		"complete":     complete,
 		"http_status":  http.StatusOK,
 		"error_status": errorStatus,
 	}
+	addAntigravityRelayHeaderDiagnostics(fields, header)
 	if rpcStatus != "" {
 		fields["rpc_status"] = rpcStatus
 	}
@@ -520,7 +569,7 @@ func logAntigravityRelayInBandError(call *antigravityPassthroughCall, errorStatu
 	log.WithFields(fields).Warn("antigravity relay: upstream returned in-band error frame")
 }
 
-func logAntigravityRelayHTTPError(call *antigravityPassthroughCall, httpStatus int, decoded []byte) {
+func logAntigravityRelayHTTPError(call *antigravityPassthroughCall, httpStatus int, header http.Header, decoded []byte, rawBytes int, okDecode bool) {
 	rpcStatus, summary := helps.CompactRelayErrorSummary(decoded, antigravityRelayErrorLogLimit)
 	fields := log.Fields{
 		"auth_id":     antigravityAuthID(call.auth),
@@ -530,11 +579,15 @@ func logAntigravityRelayHTTPError(call *antigravityPassthroughCall, httpStatus i
 		"stream":      call.stream,
 		"http_status": httpStatus,
 	}
+	addAntigravityRelayHeaderDiagnostics(fields, header)
 	if rpcStatus != "" {
 		fields["rpc_status"] = rpcStatus
 	}
 	if summary != "" {
 		fields["error_body"] = summary
+	} else if !okDecode && rawBytes > 0 {
+		fields["content_encoding"] = strings.TrimSpace(header.Get("Content-Encoding"))
+		fields["raw_bytes"] = rawBytes
 	}
 	entry := log.WithFields(fields)
 	if httpStatus == http.StatusTooManyRequests {
@@ -542,6 +595,88 @@ func logAntigravityRelayHTTPError(call *antigravityPassthroughCall, httpStatus i
 		return
 	}
 	entry.Warn("antigravity relay: upstream returned HTTP error")
+}
+
+func logAntigravityRelayDecodeFailure(call *antigravityPassthroughCall, header http.Header, contentEncoding string, bytesCopied int, complete bool, readErr, ctxErr error) {
+	fields := log.Fields{
+		"auth_id":          antigravityAuthID(call.auth),
+		"api":              call.pt.API,
+		"call":             call.pt.Call,
+		"model":            call.model,
+		"stream":           call.stream,
+		"complete":         complete,
+		"content_encoding": strings.TrimSpace(contentEncoding),
+		"bytes_copied":     bytesCopied,
+	}
+	addAntigravityRelayHeaderDiagnostics(fields, header)
+	if readErr != nil {
+		fields["read_err"] = readErr.Error()
+	}
+	if ctxErr != nil {
+		fields["ctx_err"] = ctxErr.Error()
+	}
+	log.WithFields(fields).Warn("antigravity relay: failed to decode response body for observation")
+}
+
+func logAntigravityRelayIncompleteStream(call *antigravityPassthroughCall, header, trailer http.Header, contentEncoding string, bytesCopied int, readErr, ctxErr error) {
+	grpcStatus := antigravityHeaderValue(trailer, "Grpc-Status")
+	grpcMessage := antigravityHeaderValue(trailer, "Grpc-Message")
+	fields := log.Fields{
+		"auth_id":      antigravityAuthID(call.auth),
+		"api":          call.pt.API,
+		"call":         call.pt.Call,
+		"model":        call.model,
+		"stream":       call.stream,
+		"complete":     false,
+		"bytes_copied": bytesCopied,
+	}
+	if enc := strings.TrimSpace(contentEncoding); enc != "" {
+		fields["content_encoding"] = enc
+	}
+	addAntigravityRelayHeaderDiagnostics(fields, header)
+	if readErr != nil {
+		fields["read_err"] = readErr.Error()
+	}
+	if ctxErr != nil {
+		fields["ctx_err"] = ctxErr.Error()
+	}
+	if grpcStatus != "" {
+		fields["grpc_status"] = grpcStatus
+	}
+	if grpcMessage != "" {
+		fields["grpc_message"] = grpcMessage
+	}
+	entry := log.WithFields(fields)
+	if (readErr != nil && ctxErr == nil) || isNonZeroGRPCStatus(grpcStatus) {
+		entry.Warn("antigravity relay: upstream stream ended before EOF")
+		return
+	}
+	entry.Info("antigravity relay: stream closed before EOF")
+}
+
+func logAntigravityRelayGRPCErrorTrailer(call *antigravityPassthroughCall, header, trailer http.Header) {
+	grpcStatus := antigravityHeaderValue(trailer, "Grpc-Status")
+	if !isNonZeroGRPCStatus(grpcStatus) {
+		return
+	}
+	fields := log.Fields{
+		"auth_id":     antigravityAuthID(call.auth),
+		"api":         call.pt.API,
+		"call":        call.pt.Call,
+		"model":       call.model,
+		"stream":      call.stream,
+		"grpc_status": grpcStatus,
+	}
+	addAntigravityRelayHeaderDiagnostics(fields, header)
+	if grpcMessage := antigravityHeaderValue(trailer, "Grpc-Message"); grpcMessage != "" {
+		fields["grpc_message"] = grpcMessage
+	}
+	log.WithFields(fields).Warn("antigravity relay: upstream stream returned gRPC error trailer")
+}
+
+func isNonZeroGRPCStatus(status string) bool {
+	s := strings.TrimSpace(status)
+	return s != "" && s != "0" && !strings.EqualFold(s, "OK")
 }
 
 // passthroughTerminalFailure turns an in-band error frame that suspends the

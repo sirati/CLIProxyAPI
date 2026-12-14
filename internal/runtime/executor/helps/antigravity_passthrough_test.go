@@ -1,16 +1,37 @@
 package helps
 
 import (
+	"bytes"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"strings"
 	"testing"
 
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 )
 
 func TestRelayErrorFrame(t *testing.T) {
 	const frame = `{"error":{"code":403,"status":"PERMISSION_DENIED"}}`
 	const nestedFrame = `{"response":{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Request contains an invalid argument."}}}`
+	const arrayWrapped = `[{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"array wrapped"}}]`
+	const arrayUnwrapped = `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"array wrapped"}}`
+	multilineSSE := strings.Join([]string{
+		`data: {"response":{"candidates":[]}}`,
+		"",
+		`data: {`,
+		`data:   "error": {`,
+		`data:     "code": 400,`,
+		`data:     "status": "INVALID_ARGUMENT",`,
+		`data:     "message": "multiline invalid argument"`,
+		`data:   }`,
+		`data: }`,
+		"",
+	}, "\n")
+	rawTrailingSSE := "data: {\"response\":{}}\n\n{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"raw trailing\"}}\n"
+	flatEventSSE := "data: {\"response\":{}}\n\nevent: error\ndata: {\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"flat rpc error\"}\n\n"
 	for _, tc := range []struct {
 		name   string
 		body   string
@@ -19,10 +40,14 @@ func TestRelayErrorFrame(t *testing.T) {
 	}{
 		{"json error", frame, false, frame},
 		{"json nested response error", nestedFrame, false, nestedFrame},
+		{"json array wrapped error", arrayWrapped, false, arrayUnwrapped},
 		{"json answer", `{"response":{"candidates":[]}}`, false, ""},
 		{"json null error", `{"error":null,"response":{}}`, false, ""},
 		{"stream error after text", "data: {\"response\":{}}\n\ndata: " + frame + "\n\n", true, frame},
 		{"stream nested response error", "data: {\"response\":{}}\n\ndata: " + nestedFrame + "\n\n", true, nestedFrame},
+		{"stream array wrapped error", "data: {\"response\":{}}\n\ndata: " + arrayWrapped + "\n\n", true, arrayUnwrapped},
+		{"stream raw trailing json error", rawTrailingSSE, true, `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"raw trailing"}}`},
+		{"stream flat rpc error event", flatEventSSE, true, `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"flat rpc error"}}`},
 		{"stream without error", "data: {\"response\":{}}\n\n", true, ""},
 		{"not json", "upstream said no", false, ""},
 	} {
@@ -32,6 +57,80 @@ func TestRelayErrorFrame(t *testing.T) {
 			}
 		})
 	}
+	t.Run("stream multiline pretty-printed json error", func(t *testing.T) {
+		got := string(RelayErrorFrame([]byte(multilineSSE), true))
+		if !strings.Contains(got, `"INVALID_ARGUMENT"`) || !strings.Contains(got, `"multiline invalid argument"`) {
+			t.Fatalf("RelayErrorFrame(multiline) = %q, want multiline INVALID_ARGUMENT frame", got)
+		}
+	})
+}
+
+func TestDecodeRelayBody(t *testing.T) {
+	const sample = "data: {\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"bad\"}}\n\n"
+
+	t.Run("gzip and x-gzip", func(t *testing.T) {
+		var buf bytes.Buffer
+		w := gzip.NewWriter(&buf)
+		_, _ = w.Write([]byte(sample))
+		_ = w.Close()
+		for _, enc := range []string{"gzip", "x-gzip"} {
+			got, ok := DecodeRelayBody(buf.Bytes(), enc)
+			if !ok || string(got) != sample {
+				t.Fatalf("DecodeRelayBody(%q) = (%q, %v), want (%q, true)", enc, string(got), ok, sample)
+			}
+		}
+	})
+
+	t.Run("truncated flushed gzip preserves flushed frame", func(t *testing.T) {
+		var buf bytes.Buffer
+		w := gzip.NewWriter(&buf)
+		_, _ = w.Write([]byte(sample))
+		if err := w.Flush(); err != nil {
+			t.Fatalf("gzip Flush() error = %v", err)
+		}
+		// Intentionally do not close w so the gzip trailer is missing, mimicking
+		// a client disconnecting immediately after receiving a flushed SSE error.
+		got, ok := DecodeRelayBody(buf.Bytes(), "gzip")
+		if !ok || string(got) != sample {
+			t.Fatalf("DecodeRelayBody(truncated gzip) = (%q, %v), want (%q, true)", string(got), ok, sample)
+		}
+	})
+
+	t.Run("deflate", func(t *testing.T) {
+		var buf bytes.Buffer
+		w := zlib.NewWriter(&buf)
+		_, _ = w.Write([]byte(sample))
+		_ = w.Close()
+		got, ok := DecodeRelayBody(buf.Bytes(), "deflate")
+		if !ok || string(got) != sample {
+			t.Fatalf("DecodeRelayBody(deflate) = (%q, %v), want (%q, true)", string(got), ok, sample)
+		}
+	})
+
+	t.Run("brotli", func(t *testing.T) {
+		var buf bytes.Buffer
+		w := brotli.NewWriter(&buf)
+		_, _ = w.Write([]byte(sample))
+		_ = w.Close()
+		got, ok := DecodeRelayBody(buf.Bytes(), "br")
+		if !ok || string(got) != sample {
+			t.Fatalf("DecodeRelayBody(br) = (%q, %v), want (%q, true)", string(got), ok, sample)
+		}
+	})
+
+	t.Run("zstd", func(t *testing.T) {
+		var buf bytes.Buffer
+		w, err := zstd.NewWriter(&buf)
+		if err != nil {
+			t.Fatalf("zstd.NewWriter error = %v", err)
+		}
+		_, _ = w.Write([]byte(sample))
+		_ = w.Close()
+		got, ok := DecodeRelayBody(buf.Bytes(), "zstd")
+		if !ok || string(got) != sample {
+			t.Fatalf("DecodeRelayBody(zstd) = (%q, %v), want (%q, true)", string(got), ok, sample)
+		}
+	})
 }
 
 func TestPrepareAntigravityRelayRequestStripsCredits(t *testing.T) {
@@ -135,6 +234,14 @@ func TestCompactRelayErrorSummary(t *testing.T) {
 		rpcStatus, summary := CompactRelayErrorSummary(raw, 2048)
 		if rpcStatus != "INVALID_ARGUMENT" || !strings.Contains(summary, "nested failure") {
 			t.Fatalf("unexpected nested extraction: status=%q summary=%q", rpcStatus, summary)
+		}
+	})
+
+	t.Run("extracts array-wrapped error object", func(t *testing.T) {
+		raw := []byte(`[{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"array error"}}]`)
+		rpcStatus, summary := CompactRelayErrorSummary(raw, 2048)
+		if rpcStatus != "INVALID_ARGUMENT" || !strings.Contains(summary, "array error") {
+			t.Fatalf("unexpected array extraction: status=%q summary=%q", rpcStatus, summary)
 		}
 	})
 

@@ -3,7 +3,6 @@ package helps
 import (
 	"bufio"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"errors"
 	"io"
@@ -15,6 +14,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	log "github.com/sirupsen/logrus"
 )
 
 // ErrAntigravityRelayUnverifiedSignature is returned when a relayed generate
@@ -77,23 +77,44 @@ func (b *relayObservedBody) finish(complete bool) {
 	})
 }
 
-// DecodeRelayBody undoes a gzip Content-Encoding of a relayed body copy.
+// DecodeRelayBody undoes supported Content-Encoding values (gzip, x-gzip,
+// deflate, br, zstd, and stacked encodings) on a relayed body copy, retaining
+// any bytes decoded before EOF when a compressed stream was truncated early.
 func DecodeRelayBody(body []byte, contentEncoding string) ([]byte, bool) {
-	switch strings.ToLower(strings.TrimSpace(contentEncoding)) {
-	case "", "identity":
+	trimmed := strings.TrimSpace(contentEncoding)
+	if trimmed == "" || strings.EqualFold(trimmed, "identity") {
 		return body, true
-	case "gzip", "x-gzip":
-		reader, err := gzip.NewReader(bytes.NewReader(body))
-		if err != nil {
-			return nil, false
-		}
-		decoded, err := io.ReadAll(io.LimitReader(reader, relayCopyLimit))
-		if err != nil && len(decoded) == 0 {
-			return nil, false
-		}
-		return decoded, true
 	}
-	return nil, false
+	if len(body) == 0 {
+		return body, true
+	}
+	normalized := normalizeRelayContentEncoding(trimmed)
+	reader, errOpen := DecodeResponseBody(io.NopCloser(bytes.NewReader(body)), http.Header{"Content-Encoding": {normalized}})
+	if errOpen != nil {
+		return nil, false
+	}
+	defer func() {
+		if errClose := reader.Close(); errClose != nil && !errors.Is(errClose, io.EOF) && !errors.Is(errClose, io.ErrUnexpectedEOF) {
+			log.Debugf("antigravity relay: close body decoder: %v", errClose)
+		}
+	}()
+	decoded, errRead := io.ReadAll(io.LimitReader(reader, relayCopyLimit))
+	if errRead != nil && len(decoded) == 0 {
+		return nil, false
+	}
+	return decoded, true
+}
+
+func normalizeRelayContentEncoding(contentEncoding string) string {
+	parts := strings.Split(contentEncoding, ",")
+	for i, part := range parts {
+		enc := strings.TrimSpace(strings.ToLower(part))
+		if enc == "x-gzip" {
+			enc = "gzip"
+		}
+		parts[i] = enc
+	}
+	return strings.Join(parts, ",")
 }
 
 // RelayUsage reads the token usage of a relayed generateContent answer: the
@@ -122,24 +143,47 @@ func RelayUsage(body []byte, stream bool) (usage.Detail, bool) {
 
 // RelayErrorFrame returns the error payload of a relayed generateContent
 // answer that the upstream sent with HTTP 200: the JSON body itself when it
-// has a top-level "error", or the data of the first server-sent event that
-// has one. It returns nil when the answer carries no error.
+// carries an error, or the first server-sent event (including multiline JSON,
+// raw JSON fallback, JSON array wrappers, or flat Google RPC status frames)
+// that carries one. It returns nil when the answer carries no error.
 func RelayErrorFrame(body []byte, stream bool) []byte {
 	if !stream {
-		if relayPayloadHasError(body) {
-			return body
-		}
-		return nil
+		return extractRelayErrorFrame(body)
 	}
 	scanner := bufio.NewScanner(bytes.NewReader(body))
 	scanner.Buffer(make([]byte, 0, 64<<10), relayCopyLimit)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if !bytes.HasPrefix(line, []byte("data:")) {
-			continue
+	asm := NewSSEJSONAssembler(relayCopyLimit)
+	checkFrames := func(frames [][]byte) []byte {
+		for _, payload := range frames {
+			if frame := extractRelayErrorFrame(payload); frame != nil {
+				return frame
+			}
 		}
-		if payload := bytes.TrimSpace(line[len("data:"):]); relayPayloadHasError(payload) {
-			return bytes.Clone(payload)
+		return nil
+	}
+	for scanner.Scan() {
+		if frame := checkFrames(asm.PushFrames(scanner.Bytes())); frame != nil {
+			return frame
+		}
+	}
+	if frame := checkFrames(asm.Drain()); frame != nil {
+		return frame
+	}
+	return nil
+}
+
+func extractRelayErrorFrame(payload []byte) []byte {
+	unwrapped := bytes.TrimSpace(UnwrapGoogleRPCErrorObjectBytes(payload))
+	if len(unwrapped) == 0 || !ojson.ValidBytes(unwrapped) {
+		return nil
+	}
+	if relayPayloadHasError(unwrapped) {
+		return bytes.Clone(unwrapped)
+	}
+	if relayPayloadIsFlatRPCError(unwrapped) {
+		doc := ojson.NewDocString("{}")
+		if errSet := doc.SetRaw("error", string(unwrapped)); errSet == nil {
+			return doc.Bytes()
 		}
 	}
 	return nil
@@ -158,6 +202,22 @@ func relayPayloadHasError(payload []byte) bool {
 	return false
 }
 
+func relayPayloadIsFlatRPCError(payload []byte) bool {
+	if len(payload) == 0 || payload[0] != '{' || !ojson.ValidBytes(payload) {
+		return false
+	}
+	if ojson.GetBytesNoCopy(payload, "response").Exists() || ojson.GetBytesNoCopy(payload, "candidates").Exists() {
+		return false
+	}
+	code := ojson.GetBytesNoCopy(payload, "code")
+	if code.Type != ojson.Number || code.Int() < http.StatusBadRequest {
+		return false
+	}
+	status := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "status").String())
+	message := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "message").String())
+	return status != "" || message != ""
+}
+
 // CompactRelayErrorSummary extracts the Google RPC status string and a single-line,
 // length-bounded representation of an upstream error payload for structured logs.
 // When the payload is valid JSON containing an "error" or "response.error" object,
@@ -170,20 +230,21 @@ func CompactRelayErrorSummary(payload []byte, maxBytes int) (rpcStatus, summary 
 	if len(trimmed) == 0 {
 		return "", ""
 	}
-	raw := trimmed
-	if ojson.ValidBytes(trimmed) {
-		if errObj := ojson.GetBytesNoCopy(trimmed, "error"); errObj.Exists() && errObj.Type != ojson.Null {
+	unwrapped := bytes.TrimSpace(UnwrapGoogleRPCErrorObjectBytes(trimmed))
+	raw := unwrapped
+	if ojson.ValidBytes(unwrapped) {
+		if errObj := ojson.GetBytesNoCopy(unwrapped, "error"); errObj.Exists() && errObj.Type != ojson.Null {
 			rpcStatus = strings.TrimSpace(errObj.Get("status").String())
 			if errObj.Raw != "" {
 				raw = []byte(errObj.Raw)
 			}
-		} else if errObj := ojson.GetBytesNoCopy(trimmed, "response.error"); errObj.Exists() && errObj.IsObject() {
+		} else if errObj := ojson.GetBytesNoCopy(unwrapped, "response.error"); errObj.Exists() && errObj.IsObject() {
 			rpcStatus = strings.TrimSpace(errObj.Get("status").String())
 			if errObj.Raw != "" {
 				raw = []byte(errObj.Raw)
 			}
 		} else {
-			rpcStatus = strings.TrimSpace(ojson.GetBytesNoCopy(trimmed, "status").String())
+			rpcStatus = strings.TrimSpace(ojson.GetBytesNoCopy(unwrapped, "status").String())
 		}
 	}
 	compact := strings.Join(strings.Fields(string(raw)), " ")
