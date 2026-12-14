@@ -330,6 +330,15 @@ var antigravityRelayCreditFields = []string{
 // When no field needs changing (ordinary same-account turns), the original body
 // bytes are returned unchanged without re-serialization.
 func PrepareAntigravityRelayRequest(ctx context.Context, body []byte, params AntigravityRelayPrepareParams) ([]byte, bool, error) {
+	prepared, trace, err := PrepareAntigravityRelayRequestWithTrace(ctx, body, params)
+	return prepared, trace.Mutated, err
+}
+
+// PrepareAntigravityRelayRequestWithTrace performs the same credential
+// isolation as PrepareAntigravityRelayRequest and returns a sanitized trace of
+// which stages modified the request.
+func PrepareAntigravityRelayRequestWithTrace(ctx context.Context, body []byte, params AntigravityRelayPrepareParams) ([]byte, AntigravityRelayPrepareTrace, error) {
+	var trace AntigravityRelayPrepareTrace
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -343,18 +352,32 @@ func PrepareAntigravityRelayRequest(ctx context.Context, body []byte, params Ant
 	if targetProject != "" && authID != "" {
 		antigravityrelay.RecordProjectOwner(targetProject, authID)
 	}
+	if params.Header != nil {
+		trace.RawUserProjectHeader = strings.TrimSpace(params.Header.Get("X-Goog-User-Project"))
+	}
 
 	sanitizeRelayProjectHeader(params.Header, authID, targetProject, params.CrossAccount, params.OmitUserProjectHeader)
+	if params.Header != nil {
+		trace.PreparedUserProjectHdr = strings.TrimSpace(params.Header.Get("X-Goog-User-Project"))
+	}
 
 	if len(body) == 0 || !ojson.ValidBytes(body) {
 		if scopeHash != "" && params.Header != nil {
 			isolateRelayAICodeHeaders(params.Header, scopeHash, params.CrossAccount, "", "")
 		}
-		return body, false, nil
+		return body, trace, nil
 	}
 
 	doc := ojson.NewDoc(body)
 	mutated := false
+
+	trace.RawProject = firstNonEmptyString(docTrimmedString(doc, "project"), docTrimmedString(doc, "cloudaicompanionProject"))
+	trace.RawRequestID = docTrimmedString(doc, "requestId")
+	sessionPath := "sessionId"
+	if doc.Get("request").IsObject() {
+		sessionPath = "request.sessionId"
+	}
+	trace.RawSessionID = docTrimmedString(doc, sessionPath)
 
 	// Stage 1: Project isolation on Cloud Code requests.
 	if params.API == antigravityrelay.APICloudCode {
@@ -371,6 +394,7 @@ func PrepareAntigravityRelayRequest(ctx context.Context, body []byte, params Ant
 				if sent != targetProject {
 					if errSet := doc.Set(field, targetProject); errSet == nil {
 						mutated = true
+						trace.MutatedProject = true
 					}
 				}
 				continue
@@ -382,6 +406,7 @@ func PrepareAntigravityRelayRequest(ctx context.Context, body []byte, params Ant
 			if (owner != "" && owner != authID) || params.CrossAccount {
 				if errDel := doc.Delete(field); errDel == nil {
 					mutated = true
+					trace.MutatedProject = true
 				}
 			} else if owner == "" && authID != "" {
 				antigravityrelay.RecordProjectOwner(sent, authID)
@@ -393,21 +418,26 @@ func PrepareAntigravityRelayRequest(ctx context.Context, body []byte, params Ant
 	if scopeHash != "" {
 		if isolateRelayConversationIDsDoc(ctx, doc, params, scope, scopeHash) {
 			mutated = true
+			trace.MutatedIDs = true
 		}
 	}
 
 	// Stage 3: Thought-signature scrubbing and hard ownership verification.
 	if params.Generate && scope != "" {
 		owned := AntigravityRequestSignaturesOwned(ctx, doc, scope)
+		trace.HadUnownedSignatures = !owned
 		if !owned || (params.CrossAccount && antigravityDocHasAnyThoughtSignature(doc)) {
+			trace.RawSignatureCount = countAntigravityDocThoughtSignatures(doc)
 			ScrubForeignAntigravityThoughtSignaturesForScopeDoc(ctx, doc, scope, params.Model, params.CrossAccount)
+			trace.PreparedSignatureCount = countAntigravityDocThoughtSignatures(doc)
 			mutated = true
+			trace.MutatedSignatures = true
 		}
 		if !AntigravityRequestSignaturesOwned(ctx, doc, scope) {
 			if ctx.Err() != nil {
-				return nil, false, ctx.Err()
+				return nil, trace, ctx.Err()
 			}
-			return nil, false, ErrAntigravityRelayUnverifiedSignature
+			return nil, trace, ErrAntigravityRelayUnverifiedSignature
 		}
 	}
 
@@ -418,15 +448,74 @@ func PrepareAntigravityRelayRequest(ctx context.Context, body []byte, params Ant
 			if doc.Get(field).Exists() {
 				if errDel := doc.Delete(field); errDel == nil {
 					mutated = true
+					trace.MutatedCredits = true
+					trace.StrippedCreditFields = append(trace.StrippedCreditFields, field)
 				}
 			}
 		}
 	}
 
+	trace.Mutated = mutated
+	trace.PreparedProject = firstNonEmptyString(docTrimmedString(doc, "project"), docTrimmedString(doc, "cloudaicompanionProject"))
+	trace.PreparedRequestID = docTrimmedString(doc, "requestId")
+	trace.PreparedSessionID = docTrimmedString(doc, sessionPath)
+
 	if !mutated {
-		return body, false, nil
+		return body, trace, nil
 	}
-	return doc.Bytes(), true, nil
+	return doc.Bytes(), trace, nil
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func countAntigravityDocThoughtSignatures(doc *ojson.Doc) int {
+	if doc == nil {
+		return 0
+	}
+	count := 0
+	countContent := func(content ojson.Result) bool {
+		if !content.IsObject() {
+			return true
+		}
+		content.ForEach(func(key, parts ojson.Result) bool {
+			if key.Str != "parts" || !parts.IsArray() {
+				return true
+			}
+			parts.ForEach(func(_, part ojson.Result) bool {
+				sigs, _, _ := collectAntigravityPartThoughtSignatures(part)
+				count += len(sigs)
+				return true
+			})
+			return true
+		})
+		return true
+	}
+	countField := func(key, value ojson.Result) bool {
+		switch key.Str {
+		case "contents":
+			if value.IsArray() {
+				value.ForEach(func(_, content ojson.Result) bool { return countContent(content) })
+			}
+		case "systemInstruction", "system_instruction":
+			return countContent(value)
+		}
+		return true
+	}
+	doc.Get("@this").ForEach(func(key, value ojson.Result) bool {
+		if key.Str == "request" && value.IsObject() {
+			value.ForEach(countField)
+			return true
+		}
+		return countField(key, value)
+	})
+	return count
 }
 
 func sanitizeRelayProjectHeader(header http.Header, authID, targetProject string, crossAccount, omit bool) {
