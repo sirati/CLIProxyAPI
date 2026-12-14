@@ -1038,6 +1038,64 @@ func HasActiveQuotaExhaustion(authID string, now time.Time) bool {
 	return false
 }
 
+// HasAvailableQuotaBucket reports whether authID has at least one known quota
+// bucket or model that is not currently exhausted (taking durable 429
+// exhaustion clamps into account). known is false when no quota snapshot has
+// been observed yet for authID.
+func HasAvailableQuotaBucket(authID string, now time.Time) (available bool, known bool) {
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return false, false
+	}
+	if now.IsZero() {
+		now = quotaNow().UTC()
+	}
+	snap := EffectiveQuota(authID, now)
+	bucketUsable := func(rem *float64, resetTime *string) (usable bool, observed bool) {
+		if rem == nil {
+			return false, false
+		}
+		if *rem > 0 {
+			return true, true
+		}
+		if resetAt, ok := parseRFC3339Ptr(resetTime); ok && !resetAt.After(now) {
+			return true, true
+		}
+		return false, true
+	}
+	summaryObserved := 0
+	for _, group := range snap.Summary.Groups {
+		for _, bucket := range group.Buckets {
+			usable, observed := bucketUsable(bucket.RemainingFraction, bucket.ResetTime)
+			if !observed {
+				continue
+			}
+			summaryObserved++
+			if usable {
+				return true, true
+			}
+		}
+	}
+	if summaryObserved > 0 {
+		return false, true
+	}
+	modelObserved := 0
+	for _, item := range snap.Models.Items {
+		usable, observed := bucketUsable(item.RemainingFraction, item.ResetTime)
+		if !observed {
+			continue
+		}
+		modelObserved++
+		if usable {
+			return true, true
+		}
+	}
+	if modelObserved > 0 {
+		return false, true
+	}
+	return false, false
+}
+
 // EffectiveQuota returns Quota(authID) with actively exhausted models and
 // summary buckets clamped to remaining_fraction 0 so callers (such as the
 // management quota view) do not display a misleading 1% when requests on that

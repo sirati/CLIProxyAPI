@@ -76,15 +76,19 @@ func (e antigravityPassthroughError) UpstreamResponse() (int, http.Header, []byt
 
 // antigravityPassthroughCall is one prepared relayed call.
 type antigravityPassthroughCall struct {
-	pt           *cliproxyexecutor.PassthroughRequest
-	auth         *cliproxyauth.Auth
-	model        string
-	generate     bool
-	stream       bool
-	crossAccount bool
-	mutated      bool
-	reporter     *helps.UsageReporter
-	release      func()
+	pt              *cliproxyexecutor.PassthroughRequest
+	auth            *cliproxyauth.Auth
+	model           string
+	generate        bool
+	stream          bool
+	crossAccount    bool
+	mutated         bool
+	prepareTrace    helps.AntigravityRelayPrepareTrace
+	rawBodyLen      int
+	preparedBody    []byte
+	preparedHeaders http.Header
+	reporter        *helps.UsageReporter
+	release         func()
 }
 
 func (e *AntigravityExecutor) executePassthrough(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
@@ -111,7 +115,7 @@ func (e *AntigravityExecutor) executePassthrough(ctx context.Context, auth *clip
 		if call.generate && call.auth != nil {
 			helps.RecordRelayResponseThoughtSignatures(observeCtx, antigravitySignatureOwnershipScope(call.auth), decoded, false)
 		}
-		failure := e.passthroughInBandError(observeCtx, call, httpResp.Header, decoded, true)
+		failure := e.passthroughInBandError(observeCtx, call, httpResp.Header, httpResp.Trailer, decoded, true)
 		e.observePassthroughAnswer(observeCtx, call, decoded, failure)
 		if terminal, ok := passthroughTerminalFailure(failure); ok {
 			return resp, antigravityPassthroughError{statusErr: terminal, status: httpResp.StatusCode, header: httpResp.Header.Clone(), body: body}
@@ -164,7 +168,7 @@ func (e *AntigravityExecutor) executePassthroughStream(ctx context.Context, auth
 		// Inspect for in-band error frames even when !complete: clients such as
 		// agy abort and close the stream immediately upon receiving an SSE error
 		// event, cancelling ctx before upstream reaches io.EOF.
-		failure = e.passthroughInBandError(publishCtx, call, httpResp.Header, decoded, complete)
+		failure = e.passthroughInBandError(publishCtx, call, httpResp.Header, httpResp.Trailer, decoded, complete)
 		if !complete {
 			if failure != nil {
 				if call.generate && call.reporter != nil {
@@ -291,12 +295,13 @@ func (e *AntigravityExecutor) sendPassthrough(ctx context.Context, call *antigra
 	}
 	reqHeaders := pt.Header.Clone()
 	body := pt.Body
+	call.rawBodyLen = len(body)
 	if pt.API == antigravityrelay.APICloudCode || pt.API == antigravityrelay.APIAICode {
 		targetProject := antigravityrelay.Project(call.auth.ID)
 		if targetProject == "" {
 			targetProject = antigravityProjectIDFromAuth(call.auth)
 		}
-		preparedBody, mutated, errPrepare := helps.PrepareAntigravityRelayRequest(ctx, body, helps.AntigravityRelayPrepareParams{
+		preparedBody, trace, errPrepare := helps.PrepareAntigravityRelayRequestWithTrace(ctx, body, helps.AntigravityRelayPrepareParams{
 			API:                   pt.API,
 			Call:                  pt.Call,
 			AuthID:                call.auth.ID,
@@ -320,12 +325,15 @@ func (e *AntigravityExecutor) sendPassthrough(ctx context.Context, call *antigra
 			}
 			return nil, errPrepare
 		}
-		call.mutated = mutated
-		if mutated {
+		call.mutated = trace.Mutated
+		call.prepareTrace = trace
+		if trace.Mutated {
 			log.WithField("auth_id", call.auth.ID).Debug("antigravity relay: isolated request fields for target credential")
 		}
 		body = preparedBody
 	}
+	call.preparedBody = body
+	call.preparedHeaders = reqHeaders
 	if call.generate {
 		release, errRisk := e.admitAntigravityRiskAttempt(ctx, call.auth, body, reqHeaders, call.reporter)
 		if errRisk != nil {
@@ -403,7 +411,7 @@ func (e *AntigravityExecutor) sendPassthrough(ctx context.Context, call *antigra
 		if httpResp.StatusCode == http.StatusUnauthorized {
 			log.WithField("auth_id", call.auth.ID).Debug("antigravity relay: upstream rejected the access token")
 		} else {
-			logAntigravityRelayHTTPError(call, httpResp.StatusCode, httpResp.Header, decoded, len(raw), okDecode)
+			logAntigravityRelayHTTPError(call, httpResp.StatusCode, httpResp.Header, httpResp.Trailer, decoded, len(raw), okDecode)
 		}
 		if se.validationRequired || se.tosViolation || httpResp.StatusCode == http.StatusPaymentRequired || se.riskClass == riskguard.ClassFingerprint {
 			// A relayed session stays on its credential for terminal account,
@@ -515,7 +523,7 @@ func newPassthroughHTTPRequest(ctx context.Context, pt *cliproxyexecutor.Passthr
 // passthroughInBandError returns the error frame an HTTP 200 generate answer
 // carries (the JSON body's "error", or the first server-sent event with one),
 // classified and passed through the risk guards, or nil.
-func (e *AntigravityExecutor) passthroughInBandError(ctx context.Context, call *antigravityPassthroughCall, header http.Header, body []byte, complete bool) *statusErr {
+func (e *AntigravityExecutor) passthroughInBandError(ctx context.Context, call *antigravityPassthroughCall, header, trailer http.Header, body []byte, complete bool) *statusErr {
 	if !call.generate {
 		return nil
 	}
@@ -528,12 +536,12 @@ func (e *AntigravityExecutor) passthroughInBandError(ctx context.Context, call *
 		return nil
 	}
 	status := antigravityInBandErrorStatusCode(errorResult)
-	logAntigravityRelayInBandError(call, header, status, frame, body, complete)
+	logAntigravityRelayInBandError(call, header, trailer, status, frame, body, complete)
 	failure := e.applyAntigravityRiskGuards(ctx, call.auth, newAntigravityStatusErr(status, frame))
 	return &failure
 }
 
-const antigravityRelayErrorLogLimit = 2048
+const antigravityRelayErrorLogLimit = 4096
 
 func antigravityRelayLogEntry(call *antigravityPassthroughCall) *log.Entry {
 	fields := log.Fields{
@@ -555,13 +563,48 @@ func appendAntigravityRelayHeaderDiagnostics(details []string, header http.Heade
 	return details
 }
 
-func logAntigravityRelayInBandError(call *antigravityPassthroughCall, header http.Header, errorStatus int, frame, fullBody []byte, complete bool) {
+func captureAntigravityRelay400(call *antigravityPassthroughCall, httpStatus, errorStatus int, rpcStatus string, header, trailer http.Header, frame, fullDecodedBody []byte, complete bool) (string, error) {
+	if errorStatus != http.StatusBadRequest {
+		return "", nil
+	}
+	capture := helps.AntigravityRelay400Capture{
+		AuthID:                   antigravityAuthID(call.auth),
+		API:                      call.pt.API,
+		Call:                     call.pt.Call,
+		Model:                    call.model,
+		Stream:                   call.stream,
+		Complete:                 complete,
+		CrossAccount:             call.crossAccount,
+		HTTPStatus:               httpStatus,
+		ErrorStatus:              errorStatus,
+		RPCStatus:                rpcStatus,
+		TraceID:                  antigravityHeaderValue(header, "X-Cloudaicompanion-Trace-Id"),
+		SherlogLink:              antigravityHeaderValue(header, "X-Goog-Sherlog-Link"),
+		PrepareTrace:             call.prepareTrace,
+		RequestHeaders:           helps.SanitizeRelayDiagnosticHeaders(call.preparedHeaders),
+		ResponseHeaders:          helps.SanitizeRelayDiagnosticHeaders(header),
+		ResponseTrailers:         helps.SanitizeRelayDiagnosticHeaders(trailer),
+		RequestBodyRawBytes:      call.rawBodyLen,
+		RequestBodyPreparedBytes: len(call.preparedBody),
+		ResponseBodyDecodedBytes: len(fullDecodedBody),
+		ErrorFrame:               string(frame),
+		ResponseBodyDecoded:      string(fullDecodedBody),
+		RequestBodyPrepared:      string(call.preparedBody),
+	}
+	if detail, ok := helps.RelayUsage(fullDecodedBody, call.stream); ok {
+		capture.Usage = &detail
+	}
+	return helps.WriteAntigravityRelay400Capture(capture)
+}
+
+func logAntigravityRelayInBandError(call *antigravityPassthroughCall, header, trailer http.Header, errorStatus int, frame, fullBody []byte, complete bool) {
 	rpcStatus, summary := helps.CompactRelayErrorSummary(frame, antigravityRelayErrorLogLimit)
 	details := []string{
 		fmt.Sprintf("api=%s", call.pt.API),
 		fmt.Sprintf("call=%s", call.pt.Call),
 		fmt.Sprintf("stream=%t", call.stream),
 		fmt.Sprintf("complete=%t", complete),
+		fmt.Sprintf("cross_account=%t", call.crossAccount),
 		fmt.Sprintf("mutated=%t", call.mutated),
 		fmt.Sprintf("http_status=%d", http.StatusOK),
 		fmt.Sprintf("error_status=%d", errorStatus),
@@ -577,18 +620,24 @@ func logAntigravityRelayInBandError(call *antigravityPassthroughCall, header htt
 		)
 	}
 	details = appendAntigravityRelayHeaderDiagnostics(details, header)
+	if path, errCap := captureAntigravityRelay400(call, http.StatusOK, errorStatus, rpcStatus, header, trailer, frame, fullBody, complete); errCap != nil {
+		details = append(details, fmt.Sprintf("capture_err=%q", errCap.Error()))
+	} else if path != "" {
+		details = append(details, fmt.Sprintf("capture_file=%s", path))
+	}
 	if summary != "" {
 		details = append(details, fmt.Sprintf("error_body=%s", summary))
 	}
 	antigravityRelayLogEntry(call).Warnf("antigravity relay: upstream returned in-band error frame | %s", strings.Join(details, " "))
 }
 
-func logAntigravityRelayHTTPError(call *antigravityPassthroughCall, httpStatus int, header http.Header, decoded []byte, rawBytes int, okDecode bool) {
+func logAntigravityRelayHTTPError(call *antigravityPassthroughCall, httpStatus int, header, trailer http.Header, decoded []byte, rawBytes int, okDecode bool) {
 	rpcStatus, summary := helps.CompactRelayErrorSummary(decoded, antigravityRelayErrorLogLimit)
 	details := []string{
 		fmt.Sprintf("api=%s", call.pt.API),
 		fmt.Sprintf("call=%s", call.pt.Call),
 		fmt.Sprintf("stream=%t", call.stream),
+		fmt.Sprintf("cross_account=%t", call.crossAccount),
 		fmt.Sprintf("mutated=%t", call.mutated),
 		fmt.Sprintf("http_status=%d", httpStatus),
 	}
@@ -596,6 +645,11 @@ func logAntigravityRelayHTTPError(call *antigravityPassthroughCall, httpStatus i
 		details = append(details, fmt.Sprintf("rpc_status=%s", rpcStatus))
 	}
 	details = appendAntigravityRelayHeaderDiagnostics(details, header)
+	if path, errCap := captureAntigravityRelay400(call, httpStatus, httpStatus, rpcStatus, header, trailer, decoded, decoded, true); errCap != nil {
+		details = append(details, fmt.Sprintf("capture_err=%q", errCap.Error()))
+	} else if path != "" {
+		details = append(details, fmt.Sprintf("capture_file=%s", path))
+	}
 	if summary != "" {
 		details = append(details, fmt.Sprintf("error_body=%s", summary))
 	} else if !okDecode && rawBytes > 0 {
