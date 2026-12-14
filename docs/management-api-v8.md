@@ -170,8 +170,9 @@ retain the corresponding business operation's fields.
 | `/server/server-id` | GET | Get the active deployment UUID. |
 | `/server/latest-version` | GET | Get latest release information. |
 | `/requests/api-call` | POST | Make an authenticated upstream call. |
-| `/routing/cooldown/reset` | POST | Clear credential cooldown. |
+| `/routing/cooldown/reset` | POST | Clear credential cooldown and outage backoff. |
 | `/routing/session-affinity` | DELETE | Release session-affinity bindings for one `session_id` or one credential (`auth_index` / `name`). |
+| `/routing/outage-backoff` | GET, DELETE | List (`GET`) or clear (`DELETE`, optional `auth_index` and/or `model` query or JSON filters) active outage backoffs: `{observed_at, backoffs: [{auth_index, model, interval_ms, next_retry_in_ms, waiting, probing}]}`. |
 | `/routing/model-definitions/<channel>` | GET | Get model definitions. |
 | `/observability/logs` | GET, DELETE | Read or clear application logs. |
 | `/observability/logs/errors` | GET | List error-log files. |

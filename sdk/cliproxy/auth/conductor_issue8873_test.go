@@ -650,4 +650,49 @@ func TestIssue8873_ExecuteStream_CanceledPrimaryBootstrapDoesNotRecordEmptyStrea
 				current.Disabled, current.Status, current.StatusMessage)
 		}
 	})
+
+	t.Run("started_bootstrap_chunk_not_discarded_when_attempt_ctx_canceled_immediately_after", func(t *testing.T) {
+		const provider = "codex"
+		model := "issue8873-started-cancel-" + uuid.NewString()
+		hook := &issue8873ResultHook{sigCh: make(chan Result, 4)}
+		manager := NewManager(nil, nil, hook)
+		manager.SetRetryConfig(2, 2, 0)
+		registered := registerIssue8873Auth(t, manager, provider, model, "at-healthy")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		exec := &issue8873Executor{
+			provider: provider,
+			streamFn: func(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options, _ int32) (*cliproxyexecutor.StreamResult, error) {
+				ch := make(chan cliproxyexecutor.StreamChunk, 1)
+				ch <- cliproxyexecutor.StreamChunk{Payload: []byte(`{"type":"response.created"}`)}
+				cancel()
+				close(ch)
+				return &cliproxyexecutor.StreamResult{Chunks: ch}, nil
+			},
+		}
+		manager.RegisterExecutor(exec)
+
+		streamRes, errStream := manager.ExecuteStream(ctx, []string{provider}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+		if errStream != nil {
+			t.Fatalf("ExecuteStream() error = %v, want started stream result", errStream)
+		}
+		if streamRes == nil || streamRes.Chunks == nil {
+			t.Fatal("ExecuteStream() returned nil stream result")
+		}
+		for range streamRes.Chunks {
+		}
+		if got := exec.calls.Load(); got != 1 {
+			t.Fatalf("executor ExecuteStream calls = %d, want 1 (must not re-dispatch started stream)", got)
+		}
+
+		current, ok := manager.GetByID(registered.ID)
+		if !ok || current == nil {
+			t.Fatalf("GetByID(%q) missing", registered.ID)
+		}
+		if current.Unavailable || current.Failed != 0 {
+			t.Fatalf("auth state = (Unavailable=%v Failed=%d), want healthy credential without cooldown", current.Unavailable, current.Failed)
+		}
+	})
 }

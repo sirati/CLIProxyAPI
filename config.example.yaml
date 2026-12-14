@@ -260,6 +260,14 @@ routing:
   # Add opaque recovery IDs to unavailable-route errors and enable authenticated
   # polling/SSE at /v8/management/routing/recovery/:id. Local routing only.
   recovery-notifications: false
+
+  # Proxy-side outage holding and per-credential probe backoff for clients that
+  # wait through upstream overload errors (hot-reloadable).
+  # outage-hold:
+  #   enabled: true
+  #   disabled-providers: []   # e.g. ["codex"] to bypass outage backoff for Codex
+  #   max-backoff: "5m"        # cap on exponential probe wait (e.g. "1m", "5m")
+
   # Enabled Claude/Codex OAuth credentials are checked for quota recovery every 15 minutes.
   # A Codex reset observed in usage or response headers immediately checks its peers.
   # Claude oauth_not_allowed_for_organization stops automatic usage checks until
