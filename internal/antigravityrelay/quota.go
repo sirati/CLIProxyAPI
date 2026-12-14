@@ -1023,20 +1023,20 @@ func HasActiveQuotaExhaustion(authID string, now time.Time) bool {
 	return false
 }
 
-// HasAvailableQuotaBucket reports whether authID has at least one known quota
-// bucket or model that is not currently exhausted (taking durable 429
-// exhaustion clamps into account). known is false when no quota snapshot has
-// been observed yet for authID.
-func HasAvailableQuotaBucket(authID string, now time.Time) (available bool, known bool) {
+// QuotaBucketHealth counts how many known quota buckets (or model items when
+// summary groups are absent) are currently usable vs exhausted for authID,
+// taking durable 429 exhaustion clamps into account. known is false when no
+// quota snapshot has been observed yet for authID.
+func QuotaBucketHealth(authID string, now time.Time) (usable int, exhausted int, known bool) {
 	authID = strings.TrimSpace(authID)
 	if authID == "" {
-		return false, false
+		return 0, 0, false
 	}
 	if now.IsZero() {
 		now = quotaNow().UTC()
 	}
 	snap := EffectiveQuota(authID, now)
-	bucketUsable := func(rem *float64, resetTime *string) (usable bool, observed bool) {
+	classify := func(rem *float64, resetTime *string) (isUsable bool, observed bool) {
 		if rem == nil {
 			return false, false
 		}
@@ -1051,34 +1051,47 @@ func HasAvailableQuotaBucket(authID string, now time.Time) (available bool, know
 	summaryObserved := 0
 	for _, group := range snap.Summary.Groups {
 		for _, bucket := range group.Buckets {
-			usable, observed := bucketUsable(bucket.RemainingFraction, bucket.ResetTime)
+			isUsable, observed := classify(bucket.RemainingFraction, bucket.ResetTime)
 			if !observed {
 				continue
 			}
 			summaryObserved++
-			if usable {
-				return true, true
+			if isUsable {
+				usable++
+			} else {
+				exhausted++
 			}
 		}
 	}
 	if summaryObserved > 0 {
-		return false, true
+		return usable, exhausted, true
 	}
 	modelObserved := 0
 	for _, item := range snap.Models.Items {
-		usable, observed := bucketUsable(item.RemainingFraction, item.ResetTime)
+		isUsable, observed := classify(item.RemainingFraction, item.ResetTime)
 		if !observed {
 			continue
 		}
 		modelObserved++
-		if usable {
-			return true, true
+		if isUsable {
+			usable++
+		} else {
+			exhausted++
 		}
 	}
 	if modelObserved > 0 {
-		return false, true
+		return usable, exhausted, true
 	}
-	return false, false
+	return 0, 0, false
+}
+
+// HasAvailableQuotaBucket reports whether authID has at least one known quota
+// bucket or model that is not currently exhausted (taking durable 429
+// exhaustion clamps into account). known is false when no quota snapshot has
+// been observed yet for authID.
+func HasAvailableQuotaBucket(authID string, now time.Time) (available bool, known bool) {
+	usable, _, ok := QuotaBucketHealth(authID, now)
+	return usable > 0, ok
 }
 
 // EffectiveQuota returns Quota(authID) with actively exhausted models and
