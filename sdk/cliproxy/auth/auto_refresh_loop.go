@@ -407,12 +407,13 @@ func (l *authAutoRefreshLoop) remove(authID string) {
 	delete(l.index, authID)
 }
 
-// nextRefreshCheckAt excludes Antigravity credentials while the relay is on
-// (they refresh only on demand) before delegating to RefreshPolicy.CredentialCheck.
+// nextRefreshCheckAt delegates refresh eligibility (including Codex grant checks,
+// TOS/suspended credential skips, and lazy-mode keepalive) to RefreshPolicy.CredentialCheck.
+// Even while the Antigravity relay is on, background OAuth token refresh stays
+// active (AntigravityExecutor.Refresh only hits oauth2.googleapis.com/token and
+// makes no Cloud Code or AICode calls while the relay is enabled) so idle
+// credentials never let their refresh tokens expire.
 func (m *Manager) nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
-	if antigravityRelayOwnsRefresh(auth) {
-		return time.Time{}, false
-	}
 	check := m.antigravityRefreshPolicy(auth).CredentialCheck(auth, now, interval, true, m.refreshCapabilities(auth))
 	return check.Next, !check.Next.IsZero()
 }

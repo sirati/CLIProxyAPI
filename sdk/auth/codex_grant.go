@@ -56,6 +56,11 @@ func RefreshCodexOuter(ctx context.Context, svc *codexauth.CodexAuth, auth *clip
 	}
 	auth.Metadata["email"] = td.Email
 	auth.Metadata["expired"] = td.Expire
+	if strings.TrimSpace(td.RefreshExpire) != "" {
+		auth.Metadata["refresh_expires_at"] = strings.TrimSpace(td.RefreshExpire)
+	} else if td.RefreshToken != "" {
+		delete(auth.Metadata, "refresh_expires_at")
+	}
 	auth.Metadata["type"] = "codex"
 	auth.Metadata["last_refresh"] = time.Now().Format(time.RFC3339)
 
@@ -125,6 +130,9 @@ func RefreshCodexSIWC(ctx context.Context, svc *codexauth.CodexAuth, fields map[
 	updated := maps.Clone(fields)
 	delete(updated, "expires_at")
 	delete(updated, "earliest_refresh_at")
+	if data.RefreshToken != "" && data.RefreshExpire == "" {
+		delete(updated, "refresh_expires_at")
+	}
 	maps.Copy(updated, data.ToMap())
 	return updated, nil
 }

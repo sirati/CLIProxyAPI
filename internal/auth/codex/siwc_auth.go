@@ -242,6 +242,11 @@ func (o *CodexAuth) requestSIWCToken(ctx context.Context, form url.Values, clien
 		ttl = rawTTL
 	}
 
+	var refreshExpire string
+	if rtExp := tokenResp.Get("refresh_token_expires_in"); rtExp.Type == ojson.Number && rtExp.Int() > 0 && rtExp.Int() <= maxExpiresInSeconds {
+		refreshExpire = now.Add(time.Duration(rtExp.Int()) * time.Second).Format(time.RFC3339)
+	}
+
 	return &CodexSIWCTokenData{
 		AccessToken:       accessToken.Str,
 		RefreshToken:      refreshToken.Str,
@@ -251,6 +256,7 @@ func (o *CodexAuth) requestSIWCToken(ctx context.Context, form url.Values, clien
 		Scopes:            scopes,
 		Expire:            now.Add(ttl).Format(time.RFC3339),
 		ExpiresAt:         now.Add(rawTTL).Format(time.RFC3339),
+		RefreshExpire:     refreshExpire,
 		EarliestRefreshAt: tokenResp.Get("earliest_refresh_at").Value(),
 		LastRefresh:       now.Format(time.RFC3339),
 		DeviceID:          strings.TrimSpace(deviceID),
