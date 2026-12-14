@@ -1,6 +1,7 @@
 package antigravity
 
 import (
+	"net/http"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -146,4 +147,63 @@ func SummarizeGoogleRPCErrorInfo(body []byte) GoogleRPCErrorInfoSummary {
 		out.ScopeInsufficient, out.LocationNotEligible, out.DetectedLocation = false, false, ""
 	}
 	return out
+}
+
+// IsGenericNotFoundError reports whether an upstream HTTP 404 response is
+// Google Cloud Code's generic NOT_FOUND ("Requested entity was not found.")
+// without any typed ErrorInfo reason or explicit model-not-found message.
+// Cloud Code emits this transiently on valid, active models (including
+// mid-session), so it must not trigger a 12-hour model cooldown on healthy
+// credentials.
+func IsGenericNotFoundError(statusCode int, body []byte) bool {
+	if statusCode != http.StatusNotFound || len(body) == 0 || !ojson.ValidBytes(body) {
+		return false
+	}
+	root := ojson.ParseBytes(body)
+	var errObj ojson.Result
+	findErr := func(obj ojson.Result) bool {
+		if !obj.IsObject() {
+			return false
+		}
+		for _, path := range []string{"error", "response.error"} {
+			cand := obj.Get(path)
+			if cand.IsObject() {
+				errObj = cand
+				return true
+			}
+		}
+		return false
+	}
+	if root.IsArray() {
+		for _, elem := range root.Array() {
+			if findErr(elem) {
+				break
+			}
+		}
+	} else {
+		findErr(root)
+	}
+	if !errObj.IsObject() {
+		return false
+	}
+	if status := strings.TrimSpace(errObj.Get("status").String()); status != "" && !strings.EqualFold(status, "NOT_FOUND") {
+		return false
+	}
+	if codeRes := errObj.Get("code"); codeRes.Exists() && codeRes.Type != ojson.Null {
+		code := int(codeRes.Int())
+		if code != http.StatusNotFound && code != 5 {
+			return false
+		}
+	}
+	msg := strings.TrimRight(strings.ToLower(strings.TrimSpace(errObj.Get("message").String())), ".! ")
+	if msg != "requested entity was not found" {
+		return false
+	}
+	hasReason := false
+	VisitGoogleRPCErrorInfo(body, func(info GoogleRPCErrorInfo) {
+		if strings.TrimSpace(info.Reason) != "" {
+			hasReason = true
+		}
+	})
+	return !hasReason
 }

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -33,7 +34,7 @@ type antigravityHintPersistRequest struct {
 // ensureLazyAntigravityCatalog performs ordinary fenced catalog discovery on actual model demand.
 // Only a verified upstream catalog may publish a route, including dynamically assigned model names.
 func (s *Service) ensureLazyAntigravityCatalog(ctx context.Context, model string) {
-	if s == nil || s.coreManager == nil || ctx == nil || ctx.Err() != nil || pluginHostHasAuthModelProvider(s.pluginHost, "antigravity") {
+	if s == nil || s.coreManager == nil || ctx == nil || ctx.Err() != nil || antigravityrelay.Enabled() || pluginHostHasAuthModelProvider(s.pluginHost, "antigravity") {
 		return
 	}
 	s.cfgMu.RLock()
@@ -341,7 +342,7 @@ func (s *Service) lazyCatalogSatisfyingModel(a *coreauth.Auth, model string, reg
 // one worker per account. Repeated updates replace a single queued successor,
 // rather than accumulating singleflight followers while an upstream is stalled.
 func (s *Service) queueAntigravityModelRefresh(ctx context.Context, auth *coreauth.Auth, provider string) {
-	if s == nil || auth == nil || auth.ID == "" || shouldSkipAntigravityModelProbe(auth, antigravityNowFunc()) || s.antigravityHomeEnabled() {
+	if s == nil || auth == nil || auth.ID == "" || shouldSkipAntigravityModelProbe(auth, antigravityNowFunc()) || s.antigravityHomeEnabled() || antigravityrelay.Enabled() {
 		return
 	}
 	if ctx == nil {
@@ -411,7 +412,7 @@ func (s *Service) runAntigravityAccountRefresh(authID string) {
 }
 
 func (s *Service) executeAntigravityModelRefresh(request *antigravityModelRefreshRequest) {
-	if request.ctx.Err() != nil || pluginHostHasAuthModelProvider(s.pluginHost, request.auth.Provider) {
+	if request.ctx.Err() != nil || antigravityrelay.Enabled() || pluginHostHasAuthModelProvider(s.pluginHost, request.auth.Provider) {
 		return
 	}
 	probeCtx, cancel := context.WithCancel(request.ctx)

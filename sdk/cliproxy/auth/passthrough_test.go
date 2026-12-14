@@ -1,0 +1,199 @@
+package auth
+
+import (
+	"context"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+)
+
+// While the relay is on, the proactive refresh loop leaves Antigravity
+// credentials alone; they refresh only when a relayed call needs a token.
+func TestAntigravityRelayOwnsTheRefreshOfAntigravityCredentials(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	now := time.Now()
+	antigravity := &Auth{ID: "ag", Provider: "antigravity", Metadata: map[string]any{
+		"access_token": "a", "refresh_token": "r", "expired": now.Add(time.Minute).Format(time.RFC3339),
+	}}
+	t.Cleanup(func() { antigravityrelay.Configure(antigravityrelay.Settings{}) })
+
+	if _, scheduled := m.nextRefreshCheckAt(now, antigravity, time.Minute); !scheduled {
+		t.Fatal("an expiring Antigravity credential is not scheduled while the relay is off")
+	}
+	antigravityrelay.Configure(antigravityrelay.Settings{Enabled: true})
+	if _, scheduled := m.nextRefreshCheckAt(now, antigravity, time.Minute); scheduled {
+		t.Fatal("an Antigravity credential is scheduled for proactive refresh while the relay is on")
+	}
+}
+
+// While the relay is on, idle Antigravity credentials do not auto-refresh, so
+// an expired access token with a valid refresh token must stay selectable for
+// on-demand refresh during execution.
+func TestAntigravityRelayExpiredTokenRemainsSelectableForOnDemandRefresh(t *testing.T) {
+	now := time.Now()
+	expiredAt := now.Add(-24 * time.Hour).Format(time.RFC3339)
+	t.Cleanup(func() { antigravityrelay.Configure(antigravityrelay.Settings{}) })
+
+	cred := &Auth{ID: "ag-expired", Provider: "antigravity", Status: StatusActive, Metadata: map[string]any{
+		"access_token": "old-token", "refresh_token": "rt-valid", "expired": expiredAt,
+	}}
+	if blocked, _, _ := isAuthBlockedForModel(cred, "gemini-3-flash", now); !blocked {
+		t.Fatal("expired credential should be blocked when relay is disabled")
+	}
+
+	antigravityrelay.Configure(antigravityrelay.Settings{Enabled: true})
+	if blocked, reason, _ := isAuthBlockedForModel(cred, "gemini-3-flash", now); blocked {
+		t.Fatalf("expired relay credential with refresh_token blocked (reason=%v), want selectable", reason)
+	}
+	if isAuthBlockedByQuotaOrAuthForModel(cred, "gemini-3-flash", now) {
+		t.Fatal("expired relay credential with refresh_token blocked for session affinity, want selectable")
+	}
+
+	noRefresh := cred.Clone()
+	delete(noRefresh.Metadata, "refresh_token")
+	if blocked, _, _ := isAuthBlockedForModel(noRefresh, "gemini-3-flash", now); !blocked {
+		t.Fatal("expired relay credential without refresh_token should remain blocked")
+	}
+
+	requiresSignIn := cred.Clone()
+	requiresSignIn.RequiresSignIn = true
+	if blocked, _, _ := isAuthBlockedForModel(requiresSignIn, "gemini-3-flash", now); !blocked {
+		t.Fatal("relay credential requiring sign-in should remain blocked")
+	}
+
+	rejected := cred.Clone()
+	rejected.RejectedAccessToken = "old-token"
+	if blocked, _, _ := isAuthBlockedForModel(rejected, "gemini-3-flash", now); !blocked {
+		t.Fatal("relay credential with rejected active access token should remain blocked")
+	}
+}
+
+func TestAntigravityGenericNotFoundCooldownDroppedOnRestoreAndHandoff(t *testing.T) {
+	now := time.Now()
+	const generic404Body = `{ "error": { "code": 404, "message": "Requested entity was not found.", "status": "NOT_FOUND" } }`
+
+	m := NewManager(nil, nil, nil)
+	cred := &Auth{ID: "ag-1", Provider: "antigravity", Status: StatusActive}
+	if _, err := m.Register(context.Background(), cred); err != nil {
+		t.Fatalf("Register() error = %v", err)
+	}
+
+	records := []CooldownStateRecord{
+		{
+			Provider:       "antigravity",
+			AuthID:         "ag-1",
+			Model:          "gemini-4-neon-high",
+			Status:         "cooling",
+			Reason:         "not_found",
+			NextRetryAfter: now.Add(12 * time.Hour),
+			UpdatedAt:      now,
+			LastError:      &Error{HTTPStatus: http.StatusNotFound, Message: generic404Body},
+		},
+		{
+			Provider:       "antigravity",
+			AuthID:         "ag-1",
+			Model:          "gemini-4-explicit-missing",
+			Status:         "cooling",
+			Reason:         "not_found",
+			NextRetryAfter: now.Add(12 * time.Hour),
+			UpdatedAt:      now,
+			LastError:      &Error{HTTPStatus: http.StatusNotFound, Message: "model not found"},
+		},
+		{
+			Provider:           "antigravity",
+			AuthID:             "ag-1",
+			Model:              "gemini-4-forced",
+			Status:             "cooling",
+			Reason:             "not_found",
+			NextRetryAfter:     now.Add(2 * time.Hour),
+			ForceCooldownUntil: now.Add(2 * time.Hour),
+			UpdatedAt:          now,
+			LastError:          &Error{Code: ErrorCodeForceCooldown, HTTPStatus: http.StatusNotFound, Message: generic404Body},
+		},
+	}
+	if err := m.ImportHandoffCooldown(context.Background(), records); err != nil {
+		t.Fatalf("ImportHandoffCooldown() error = %v", err)
+	}
+
+	current, ok := m.GetByID("ag-1")
+	if !ok || current == nil {
+		t.Fatal("missing ag-1 after restore")
+	}
+	if blocked, reason, _ := isAuthBlockedForModel(current, "gemini-4-neon-high", now); blocked {
+		t.Fatalf("stale generic 404 cooldown was restored (reason=%v), want dropped", reason)
+	}
+	if blocked, _, _ := isAuthBlockedForModel(current, "gemini-4-explicit-missing", now); !blocked {
+		t.Fatal("explicit model-not-found 404 cooldown should remain blocked after restore")
+	}
+	if blocked, _, _ := isAuthBlockedForModel(current, "gemini-4-forced", now); !blocked {
+		t.Fatal("forced 404 cooldown should remain blocked after restore")
+	}
+
+	// An in-flight generic 404 forwarded from an older binary during handoff
+	// drain must also be ignored rather than re-arming a 12h model cooldown.
+	raw, errMarshal := json.Marshal(handoffResult{
+		AuthID:   "ag-1",
+		Provider: "antigravity",
+		Model:    "gemini-4-neon-high",
+		Success:  false,
+		Error:    &Error{HTTPStatus: http.StatusNotFound, Message: generic404Body},
+	})
+	if errMarshal != nil {
+		t.Fatalf("marshal handoffResult: %v", errMarshal)
+	}
+	if errApply := m.ApplyHandoffResult(context.Background(), raw); errApply != nil {
+		t.Fatalf("ApplyHandoffResult() error = %v", errApply)
+	}
+	after, _ := m.GetByID("ag-1")
+	if blocked, reason, _ := isAuthBlockedForModel(after, "gemini-4-neon-high", now); blocked {
+		t.Fatalf("ApplyHandoffResult cooled generic 404 (reason=%v), want unblocked", reason)
+	}
+}
+
+func TestAntigravityDurableBucketExhaustionRebindsSessionAffinityOnSiblingModel(t *testing.T) {
+	antigravityrelay.ResetQuotaForTest()
+	t.Cleanup(antigravityrelay.ResetQuotaForTest)
+
+	now := time.Date(2026, 12, 9, 16, 0, 0, 0, time.UTC)
+	restoreClock := antigravityrelay.SetQuotaClockForTest(func() time.Time { return now })
+	t.Cleanup(restoreClock)
+
+	// Record durable quota exhaustion on gemini-4-neon-high, which shares its
+	// quota bucket with sibling gemini-4-neon-xhigh.
+	antigravityrelay.RecordQuotaExhausted("ag-1", "gemini-4-neon-high", now.Add(48*time.Hour))
+
+	ag1 := &Auth{
+		ID:       "ag-1",
+		Provider: "antigravity",
+		Status:   StatusActive,
+		ModelStates: map[string]*ModelState{
+			"gemini-4-neon-high": {
+				Status:         StatusError,
+				Unavailable:    true,
+				NextRetryAfter: now.Add(48 * time.Hour),
+				Quota:          QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: now.Add(48 * time.Hour)},
+			},
+		},
+	}
+
+	if !isAuthBlockedByQuotaOrAuthForModel(ag1, "gemini-4-neon-xhigh", now) {
+		t.Fatal("isAuthBlockedByQuotaOrAuthForModel(sibling) = false, want true for durable Antigravity bucket exhaustion")
+	}
+
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnQuota,
+	})
+	defer selector.Stop()
+	opts := cliproxyexecutor.Options{
+		Headers:     http.Header{"X-Session-Id": {"agy-relay:test:inst-1"}},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{API: antigravityrelay.APICloudCode, Call: "streamGenerateContent"},
+	}
+	if selector.shouldPreserveBindingWhenUnavailable(context.Background(), []*Auth{ag1}, "gemini-4-neon-xhigh", opts, "ag-1", now) {
+		t.Fatal("shouldPreserveBindingWhenUnavailable(sibling) = true, want false so session rebinds off exhausted account")
+	}
+}

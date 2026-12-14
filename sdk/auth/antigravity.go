@@ -429,12 +429,18 @@ func completeAntigravityLogin(ctx context.Context, authSvc *antigravity.Antigrav
 	if errUserInfo != nil {
 		return nil, fmt.Errorf("antigravity: fetch user info failed: %w", errUserInfo)
 	}
-	project, errProject := authSvc.FetchLoginProject(ctx, strings.TrimSpace(token.AccessToken))
-	if errProject != nil {
-		if errCtx := ctx.Err(); errCtx != nil {
-			return nil, errCtx
+	// While the Antigravity relay is on, the official CLI discovers its project
+	// and the credential is stored without one.
+	var project antigravity.LoginProject
+	if !antigravity.ProjectDiscoveryOff() {
+		var errProject error
+		project, errProject = authSvc.FetchLoginProject(ctx, strings.TrimSpace(token.AccessToken))
+		if errProject != nil {
+			if errCtx := ctx.Err(); errCtx != nil {
+				return nil, errCtx
+			}
+			return nil, fmt.Errorf("antigravity: project or account eligibility verification failed")
 		}
-		return nil, fmt.Errorf("antigravity: project or account eligibility verification failed")
 	}
 	record := BuildAntigravityLoginAuth(token, email, subject, project)
 	if record == nil {
@@ -446,7 +452,9 @@ func completeAntigravityLogin(ctx context.Context, authSvc *antigravity.Antigrav
 // BuildAntigravityLoginAuth builds a credential using an already verified Google account.
 func BuildAntigravityLoginAuth(token *antigravity.TokenResponse, email, subject string, project antigravity.LoginProject) *coreauth.Auth {
 	binding := antigravity.LoginAccountBinding(subject)
-	if binding == "" || !antigravity.ValidLoginProjectID(project.ID) || token == nil ||
+	// Without project discovery (Antigravity relay on) the project stays empty.
+	projectOK := antigravity.ValidLoginProjectID(project.ID) || (project.ID == "" && antigravity.ProjectDiscoveryOff())
+	if binding == "" || !projectOK || token == nil ||
 		strings.TrimSpace(token.AccessToken) == "" || strings.TrimSpace(token.RefreshToken) == "" || token.ExpiresIn <= 0 || token.ExpiresIn > 24*60*60 {
 		return nil
 	}

@@ -18,6 +18,7 @@ import (
 
 	"github.com/joho/godotenv"
 	configaccess "github.com/router-for-me/CLIProxyAPI/v8/internal/access/config_access"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cmd"
@@ -617,6 +618,12 @@ func run() (exitStatus int) {
 	redisqueue.SetRetentionSeconds(cfg.RedisUsageQueueRetentionSeconds)
 	coreauth.SetQuotaCooldownDisabled(cfg.DisableCooling)
 	coreauth.SetTransientErrorCooldownSeconds(cfg.TransientErrorCooldownSeconds)
+	// Login commands skip Cloud Code project discovery while the relay is on.
+	antigravityrelay.Configure(antigravityrelay.Settings{
+		Enabled:                 cfg.Antigravity.Relay.Enabled,
+		BlockOtherClients:       cfg.Antigravity.Relay.BlocksOtherClients(),
+		SupportedClientVersions: cfg.Antigravity.Relay.EffectiveSupportedClientVersions(),
+	})
 
 	if err = logging.ConfigureLogOutput(cfg); err != nil {
 		log.Errorf("failed to configure log output: %v", err)

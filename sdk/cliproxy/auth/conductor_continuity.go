@@ -1023,9 +1023,26 @@ func isQuotaCooldownBlock(auth *Auth, checkModel string, now time.Time) bool {
 			hasQuota = true
 		}
 		if matched {
-			return hasQuota || authQuotaForceOnly
+			if hasQuota || authQuotaForceOnly {
+				return true
+			}
+			if _, exhausted := antigravityModelQuotaExhaustedUntil(auth, checkModel, now); exhausted {
+				return true
+			}
+			return false
 		}
-		return authQuotaForceOnly
+		if authQuotaForceOnly {
+			return true
+		}
+		if _, exhausted := antigravityModelQuotaExhaustedUntil(auth, checkModel, now); exhausted {
+			return true
+		}
+		return false
+	}
+	if checkModel != "" {
+		if _, exhausted := antigravityModelQuotaExhaustedUntil(auth, checkModel, now); exhausted {
+			return true
+		}
 	}
 	if !authQuotaForceOnly {
 		if !auth.Quota.Exceeded || isNonQuotaChallengeReason(auth.Quota.Reason) {

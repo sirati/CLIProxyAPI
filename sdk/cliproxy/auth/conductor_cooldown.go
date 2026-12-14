@@ -716,6 +716,9 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 	if auth == nil || strings.TrimSpace(record.AuthID) != auth.ID || !record.NextRetryAfter.After(now) || auth.Disabled || auth.Status == StatusDisabled || (disableCooling && !isForceCooldownRecordAt(record, now)) || hasUnauthorizedAuthFailure(auth) {
 		return false
 	}
+	if isStaleAntigravityGenericNotFoundCooldownRecord(auth, record, now) {
+		return false
+	}
 	updatedAt := record.UpdatedAt
 	if updatedAt.IsZero() {
 		updatedAt = now
@@ -1851,6 +1854,7 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	}
 	m.resetOutageGatesForAuth(authID, true)
 	m.codexThrottle().clearAuth(authID)
+	clearAntigravityAuthQuotaExhausted(authID)
 	if errPersist != nil {
 		return nil, nil, errPersist
 	}
@@ -2335,6 +2339,10 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	releasedCredentialQuota := false
 	appliedVerification := false
 	wasTOSSkippedBefore := false
+	recordAntigravityExhausted := false
+	clearAntigravityExhausted := false
+	antigravityExhaustedModel := ""
+	var antigravityExhaustedUntil time.Time
 	now := time.Now()
 	// A 401 condemns the access token, except one a -and-cooldown rule matched, an alternate/downscoped token 401, or a non-refreshable terminal 401.
 	rejectsToken := rejectsAccessToken(result)
@@ -2396,6 +2404,10 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		recheckRefresh = effect.recheckRefresh
 		codexUsageResetObserved = effect.codexUsageResetObserved
 		subscriptionLapseChanged = effect.subscriptionLapseChanged
+		recordAntigravityExhausted = effect.recordAntigravityExhausted
+		clearAntigravityExhausted = effect.clearAntigravityExhausted
+		antigravityExhaustedModel = effect.antigravityExhaustedModel
+		antigravityExhaustedUntil = effect.antigravityExhaustedUntil
 		result.CredentialScope = effect.credentialScope
 		if terminalAntigravityGrant {
 			m.notifyAuthChangeLocked(auth.ID)
@@ -2411,6 +2423,11 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	releaseMutation()
 	if codexUsageResetObserved {
 		m.wakeCodexUsagePeers(result.AuthID)
+	}
+	if recordAntigravityExhausted {
+		recordAntigravityPassthroughQuotaExhausted(result.AuthID, antigravityExhaustedModel, antigravityExhaustedUntil)
+	} else if clearAntigravityExhausted {
+		clearAntigravityPassthroughQuotaExhausted(result.AuthID, antigravityExhaustedModel)
 	}
 	if m.scheduler != nil && authSnapshot != nil {
 		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || subscriptionLapseChanged || releasedCredentialQuota || terminalAntigravityGrant
@@ -2462,6 +2479,10 @@ type credentialResultEffect struct {
 	credentialScope             bool
 	codexUsageResetObserved     bool
 	subscriptionLapseChanged    bool
+	recordAntigravityExhausted  bool
+	clearAntigravityExhausted   bool
+	antigravityExhaustedModel   string
+	antigravityExhaustedUntil   time.Time
 }
 
 func rejectsAccessToken(result Result) bool {
@@ -2562,6 +2583,13 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				auth.LastError = nil
 				auth.StatusMessage = ""
 				auth.Status = StatusActive
+			}
+			if strings.EqualFold(strings.TrimSpace(auth.Provider), antigravityRelayProvider) {
+				effect.clearAntigravityExhausted = true
+				effect.antigravityExhaustedModel = strings.TrimSpace(result.Model)
+				if effect.antigravityExhaustedModel == "" {
+					effect.antigravityExhaustedModel = modelKey
+				}
 			}
 		} else {
 			clearAuthStateOnSuccess(auth, now)
@@ -2785,6 +2813,16 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 							BackoffLevel:    backoffLevel,
 							cooldownSignals: cooldownSignals,
 						})
+						if !disableCooling && result.Options.Passthrough != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), antigravityRelayProvider) {
+							effect.recordAntigravityExhausted = true
+							effect.antigravityExhaustedModel = strings.TrimSpace(result.Model)
+							if effect.antigravityExhaustedModel == "" {
+								effect.antigravityExhaustedModel = modelKey
+							}
+							if result.RetryAfter != nil {
+								effect.antigravityExhaustedUntil = next
+							}
+						}
 						// Non-credential own failures re-derive their independent layer
 						// below, so a stale shadow is dropped. A credential-scoped
 						// report must not erase an existing independent layer: it only
@@ -3271,6 +3309,7 @@ func (m *Manager) updateSessionAffinity(result Result) {
 	if m == nil {
 		return
 	}
+	m.recordPassthroughSessionState(result)
 	sel := m.Selector()
 	if affinity, ok := sel.(interface {
 		OnResult(Result)
@@ -5363,6 +5402,30 @@ const TerminalReasonMetadataKey = "terminal_reason"
 // terminalAtMetadataKey records when the terminal account error disabled the credential.
 const terminalAtMetadataKey = "terminal_at"
 
+// terminalMessageMetadataKey records Google's own message for the terminal
+// account error, for clients told about the suspension later.
+const terminalMessageMetadataKey = "terminal_message"
+
+// upstreamErrorMessage returns the human-readable message of an upstream
+// error: error.message of a Google JSON error body, otherwise the text itself,
+// whitespace-collapsed and bounded.
+func upstreamErrorMessage(raw string) string {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return ""
+	}
+	if message := strings.TrimSpace(ojson.GetBytes([]byte(text), "error.message").String()); message != "" {
+		text = message
+	} else if message := strings.TrimSpace(ojson.GetBytes([]byte(text), "0.error.message").String()); message != "" {
+		text = message
+	}
+	text = strings.Join(strings.Fields(text), " ")
+	if len(text) > 300 {
+		text = text[:300] + "…"
+	}
+	return text
+}
+
 // persistTOSViolationMetadata persists the terminal account state on the
 // credential record so process restarts preserve it even when Google omits
 // appeal_url metadata: disabled_reason=TOS_VIOLATION for a TOS suspension,
@@ -5382,6 +5445,9 @@ func persistTOSViolationMetadata(auth *Auth, err *Error) {
 		auth.Metadata[TerminalReasonMetadataKey] = terminalAccountStatusMessage(err)
 		if _, exists := auth.Metadata[terminalAtMetadataKey]; !exists {
 			auth.Metadata[terminalAtMetadataKey] = time.Now().UTC().Format(time.RFC3339)
+		}
+		if message := upstreamErrorMessage(err.Message); message != "" {
+			auth.Metadata[terminalMessageMetadataKey] = message
 		}
 	}
 	if err == nil || len(err.Metadata) == 0 {
@@ -5425,6 +5491,7 @@ func ClearTerminalAccountState(auth *Auth) {
 	}
 	delete(auth.Metadata, TerminalReasonMetadataKey)
 	delete(auth.Metadata, terminalAtMetadataKey)
+	delete(auth.Metadata, terminalMessageMetadataKey)
 }
 
 // skipBackgroundRefreshForTerminalSuspension reports whether background OAuth
@@ -5525,6 +5592,25 @@ func isRequestScopedNotFoundResultError(err *Error) bool {
 		return false
 	}
 	return clienterror.IsItemNotPersisted(err.Message)
+}
+
+func isStaleAntigravityGenericNotFoundCooldownRecord(auth *Auth, record CooldownStateRecord, now time.Time) bool {
+	if auth == nil || record.LastError == nil || record.LastError.Code == ErrorCodeForceCooldown {
+		return false
+	}
+	if !isAntigravityProvider(executorKeyFromAuth(auth)) && !isAntigravityProvider(record.Provider) {
+		return false
+	}
+	if isForceCooldownRecordAt(record, now) || record.IndependentState != nil || record.CredentialQuotaPropagated {
+		return false
+	}
+	if record.Quota.Exceeded && (record.Quota.NextRecoverAt.IsZero() || record.Quota.NextRecoverAt.After(now)) {
+		return false
+	}
+	if record.CredentialRetryAfter.After(now) || record.NonAuthCredentialRetryAfter.After(now) || record.QuotaForceCooldownUntil.After(now) {
+		return false
+	}
+	return antigravity.IsGenericNotFoundError(statusCodeFromResult(record.LastError), []byte(record.LastError.Message))
 }
 
 func isRequestScopedResultError(err *Error) bool {
