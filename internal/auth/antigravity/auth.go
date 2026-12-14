@@ -35,11 +35,12 @@ import (
 
 // TokenResponse represents OAuth token response from Google
 type TokenResponse struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	ExpiresIn    int64  `json:"expires_in"`
-	TokenType    string `json:"token_type"`
-	Scope        string `json:"scope"`
+	AccessToken           string `json:"access_token"`
+	RefreshToken          string `json:"refresh_token"`
+	ExpiresIn             int64  `json:"expires_in"`
+	RefreshTokenExpiresIn int64  `json:"refresh_token_expires_in,omitempty"`
+	TokenType             string `json:"token_type"`
+	Scope                 string `json:"scope"`
 }
 
 // userInfo uses Google's OAuth2 v2 userinfo fields, not the OIDC sub/email_verified fields.

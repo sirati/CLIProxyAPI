@@ -159,11 +159,12 @@ func (o *CodexAuth) ExchangeCodeForTokensWithRedirect(ctx context.Context, code,
 
 	// Parse token response
 	var tokenResp struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		IDToken      string `json:"id_token"`
-		TokenType    string `json:"token_type"`
-		ExpiresIn    int    `json:"expires_in"`
+		AccessToken           string `json:"access_token"`
+		RefreshToken          string `json:"refresh_token"`
+		IDToken               string `json:"id_token"`
+		TokenType             string `json:"token_type"`
+		ExpiresIn             int    `json:"expires_in"`
+		RefreshTokenExpiresIn int64  `json:"refresh_token_expires_in,omitempty"`
 	}
 
 	if err = json.Unmarshal(body, &tokenResp); err != nil {
@@ -194,6 +195,9 @@ func (o *CodexAuth) ExchangeCodeForTokensWithRedirect(ctx context.Context, code,
 		Email:        email,
 		PlanType:     planType,
 		Expire:       time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
+	}
+	if tokenResp.RefreshTokenExpiresIn > 0 {
+		tokenData.RefreshExpire = time.Now().Add(time.Duration(tokenResp.RefreshTokenExpiresIn) * time.Second).Format(time.RFC3339)
 	}
 
 	// Create auth bundle
@@ -282,11 +286,12 @@ func (o *CodexAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken 
 	}
 
 	var tokenResp struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		IDToken      string `json:"id_token"`
-		TokenType    string `json:"token_type"`
-		ExpiresIn    int    `json:"expires_in"`
+		AccessToken           string `json:"access_token"`
+		RefreshToken          string `json:"refresh_token"`
+		IDToken               string `json:"id_token"`
+		TokenType             string `json:"token_type"`
+		ExpiresIn             int    `json:"expires_in"`
+		RefreshTokenExpiresIn int64  `json:"refresh_token_expires_in,omitempty"`
 	}
 
 	if !ojson.ValidBytes(body) {
@@ -297,6 +302,9 @@ func (o *CodexAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken 
 	tokenResp.RefreshToken = response.Get("refresh_token").String()
 	tokenResp.IDToken = response.Get("id_token").String()
 	tokenResp.ExpiresIn = int(response.Get("expires_in").Int())
+	if rtExp := response.Get("refresh_token_expires_in"); rtExp.Type == ojson.Number && rtExp.Int() > 0 {
+		tokenResp.RefreshTokenExpiresIn = rtExp.Int()
+	}
 	if response.Get("access_token").Type != ojson.String || strings.TrimSpace(tokenResp.AccessToken) == "" || response.Get("expires_in").Type != ojson.Number || tokenResp.ExpiresIn <= 0 || response.Get("refresh_token").Type != ojson.String || strings.TrimSpace(tokenResp.RefreshToken) == "" {
 		return nil, &RefreshOutcomeUnknownError{Stage: "response-decode"}
 	}
@@ -316,7 +324,7 @@ func (o *CodexAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken 
 		planType = claims.GetPlanType()
 	}
 
-	return &CodexTokenData{
+	out := &CodexTokenData{
 		IDToken:      tokenResp.IDToken,
 		AccessToken:  tokenResp.AccessToken,
 		RefreshToken: tokenResp.RefreshToken,
@@ -324,7 +332,11 @@ func (o *CodexAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken 
 		Email:        email,
 		PlanType:     planType,
 		Expire:       time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
-	}, nil
+	}
+	if tokenResp.RefreshTokenExpiresIn > 0 {
+		out.RefreshExpire = time.Now().Add(time.Duration(tokenResp.RefreshTokenExpiresIn) * time.Second).Format(time.RFC3339)
+	}
+	return out, nil
 }
 
 // CreateTokenStorage creates a new CodexTokenStorage from a CodexAuthBundle.

@@ -17,12 +17,13 @@ import (
 const AntigravityOAuthTokenMaxResponseBytes = 1 << 20
 
 type AntigravityGrant struct {
-	AccessToken  string    `json:"access_token"`
-	RefreshToken string    `json:"refresh_token"`
-	ExpiresIn    int64     `json:"expires_in"`
-	TokenType    string    `json:"token_type"`
-	Scope        string    `json:"scope"`
-	RequestedAt  time.Time `json:"-"`
+	AccessToken           string    `json:"access_token"`
+	RefreshToken          string    `json:"refresh_token"`
+	ExpiresIn             int64     `json:"expires_in"`
+	RefreshTokenExpiresIn int64     `json:"refresh_token_expires_in,omitempty"`
+	TokenType             string    `json:"token_type"`
+	Scope                 string    `json:"scope"`
+	RequestedAt           time.Time `json:"-"`
 }
 
 // AntigravityGrantError retains the bounded upstream evidence for the host's error projection.
@@ -128,6 +129,11 @@ func ApplyAntigravityGrant(metadata map[string]any, grant *AntigravityGrant) {
 	metadata["expires_in"] = grant.ExpiresIn
 	metadata["timestamp"] = grant.RequestedAt.UnixMilli()
 	metadata["expired"] = grant.RequestedAt.Add(time.Duration(grant.ExpiresIn) * time.Second).Format(time.RFC3339)
+	if grant.RefreshTokenExpiresIn > 0 {
+		metadata["refresh_expires_at"] = grant.RequestedAt.Add(time.Duration(grant.RefreshTokenExpiresIn) * time.Second).Format(time.RFC3339)
+	} else if grant.RefreshToken != "" {
+		delete(metadata, "refresh_expires_at")
+	}
 	metadata["type"] = "antigravity"
 	metadata["last_refresh"] = grant.RequestedAt.Format(time.RFC3339)
 }
