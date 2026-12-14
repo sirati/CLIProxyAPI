@@ -82,6 +82,7 @@ type antigravityPassthroughCall struct {
 	generate     bool
 	stream       bool
 	crossAccount bool
+	mutated      bool
 	reporter     *helps.UsageReporter
 	release      func()
 }
@@ -190,17 +191,17 @@ func (e *AntigravityExecutor) executePassthroughStream(ctx context.Context, auth
 				log.Debugf("antigravity relay: close stream body: %v", errClose)
 			}
 			if !observed && bytesRead > 0 && call.generate {
-				fields := log.Fields{
-					"auth_id":          antigravityAuthID(call.auth),
-					"api":              call.pt.API,
-					"call":             call.pt.Call,
-					"model":            call.model,
-					"stream":           call.stream,
-					"bytes_read":       bytesRead,
-					"content_encoding": encoding,
+				details := []string{
+					fmt.Sprintf("api=%s", call.pt.API),
+					fmt.Sprintf("call=%s", call.pt.Call),
+					fmt.Sprintf("stream=%t", call.stream),
+					fmt.Sprintf("bytes_read=%d", bytesRead),
 				}
-				addAntigravityRelayHeaderDiagnostics(fields, httpResp.Header)
-				log.WithFields(fields).Warn("antigravity relay: stream response exceeded observation copy limit")
+				if enc := strings.TrimSpace(encoding); enc != "" {
+					details = append(details, fmt.Sprintf("content_encoding=%s", enc))
+				}
+				details = appendAntigravityRelayHeaderDiagnostics(details, httpResp.Header)
+				antigravityRelayLogEntry(call).Warnf("antigravity relay: stream response exceeded observation copy limit | %s", strings.Join(details, " "))
 			}
 		}()
 		buf := make([]byte, 32<<10)
@@ -319,6 +320,7 @@ func (e *AntigravityExecutor) sendPassthrough(ctx context.Context, call *antigra
 			}
 			return nil, errPrepare
 		}
+		call.mutated = mutated
 		if mutated {
 			log.WithField("auth_id", call.auth.ID).Debug("antigravity relay: isolated request fields for target credential")
 		}
@@ -533,125 +535,134 @@ func (e *AntigravityExecutor) passthroughInBandError(ctx context.Context, call *
 
 const antigravityRelayErrorLogLimit = 2048
 
-func addAntigravityRelayHeaderDiagnostics(fields log.Fields, header http.Header) {
+func antigravityRelayLogEntry(call *antigravityPassthroughCall) *log.Entry {
+	fields := log.Fields{
+		"auth_id": antigravityAuthID(call.auth),
+	}
+	if strings.TrimSpace(call.model) != "" {
+		fields["model"] = call.model
+	}
+	return log.WithFields(fields)
+}
+
+func appendAntigravityRelayHeaderDiagnostics(details []string, header http.Header) []string {
 	if traceID := antigravityHeaderValue(header, "X-Cloudaicompanion-Trace-Id"); traceID != "" {
-		fields["trace_id"] = traceID
+		details = append(details, fmt.Sprintf("trace_id=%s", traceID))
 	}
 	if sherlogLink := antigravityHeaderValue(header, "X-Goog-Sherlog-Link"); sherlogLink != "" {
-		fields["sherlog_link"] = sherlogLink
+		details = append(details, fmt.Sprintf("sherlog_link=%q", sherlogLink))
 	}
+	return details
 }
 
 func logAntigravityRelayInBandError(call *antigravityPassthroughCall, header http.Header, errorStatus int, frame, fullBody []byte, complete bool) {
 	rpcStatus, summary := helps.CompactRelayErrorSummary(frame, antigravityRelayErrorLogLimit)
-	fields := log.Fields{
-		"auth_id":      antigravityAuthID(call.auth),
-		"api":          call.pt.API,
-		"call":         call.pt.Call,
-		"model":        call.model,
-		"stream":       call.stream,
-		"complete":     complete,
-		"http_status":  http.StatusOK,
-		"error_status": errorStatus,
+	details := []string{
+		fmt.Sprintf("api=%s", call.pt.API),
+		fmt.Sprintf("call=%s", call.pt.Call),
+		fmt.Sprintf("stream=%t", call.stream),
+		fmt.Sprintf("complete=%t", complete),
+		fmt.Sprintf("mutated=%t", call.mutated),
+		fmt.Sprintf("http_status=%d", http.StatusOK),
+		fmt.Sprintf("error_status=%d", errorStatus),
 	}
-	addAntigravityRelayHeaderDiagnostics(fields, header)
 	if rpcStatus != "" {
-		fields["rpc_status"] = rpcStatus
+		details = append(details, fmt.Sprintf("rpc_status=%s", rpcStatus))
 	}
 	if detail, ok := helps.RelayUsage(fullBody, call.stream); ok {
-		fields["input_tokens"] = detail.InputTokens
-		fields["cached_tokens"] = detail.CachedTokens
-		fields["output_tokens"] = detail.OutputTokens
+		details = append(details,
+			fmt.Sprintf("input_tokens=%d", detail.InputTokens),
+			fmt.Sprintf("cached_tokens=%d", detail.CachedTokens),
+			fmt.Sprintf("output_tokens=%d", detail.OutputTokens),
+		)
 	}
+	details = appendAntigravityRelayHeaderDiagnostics(details, header)
 	if summary != "" {
-		fields["error_body"] = summary
+		details = append(details, fmt.Sprintf("error_body=%s", summary))
 	}
-	log.WithFields(fields).Warn("antigravity relay: upstream returned in-band error frame")
+	antigravityRelayLogEntry(call).Warnf("antigravity relay: upstream returned in-band error frame | %s", strings.Join(details, " "))
 }
 
 func logAntigravityRelayHTTPError(call *antigravityPassthroughCall, httpStatus int, header http.Header, decoded []byte, rawBytes int, okDecode bool) {
 	rpcStatus, summary := helps.CompactRelayErrorSummary(decoded, antigravityRelayErrorLogLimit)
-	fields := log.Fields{
-		"auth_id":     antigravityAuthID(call.auth),
-		"api":         call.pt.API,
-		"call":        call.pt.Call,
-		"model":       call.model,
-		"stream":      call.stream,
-		"http_status": httpStatus,
+	details := []string{
+		fmt.Sprintf("api=%s", call.pt.API),
+		fmt.Sprintf("call=%s", call.pt.Call),
+		fmt.Sprintf("stream=%t", call.stream),
+		fmt.Sprintf("mutated=%t", call.mutated),
+		fmt.Sprintf("http_status=%d", httpStatus),
 	}
-	addAntigravityRelayHeaderDiagnostics(fields, header)
 	if rpcStatus != "" {
-		fields["rpc_status"] = rpcStatus
+		details = append(details, fmt.Sprintf("rpc_status=%s", rpcStatus))
 	}
+	details = appendAntigravityRelayHeaderDiagnostics(details, header)
 	if summary != "" {
-		fields["error_body"] = summary
+		details = append(details, fmt.Sprintf("error_body=%s", summary))
 	} else if !okDecode && rawBytes > 0 {
-		fields["content_encoding"] = strings.TrimSpace(header.Get("Content-Encoding"))
-		fields["raw_bytes"] = rawBytes
+		details = append(details,
+			fmt.Sprintf("content_encoding=%s", strings.TrimSpace(header.Get("Content-Encoding"))),
+			fmt.Sprintf("raw_bytes=%d", rawBytes),
+		)
 	}
-	entry := log.WithFields(fields)
+	entry := antigravityRelayLogEntry(call)
 	if httpStatus == http.StatusTooManyRequests {
-		entry.Info("antigravity relay: upstream returned HTTP 429")
+		entry.Infof("antigravity relay: upstream returned HTTP 429 | %s", strings.Join(details, " "))
 		return
 	}
-	entry.Warn("antigravity relay: upstream returned HTTP error")
+	entry.Warnf("antigravity relay: upstream returned HTTP error | %s", strings.Join(details, " "))
 }
 
 func logAntigravityRelayDecodeFailure(call *antigravityPassthroughCall, header http.Header, contentEncoding string, bytesCopied int, complete bool, readErr, ctxErr error) {
-	fields := log.Fields{
-		"auth_id":          antigravityAuthID(call.auth),
-		"api":              call.pt.API,
-		"call":             call.pt.Call,
-		"model":            call.model,
-		"stream":           call.stream,
-		"complete":         complete,
-		"content_encoding": strings.TrimSpace(contentEncoding),
-		"bytes_copied":     bytesCopied,
+	details := []string{
+		fmt.Sprintf("api=%s", call.pt.API),
+		fmt.Sprintf("call=%s", call.pt.Call),
+		fmt.Sprintf("stream=%t", call.stream),
+		fmt.Sprintf("complete=%t", complete),
+		fmt.Sprintf("content_encoding=%s", strings.TrimSpace(contentEncoding)),
+		fmt.Sprintf("bytes_copied=%d", bytesCopied),
 	}
-	addAntigravityRelayHeaderDiagnostics(fields, header)
+	details = appendAntigravityRelayHeaderDiagnostics(details, header)
 	if readErr != nil {
-		fields["read_err"] = readErr.Error()
+		details = append(details, fmt.Sprintf("read_err=%q", readErr.Error()))
 	}
 	if ctxErr != nil {
-		fields["ctx_err"] = ctxErr.Error()
+		details = append(details, fmt.Sprintf("ctx_err=%q", ctxErr.Error()))
 	}
-	log.WithFields(fields).Warn("antigravity relay: failed to decode response body for observation")
+	antigravityRelayLogEntry(call).Warnf("antigravity relay: failed to decode response body for observation | %s", strings.Join(details, " "))
 }
 
 func logAntigravityRelayIncompleteStream(call *antigravityPassthroughCall, header, trailer http.Header, contentEncoding string, bytesCopied int, readErr, ctxErr error) {
 	grpcStatus := antigravityHeaderValue(trailer, "Grpc-Status")
 	grpcMessage := antigravityHeaderValue(trailer, "Grpc-Message")
-	fields := log.Fields{
-		"auth_id":      antigravityAuthID(call.auth),
-		"api":          call.pt.API,
-		"call":         call.pt.Call,
-		"model":        call.model,
-		"stream":       call.stream,
-		"complete":     false,
-		"bytes_copied": bytesCopied,
+	details := []string{
+		fmt.Sprintf("api=%s", call.pt.API),
+		fmt.Sprintf("call=%s", call.pt.Call),
+		fmt.Sprintf("stream=%t", call.stream),
+		"complete=false",
+		fmt.Sprintf("bytes_copied=%d", bytesCopied),
 	}
 	if enc := strings.TrimSpace(contentEncoding); enc != "" {
-		fields["content_encoding"] = enc
+		details = append(details, fmt.Sprintf("content_encoding=%s", enc))
 	}
-	addAntigravityRelayHeaderDiagnostics(fields, header)
+	details = appendAntigravityRelayHeaderDiagnostics(details, header)
 	if readErr != nil {
-		fields["read_err"] = readErr.Error()
+		details = append(details, fmt.Sprintf("read_err=%q", readErr.Error()))
 	}
 	if ctxErr != nil {
-		fields["ctx_err"] = ctxErr.Error()
+		details = append(details, fmt.Sprintf("ctx_err=%q", ctxErr.Error()))
 	}
 	if grpcStatus != "" {
-		fields["grpc_status"] = grpcStatus
+		details = append(details, fmt.Sprintf("grpc_status=%s", grpcStatus))
 	}
 	if grpcMessage != "" {
-		fields["grpc_message"] = grpcMessage
+		details = append(details, fmt.Sprintf("grpc_message=%q", grpcMessage))
 	}
-	entry := log.WithFields(fields)
+	entry := antigravityRelayLogEntry(call)
 	if (readErr != nil && ctxErr == nil) || isNonZeroGRPCStatus(grpcStatus) {
-		entry.Warn("antigravity relay: upstream stream ended before EOF")
+		entry.Warnf("antigravity relay: upstream stream ended before EOF | %s", strings.Join(details, " "))
 		return
 	}
-	entry.Info("antigravity relay: stream closed before EOF")
+	entry.Infof("antigravity relay: stream closed before EOF | %s", strings.Join(details, " "))
 }
 
 func logAntigravityRelayGRPCErrorTrailer(call *antigravityPassthroughCall, header, trailer http.Header) {
@@ -659,19 +670,17 @@ func logAntigravityRelayGRPCErrorTrailer(call *antigravityPassthroughCall, heade
 	if !isNonZeroGRPCStatus(grpcStatus) {
 		return
 	}
-	fields := log.Fields{
-		"auth_id":     antigravityAuthID(call.auth),
-		"api":         call.pt.API,
-		"call":        call.pt.Call,
-		"model":       call.model,
-		"stream":      call.stream,
-		"grpc_status": grpcStatus,
+	details := []string{
+		fmt.Sprintf("api=%s", call.pt.API),
+		fmt.Sprintf("call=%s", call.pt.Call),
+		fmt.Sprintf("stream=%t", call.stream),
+		fmt.Sprintf("grpc_status=%s", grpcStatus),
 	}
-	addAntigravityRelayHeaderDiagnostics(fields, header)
+	details = appendAntigravityRelayHeaderDiagnostics(details, header)
 	if grpcMessage := antigravityHeaderValue(trailer, "Grpc-Message"); grpcMessage != "" {
-		fields["grpc_message"] = grpcMessage
+		details = append(details, fmt.Sprintf("grpc_message=%q", grpcMessage))
 	}
-	log.WithFields(fields).Warn("antigravity relay: upstream stream returned gRPC error trailer")
+	antigravityRelayLogEntry(call).Warnf("antigravity relay: upstream stream returned gRPC error trailer | %s", strings.Join(details, " "))
 }
 
 func isNonZeroGRPCStatus(status string) bool {

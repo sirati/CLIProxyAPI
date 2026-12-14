@@ -11,6 +11,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
@@ -24,7 +25,7 @@ func TestPassthroughInBandErrorLogsStructuredDetailsWithoutCandidateLeak(t *test
 	prevFormatter := logger.Formatter
 	logger.SetOutput(&buf)
 	logger.SetLevel(log.InfoLevel)
-	logger.SetFormatter(&log.TextFormatter{DisableColors: true})
+	logger.SetFormatter(&logging.LogFormatter{})
 	t.Cleanup(func() {
 		logger.SetOutput(prevOut)
 		logger.SetLevel(prevLevel)
@@ -96,7 +97,7 @@ func TestLogAntigravityRelayHTTPErrorUsesInfoFor429AndWarnFor400(t *testing.T) {
 	prevFormatter := logger.Formatter
 	logger.SetOutput(&buf)
 	logger.SetLevel(log.InfoLevel)
-	logger.SetFormatter(&log.TextFormatter{DisableColors: true})
+	logger.SetFormatter(&logging.LogFormatter{})
 	t.Cleanup(func() {
 		logger.SetOutput(prevOut)
 		logger.SetLevel(prevLevel)
@@ -122,10 +123,10 @@ func TestLogAntigravityRelayHTTPErrorUsesInfoFor429AndWarnFor400(t *testing.T) {
 	logAntigravityRelayHTTPError(call, http.StatusBadRequest, headers, []byte(`{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"bad request"}}`), 70, true)
 
 	logged := buf.String()
-	if !strings.Contains(logged, "level=info") || !strings.Contains(logged, "antigravity relay: upstream returned HTTP 429") {
+	if !strings.Contains(logged, "[info ]") || !strings.Contains(logged, "antigravity relay: upstream returned HTTP 429") {
 		t.Fatalf("expected info log for HTTP 429, got: %s", logged)
 	}
-	if !strings.Contains(logged, "level=warning") || !strings.Contains(logged, "antigravity relay: upstream returned HTTP error") || !strings.Contains(logged, "rpc_status=INVALID_ARGUMENT") || !strings.Contains(logged, "trace_id=trace-http-400") {
+	if !strings.Contains(logged, "[warn ]") || !strings.Contains(logged, "antigravity relay: upstream returned HTTP error") || !strings.Contains(logged, "rpc_status=INVALID_ARGUMENT") || !strings.Contains(logged, "trace_id=trace-http-400") || !strings.Contains(logged, "error_body=") {
 		t.Fatalf("expected warning log for HTTP 400, got: %s", logged)
 	}
 }
@@ -138,7 +139,7 @@ func TestExecutePassthroughStreamLogsInBandErrorWhenClientCancelsBeforeEOF(t *te
 	prevFormatter := logger.Formatter
 	logger.SetOutput(&buf)
 	logger.SetLevel(log.InfoLevel)
-	logger.SetFormatter(&log.TextFormatter{DisableColors: true})
+	logger.SetFormatter(&logging.LogFormatter{})
 	t.Cleanup(func() {
 		logger.SetOutput(prevOut)
 		logger.SetLevel(prevLevel)
