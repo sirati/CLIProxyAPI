@@ -662,7 +662,7 @@ func applyRequestScopedActionToResult(err error, action string, okAction bool, r
 			return
 		}
 	}
-	if isTerminalAccountResultError(result.Error) {
+	if isTerminalAccountResultError(result.Error) && !shouldWrapRequestScopedContinueError(provider, err, action, okAction) {
 		return
 	}
 	if !okAction {
