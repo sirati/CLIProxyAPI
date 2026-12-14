@@ -143,6 +143,9 @@ func TestManagerBackgroundRefresh_PreservesTyped403TOSAndValidationMetadata(t *t
 				manager := NewManager(nil, nil, nil)
 				cfg := &internalconfig.Config{}
 				cfg.Antigravity.SkipRefreshOnTOSViolation = skipOnTOS
+				// This fork skips suspended credentials unless
+				// risk-guards.refresh-suspended-credentials is set.
+				cfg.Antigravity.RiskGuards.RefreshSuspendedCredentials = true
 				manager.SetConfigSnapshot(cfg)
 				manager.RegisterExecutor(&antigravityRefreshErrorStubExecutor{
 					refreshErr: typedAntigravityRefreshErr{
@@ -321,6 +324,9 @@ func TestManagerForceRefreshTerminalUnauthorized_TOSViolationRespectsSkipRefresh
 			manager := NewManager(nil, nil, nil)
 			cfg := &internalconfig.Config{}
 			cfg.Antigravity.SkipRefreshOnTOSViolation = skipOnTOS
+			// This fork skips suspended credentials unless
+			// risk-guards.refresh-suspended-credentials is set.
+			cfg.Antigravity.RiskGuards.RefreshSuspendedCredentials = true
 			manager.SetConfigSnapshot(cfg)
 			manager.RegisterExecutor(&antigravityRefreshErrorStubExecutor{
 				refreshErr: typedAntigravityRefreshErr{

@@ -543,6 +543,16 @@ func isOutageError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, handoff.ErrFrozen) {
 		return false
 	}
+	if IsRequestStopError(err) || isAntigravityTOSPoolPauseError(err) {
+		return false
+	}
+	var classified interface{ RiskClass() string }
+	if errors.As(err, &classified) {
+		switch classified.RiskClass() {
+		case "network_quarantine", "local_limit", "network_location", "fingerprint_429":
+			return false
+		}
+	}
 	switch status := statusCodeFromError(err); {
 	case status == http.StatusRequestTimeout || status >= http.StatusInternalServerError:
 		return true

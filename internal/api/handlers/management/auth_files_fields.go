@@ -241,6 +241,10 @@ func setSourceAuthFileDisabled(path string, disabled bool) error {
 	}
 	coreauth.NormalizeCredentialMetadata(metadata)
 	metadata["disabled"] = disabled
+	if !disabled {
+		delete(metadata, coreauth.TerminalReasonMetadataKey)
+		delete(metadata, "terminal_at")
+	}
 	raw, errMarshal := json.Marshal(metadata)
 	if errMarshal != nil {
 		return fmt.Errorf("marshal auth file: %w", errMarshal)
@@ -252,10 +256,17 @@ func setSourceAuthFileDisabled(path string, disabled bool) error {
 }
 
 func applyAuthDisabledState(auth *coreauth.Auth, disabled bool) {
-	if auth != nil {
-		sdkAuth.SetCredentialDisabled(auth, disabled)
-		auth.UpdatedAt = time.Now()
+	if auth == nil {
+		return
 	}
+	wasDisabled := auth.Disabled || auth.Status == coreauth.StatusDisabled
+	sdkAuth.SetCredentialDisabled(auth, disabled)
+	if !disabled && wasDisabled {
+		// An operator re-enable ends a terminal suspension (after an appeal or
+		// account validation), so background refresh resumes.
+		coreauth.ClearTerminalAccountState(auth)
+	}
+	auth.UpdatedAt = time.Now()
 }
 
 // PatchAuthFileFields updates arbitrary metadata fields of an auth file.
