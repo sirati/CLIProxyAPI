@@ -6,24 +6,18 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
 )
 
 func TestPassthroughInBandErrorLogsStructuredDetailsWithoutCandidateLeak(t *testing.T) {
-	captureDir := t.TempDir()
-	restoreCapture := helps.SetAntigravityRelay400CaptureDirForTest(captureDir)
-	t.Cleanup(restoreCapture)
-
 	var buf bytes.Buffer
 	logger := log.StandardLogger()
 	prevOut := logger.Out
@@ -65,7 +59,7 @@ func TestPassthroughInBandErrorLogsStructuredDetailsWithoutCandidateLeak(t *test
 		"X-Cloudaicompanion-Trace-Id": {"trace-123"},
 		"X-Goog-Sherlog-Link":         {"https://sherlog/abc"},
 	}
-	failure := exec.passthroughInBandError(context.Background(), call, headers, nil, []byte(sseBody), true)
+	failure := exec.passthroughInBandError(context.Background(), call, headers, []byte(sseBody), true)
 	if failure == nil {
 		t.Fatal("expected non-nil in-band statusErr")
 	}
@@ -96,10 +90,6 @@ func TestPassthroughInBandErrorLogsStructuredDetailsWithoutCandidateLeak(t *test
 }
 
 func TestLogAntigravityRelayHTTPErrorUsesInfoFor429AndWarnFor400(t *testing.T) {
-	captureDir := t.TempDir()
-	restoreCapture := helps.SetAntigravityRelay400CaptureDirForTest(captureDir)
-	t.Cleanup(restoreCapture)
-
 	var buf bytes.Buffer
 	logger := log.StandardLogger()
 	prevOut := logger.Out
@@ -129,8 +119,8 @@ func TestLogAntigravityRelayHTTPErrorUsesInfoFor429AndWarnFor400(t *testing.T) {
 	}
 
 	headers := http.Header{"X-Cloudaicompanion-Trace-Id": {"trace-http-400"}}
-	logAntigravityRelayHTTPError(call, http.StatusTooManyRequests, headers, nil, []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota"}}`), 68, true)
-	logAntigravityRelayHTTPError(call, http.StatusBadRequest, headers, nil, []byte(`{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"bad request"}}`), 70, true)
+	logAntigravityRelayHTTPError(call, http.StatusTooManyRequests, headers, []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota"}}`), 68, true)
+	logAntigravityRelayHTTPError(call, http.StatusBadRequest, headers, []byte(`{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"bad request"}}`), 70, true)
 
 	logged := buf.String()
 	if !strings.Contains(logged, "[info ]") || !strings.Contains(logged, "antigravity relay: upstream returned HTTP 429") {
@@ -142,10 +132,6 @@ func TestLogAntigravityRelayHTTPErrorUsesInfoFor429AndWarnFor400(t *testing.T) {
 }
 
 func TestExecutePassthroughStreamLogsInBandErrorWhenClientCancelsBeforeEOF(t *testing.T) {
-	captureDir := t.TempDir()
-	restoreCapture := helps.SetAntigravityRelay400CaptureDirForTest(captureDir)
-	t.Cleanup(restoreCapture)
-
 	var buf bytes.Buffer
 	logger := log.StandardLogger()
 	prevOut := logger.Out
@@ -250,7 +236,6 @@ func TestExecutePassthroughStreamLogsInBandErrorWhenClientCancelsBeforeEOF(t *te
 		"error_status=400",
 		"rpc_status=INVALID_ARGUMENT",
 		"trace_id=trace-early-cancel",
-		"capture_file=",
 		"Request contains an invalid argument.",
 		"output_tokens=146",
 	} {
@@ -260,22 +245,5 @@ func TestExecutePassthroughStreamLogsInBandErrorWhenClientCancelsBeforeEOF(t *te
 	}
 	if strings.Contains(logged, "PRIVATE_THOUGHT") {
 		t.Fatalf("log output leaked private thought text: %s", logged)
-	}
-	entries, errDir := os.ReadDir(captureDir)
-	if errDir != nil || len(entries) != 1 {
-		t.Fatalf("expected 1 diagnostic capture file in %s, got %d (err=%v)", captureDir, len(entries), errDir)
-	}
-	capturedBytes, errRead := os.ReadFile(captureDir + "/" + entries[0].Name())
-	if errRead != nil {
-		t.Fatalf("ReadFile(capture) error = %v", errRead)
-	}
-	captured := string(capturedBytes)
-	for _, want := range []string{`"request_body_prepared"`, `"response_body_decoded"`, `"error_frame"`, `"INVALID_ARGUMENT"`, `"trace-early-cancel"`} {
-		if !strings.Contains(captured, want) {
-			t.Fatalf("expected %q in capture file, got: %s", want, captured)
-		}
-	}
-	if strings.Contains(captured, "test-access-token") {
-		t.Fatalf("capture file leaked bearer token: %s", captured)
 	}
 }
