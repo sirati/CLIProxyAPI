@@ -10,6 +10,7 @@ import (
 
 func TestRelayErrorFrame(t *testing.T) {
 	const frame = `{"error":{"code":403,"status":"PERMISSION_DENIED"}}`
+	const nestedFrame = `{"response":{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Request contains an invalid argument."}}}`
 	for _, tc := range []struct {
 		name   string
 		body   string
@@ -17,9 +18,11 @@ func TestRelayErrorFrame(t *testing.T) {
 		want   string
 	}{
 		{"json error", frame, false, frame},
+		{"json nested response error", nestedFrame, false, nestedFrame},
 		{"json answer", `{"response":{"candidates":[]}}`, false, ""},
 		{"json null error", `{"error":null,"response":{}}`, false, ""},
 		{"stream error after text", "data: {\"response\":{}}\n\ndata: " + frame + "\n\n", true, frame},
+		{"stream nested response error", "data: {\"response\":{}}\n\ndata: " + nestedFrame + "\n\n", true, nestedFrame},
 		{"stream without error", "data: {\"response\":{}}\n\n", true, ""},
 		{"not json", "upstream said no", false, ""},
 	} {
@@ -108,6 +111,38 @@ func TestPrepareAntigravityRelayRequestStripsCredits(t *testing.T) {
 		}
 		if mutated || string(out) != string(in) {
 			t.Fatalf("expected untouched bytes when no credit fields exist, mutated=%v out=%s", mutated, string(out))
+		}
+	})
+}
+
+func TestCompactRelayErrorSummary(t *testing.T) {
+	t.Run("extracts only error object and hides sibling candidate text", func(t *testing.T) {
+		raw := []byte(`{"response":{"candidates":[{"content":{"parts":[{"text":"SECRET_THINKING_TEXT"}]}}]},"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Request contains an invalid argument.","details":[{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"contents[2]","description":"bad arg"}]}]}}`)
+		rpcStatus, summary := CompactRelayErrorSummary(raw, 2048)
+		if rpcStatus != "INVALID_ARGUMENT" {
+			t.Fatalf("rpcStatus = %q, want INVALID_ARGUMENT", rpcStatus)
+		}
+		if strings.Contains(summary, "SECRET_THINKING_TEXT") {
+			t.Fatalf("summary leaked sibling candidate content: %s", summary)
+		}
+		if !strings.Contains(summary, "fieldViolations") || !strings.Contains(summary, "contents[2]") {
+			t.Fatalf("summary dropped error details: %s", summary)
+		}
+	})
+
+	t.Run("extracts nested response.error object", func(t *testing.T) {
+		raw := []byte(`{"response":{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"nested failure"}}}`)
+		rpcStatus, summary := CompactRelayErrorSummary(raw, 2048)
+		if rpcStatus != "INVALID_ARGUMENT" || !strings.Contains(summary, "nested failure") {
+			t.Fatalf("unexpected nested extraction: status=%q summary=%q", rpcStatus, summary)
+		}
+	})
+
+	t.Run("truncates oversized payloads cleanly", func(t *testing.T) {
+		raw := []byte(`{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"` + strings.Repeat("a", 500) + `"}}`)
+		_, summary := CompactRelayErrorSummary(raw, 64)
+		if !strings.HasSuffix(summary, "...(truncated)") || len(summary) > 64+len("...(truncated)") {
+			t.Fatalf("unexpected truncation: len=%d summary=%q", len(summary), summary)
 		}
 	})
 }

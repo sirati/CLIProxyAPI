@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -363,6 +362,8 @@ func (e *AntigravityExecutor) sendPassthrough(ctx context.Context, call *antigra
 		}
 		if httpResp.StatusCode == http.StatusUnauthorized {
 			log.WithField("auth_id", call.auth.ID).Debug("antigravity relay: upstream rejected the access token")
+		} else {
+			logAntigravityRelayHTTPError(call, httpResp.StatusCode, decoded)
 		}
 		if se.validationRequired || se.tosViolation || httpResp.StatusCode == http.StatusPaymentRequired || se.riskClass == riskguard.ClassFingerprint {
 			// A relayed session stays on its credential for terminal account,
@@ -482,9 +483,65 @@ func (e *AntigravityExecutor) passthroughInBandError(ctx context.Context, call *
 	if frame == nil {
 		return nil
 	}
-	status := antigravityInBandErrorStatusCode(ojson.GetBytesNoCopy(frame, "error"))
+	errorResult, okErr := extractAntigravityInBandError(frame)
+	if !okErr {
+		return nil
+	}
+	status := antigravityInBandErrorStatusCode(errorResult)
+	logAntigravityRelayInBandError(call, status, frame, body)
 	failure := e.applyAntigravityRiskGuards(ctx, call.auth, newAntigravityStatusErr(status, frame))
 	return &failure
+}
+
+const antigravityRelayErrorLogLimit = 2048
+
+func logAntigravityRelayInBandError(call *antigravityPassthroughCall, errorStatus int, frame, fullBody []byte) {
+	rpcStatus, summary := helps.CompactRelayErrorSummary(frame, antigravityRelayErrorLogLimit)
+	fields := log.Fields{
+		"auth_id":      antigravityAuthID(call.auth),
+		"api":          call.pt.API,
+		"call":         call.pt.Call,
+		"model":        call.model,
+		"stream":       call.stream,
+		"http_status":  http.StatusOK,
+		"error_status": errorStatus,
+	}
+	if rpcStatus != "" {
+		fields["rpc_status"] = rpcStatus
+	}
+	if detail, ok := helps.RelayUsage(fullBody, call.stream); ok {
+		fields["input_tokens"] = detail.InputTokens
+		fields["cached_tokens"] = detail.CachedTokens
+		fields["output_tokens"] = detail.OutputTokens
+	}
+	if summary != "" {
+		fields["error_body"] = summary
+	}
+	log.WithFields(fields).Warn("antigravity relay: upstream returned in-band error frame")
+}
+
+func logAntigravityRelayHTTPError(call *antigravityPassthroughCall, httpStatus int, decoded []byte) {
+	rpcStatus, summary := helps.CompactRelayErrorSummary(decoded, antigravityRelayErrorLogLimit)
+	fields := log.Fields{
+		"auth_id":     antigravityAuthID(call.auth),
+		"api":         call.pt.API,
+		"call":        call.pt.Call,
+		"model":       call.model,
+		"stream":      call.stream,
+		"http_status": httpStatus,
+	}
+	if rpcStatus != "" {
+		fields["rpc_status"] = rpcStatus
+	}
+	if summary != "" {
+		fields["error_body"] = summary
+	}
+	entry := log.WithFields(fields)
+	if httpStatus == http.StatusTooManyRequests {
+		entry.Info("antigravity relay: upstream returned HTTP 429")
+		return
+	}
+	entry.Warn("antigravity relay: upstream returned HTTP error")
 }
 
 // passthroughTerminalFailure turns an in-band error frame that suspends the
