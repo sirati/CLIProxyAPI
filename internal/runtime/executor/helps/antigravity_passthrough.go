@@ -149,8 +149,48 @@ func relayPayloadHasError(payload []byte) bool {
 	if len(payload) == 0 || !ojson.ValidBytes(payload) {
 		return false
 	}
-	errorResult := ojson.GetBytesNoCopy(payload, "error")
-	return errorResult.Exists() && errorResult.Type != ojson.Null
+	if errorResult := ojson.GetBytesNoCopy(payload, "error"); errorResult.Exists() && errorResult.Type != ojson.Null {
+		return true
+	}
+	if errorResult := ojson.GetBytesNoCopy(payload, "response.error"); errorResult.Exists() && errorResult.IsObject() {
+		return true
+	}
+	return false
+}
+
+// CompactRelayErrorSummary extracts the Google RPC status string and a single-line,
+// length-bounded representation of an upstream error payload for structured logs.
+// When the payload is valid JSON containing an "error" or "response.error" object,
+// only that error object is returned so prompt or candidate text is never logged.
+func CompactRelayErrorSummary(payload []byte, maxBytes int) (rpcStatus, summary string) {
+	if maxBytes <= 0 {
+		maxBytes = 2048
+	}
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 {
+		return "", ""
+	}
+	raw := trimmed
+	if ojson.ValidBytes(trimmed) {
+		if errObj := ojson.GetBytesNoCopy(trimmed, "error"); errObj.Exists() && errObj.Type != ojson.Null {
+			rpcStatus = strings.TrimSpace(errObj.Get("status").String())
+			if errObj.Raw != "" {
+				raw = []byte(errObj.Raw)
+			}
+		} else if errObj := ojson.GetBytesNoCopy(trimmed, "response.error"); errObj.Exists() && errObj.IsObject() {
+			rpcStatus = strings.TrimSpace(errObj.Get("status").String())
+			if errObj.Raw != "" {
+				raw = []byte(errObj.Raw)
+			}
+		} else {
+			rpcStatus = strings.TrimSpace(ojson.GetBytesNoCopy(trimmed, "status").String())
+		}
+	}
+	compact := strings.Join(strings.Fields(string(raw)), " ")
+	if len(compact) > maxBytes {
+		compact = compact[:maxBytes] + "...(truncated)"
+	}
+	return rpcStatus, compact
 }
 
 // RecordRelayResponseThoughtSignatures records every non-sentinel thought
