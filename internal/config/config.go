@@ -79,6 +79,9 @@ type Config struct {
 	// KVStore configures the local bbolt key-value store.
 	KVStore KVStoreConfig `yaml:"kv-store" json:"kv-store"`
 
+	// Peers configures peer-to-peer linking with other CLIProxyAPI instances.
+	Peers PeersConfig `yaml:"peers,omitempty" json:"peers,omitempty"`
+
 	// CommercialMode disables high-overhead request logging and HTTP middleware features to minimize per-request memory usage.
 	CommercialMode bool `yaml:"commercial-mode" json:"commercial-mode"`
 

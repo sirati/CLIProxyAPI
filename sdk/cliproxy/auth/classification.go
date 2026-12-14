@@ -187,6 +187,8 @@ func normalizeAuthKind(kind string) string {
 		return AuthKindAPIKey
 	case AuthKindOAuth, "oauth2":
 		return AuthKindOAuth
+	case AuthKindPeer:
+		return AuthKindPeer
 	default:
 		return ""
 	}
