@@ -74,3 +74,54 @@ peers:
 		t.Fatal("CloneForRuntime did not deep-copy PeersConfig")
 	}
 }
+
+func TestPeersTailscaleAndListenerConfig(t *testing.T) {
+	raw := []byte(`
+config-version: 8
+peers:
+  listen-port: 8319
+  listen-interfaces: ["tailscale0", "eth1", "tailscale0"]
+  listen: [" 100.64.0.1:8319 "]
+  tailscale:
+    enabled: true
+    socket: " /run/tailscale/tailscaled.sock "
+    default-expose-providers: ["Claude", "codex", "claude"]
+`)
+	cfg, err := ParseConfigBytes(raw)
+	if err != nil {
+		t.Fatalf("ParseConfigBytes() error = %v", err)
+	}
+	if !cfg.Peers.HasDedicatedPeerListener() {
+		t.Fatal("expected dedicated peer listener")
+	}
+	if cfg.Peers.EffectiveListenPort() != 8319 {
+		t.Fatalf("listen port = %d, want 8319", cfg.Peers.EffectiveListenPort())
+	}
+	if got := cfg.Peers.EffectiveListenInterfaces(); len(got) != 2 || got[0] != "tailscale0" || got[1] != "eth1" {
+		t.Fatalf("listen interfaces = %v, want [tailscale0 eth1]", got)
+	}
+	if len(cfg.Peers.Listen) != 1 || cfg.Peers.Listen[0] != "100.64.0.1:8319" {
+		t.Fatalf("listen = %v, want [100.64.0.1:8319]", cfg.Peers.Listen)
+	}
+	if !cfg.Peers.Tailscale.Enabled || cfg.Peers.Tailscale.EffectiveSocket() != "/run/tailscale/tailscaled.sock" {
+		t.Fatalf("unexpected tailscale config = %+v", cfg.Peers.Tailscale)
+	}
+	if cfg.Peers.Tailscale.EffectivePeerPort(cfg.Peers) != 8319 {
+		t.Fatalf("tailscale peer port = %d, want 8319", cfg.Peers.Tailscale.EffectivePeerPort(cfg.Peers))
+	}
+	if len(cfg.Peers.Tailscale.DefaultExposeProviders) != 2 {
+		t.Fatalf("default expose providers = %v, want 2 entries", cfg.Peers.Tailscale.DefaultExposeProviders)
+	}
+
+	// Default tailscale0 interface when only tailscale.enabled is set.
+	tsOnly, err := ParseConfigBytes([]byte("config-version: 8\npeers:\n  tailscale:\n    enabled: true\n"))
+	if err != nil {
+		t.Fatalf("ParseConfigBytes(tsOnly) error = %v", err)
+	}
+	if got := tsOnly.Peers.EffectiveListenInterfaces(); len(got) != 1 || got[0] != "tailscale0" {
+		t.Fatalf("default ts interfaces = %v, want [tailscale0]", got)
+	}
+	if tsOnly.Peers.EffectiveListenPort() != DefaultPeerListenPort {
+		t.Fatalf("default port = %d, want %d", tsOnly.Peers.EffectiveListenPort(), DefaultPeerListenPort)
+	}
+}

@@ -1607,6 +1607,15 @@ oauth:
 # peers:
 #   sync-interval: "15s"
 #   max-hops: 8
+#   # Optional dedicated peer-only listener(s). Never exposes management routes or client API keys.
+#   listen-port: 8318
+#   listen-interfaces: ["tailscale0"]
+#   # listen: ["100.64.0.1:8318"]
+#   tailscale:
+#     enabled: false
+#     socket: "/var/run/tailscale/tailscaled.sock"
+#     peer-port: 8318
+#     default-expose-providers: [] # empty exposes all local providers on newly paired peers
 #   inbound:
 #     - id: "laptop"
 #       name: "Laptop Proxy"

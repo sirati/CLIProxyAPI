@@ -102,6 +102,12 @@ type Server struct {
 	// peerManager coordinates peer-to-peer proxy links and routing.
 	peerManager *peer.Manager
 
+	// peerListeners manages optional dedicated peer-only HTTP listeners (e.g. Tailscale / extra interfaces).
+	peerListeners *peerListenerGroup
+
+	// tailscalePairing coordinates Tailscale device discovery and 6-digit SAS mutual pairing.
+	tailscalePairing *peer.TailscalePairingManager
+
 	// configReloadHook notifies the host service when management mutates config.
 	configReloadHook func(context.Context, *config.Config)
 
@@ -191,6 +197,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 		wsRoutes:                     make(map[string]struct{}),
 		pluginHost:                   optionState.pluginHost,
 		peerManager:                  optionState.peerManager,
+		peerListeners:                newPeerListenerGroup(),
 		configReloadHook:             optionState.configReloadHook,
 		exampleAPIKeySafeModeEnabled: optionState.exampleAPIKeySafeMode,
 	}
@@ -316,6 +323,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 		ReadHeaderTimeout: muxSniffDeadline,
 	}
 	s.configureHandoff()
+	s.initTailscalePairing()
 	if authManager != nil {
 		authManager.SetWeeklyHarness(s.runWeeklyHarness)
 	}
@@ -394,6 +402,8 @@ func (s *Server) Start() error {
 	s.muxBaseListener = listener
 	s.muxHTTPListener = httpListener
 	s.listenerMu.Unlock()
+
+	s.startPeerListeners()
 
 	httpErrCh := make(chan error, 1)
 	acceptErrCh := make(chan error, 1)
@@ -525,6 +535,8 @@ func (s *Server) Stop(ctx context.Context) error {
 			errCloseServer = errClose
 		}
 	}
+	s.stopPeerListeners(ctx)
+
 	if s.codexLiveHandler != nil {
 		s.codexLiveHandler.Close()
 	}
