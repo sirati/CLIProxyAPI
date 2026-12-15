@@ -245,3 +245,97 @@ func TestWeeklyAGYUsesSharedBucket(t *testing.T) {
 		t.Fatal("no Gemini starter")
 	}
 }
+
+func TestWeeklyAGY3PBucketWithNilReset(t *testing.T) {
+	if err := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "state.db")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := kvstore.ShutdownLocal(); err != nil {
+			t.Error(err)
+		}
+	})
+	cfg, err := config.ParseConfigBytes([]byte("config-version: 8\nrouting:\n  agy-3p-weekly-starter: claude-sonnet-5-5-low\n"))
+	if err != nil || cfg.Routing.Agy3PWeeklyStarter != "claude-sonnet-5-5-low" {
+		t.Fatalf("routing config: %v", err)
+	}
+	cfg.Antigravity.Relay.Enabled = true
+	a := &Auth{ID: "weekly-agy-3p", Provider: "antigravity", Metadata: map[string]any{"email": "weekly3p@example.com"}}
+	m, _, g := newUsageGuardManager(t, "antigravity", "claude-sonnet-5-5-low", a)
+	m.SetConfig(cfg)
+	g.ctx = t.Context()
+	m.usageGuard = g
+	if !m.agyUsageEnabled(a) {
+		t.Fatal("expected agy-3p-weekly-starter to enable AGY usage polling")
+	}
+	calls := make(chan string, 4)
+	m.SetWeeklyHarness(func(_ context.Context, a *Auth, model string) error { calls <- a.ID + "/" + model; return nil })
+	antigravityrelay.ResetQuotaForTest()
+	t.Cleanup(antigravityrelay.ResetQuotaForTest)
+	antigravityrelay.SetSummaryCallback(m.ObserveGeminiSummary)
+	for _, raw := range []string{
+		`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0,"resetTime":"2030-01-01T00:00:00Z"},{"bucketId":"3p-5h","remainingFraction":1,"disabled":true}]}]}`,
+		`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0,"resetTime":"2030-01-01T00:00:00Z"},{"bucketId":"3p-5h","remainingFraction":1}]}]}`,
+		`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":1},{"bucketId":"3p-5h","remainingFraction":1}]}]}`,
+		`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":1},{"bucketId":"3p-5h","remainingFraction":1}]}]}`,
+	} {
+		antigravityrelay.CaptureQuota(a.ID, antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(raw))
+	}
+	select {
+	case got := <-calls:
+		if got != "weekly-agy-3p/claude-sonnet-5-5-low" {
+			t.Fatal(got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no 3p weekly starter")
+	}
+	select {
+	case extra := <-calls:
+		t.Fatalf("unexpected duplicate starter: %s", extra)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestWeeklyAGYChannelsIndependent(t *testing.T) {
+	if err := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "state.db")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := kvstore.ShutdownLocal(); err != nil {
+			t.Error(err)
+		}
+	})
+	cfg, err := config.ParseConfigBytes([]byte("config-version: 8\nrouting:\n  gemini-weekly-starter: gemini-4-neon-high\n  agy-3p-weekly-starter: claude-sonnet-5-5-low\n"))
+	if err != nil {
+		t.Fatalf("routing config: %v", err)
+	}
+	cfg.Antigravity.Relay.Enabled = true
+	a := &Auth{ID: "weekly-agy-both", Provider: "antigravity", Metadata: map[string]any{"email": "both@example.com"}}
+	m, _, g := newUsageGuardManager(t, "antigravity", "gemini-4-neon-high", a)
+	m.SetConfig(cfg)
+	g.ctx = t.Context()
+	m.usageGuard = g
+	calls := make(chan string, 4)
+	m.SetWeeklyHarness(func(_ context.Context, a *Auth, model string) error { calls <- a.ID + "/" + model; return nil })
+	antigravityrelay.ResetQuotaForTest()
+	t.Cleanup(antigravityrelay.ResetQuotaForTest)
+	antigravityrelay.SetSummaryCallback(m.ObserveGeminiSummary)
+	for _, raw := range []string{
+		`{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.4,"resetTime":"2030-01-01T00:00:00Z"}]},{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.3,"resetTime":"2030-01-02T00:00:00Z"}]}]}`,
+		`{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","remainingFraction":1,"resetTime":"2030-01-08T00:00:00Z"}]},{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":1}]}]}`,
+	} {
+		antigravityrelay.CaptureQuota(a.ID, antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(raw))
+	}
+	got := map[string]bool{}
+	for range 2 {
+		select {
+		case c := <-calls:
+			got[c] = true
+		case <-time.After(5 * time.Second):
+			t.Fatalf("expected both channels to trigger, got %v", got)
+		}
+	}
+	if !got["weekly-agy-both/gemini-4-neon-high"] || !got["weekly-agy-both/claude-sonnet-5-5-low"] {
+		t.Fatalf("unexpected channel triggers: %v", got)
+	}
+}
