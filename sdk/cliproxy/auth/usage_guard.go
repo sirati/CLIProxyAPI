@@ -220,6 +220,8 @@ type usageGuard struct {
 	holds         map[string]time.Time
 	schedule      map[string]usageDeadline
 	jitter        func(time.Duration) time.Duration
+	starterJitter func() time.Duration
+	starterWait   func(context.Context, time.Duration) bool
 	codexUsage    map[string]map[string]string
 	wake          chan string
 	probeFailures map[string]usageProbeFailure
@@ -264,7 +266,7 @@ func (m *Manager) StartUsageGuard(parent context.Context) {
 		parent = context.Background()
 	}
 	ctx, cancel := context.WithCancel(parent)
-	guard := &usageGuard{jitter: jitterUsage, ctx: ctx, cancel: cancel, holds: make(map[string]time.Time), wake: make(chan string, 1)}
+	guard := &usageGuard{jitter: jitterUsage, starterJitter: weeklyStarterJitter, ctx: ctx, cancel: cancel, holds: make(map[string]time.Time), wake: make(chan string, 1)}
 	m.mu.Lock()
 	previous := m.usageGuard
 	m.usageGuard = guard

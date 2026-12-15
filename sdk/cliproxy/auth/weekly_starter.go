@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	cryptorand "crypto/rand"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -23,7 +25,34 @@ func (m *Manager) SetWeeklyHarness(run WeeklyHarness) {
 	m.mu.Unlock()
 }
 
-const agy3PWeeklyChannel = "3p-weekly"
+const (
+	agy3PWeeklyChannel       = "3p-weekly"
+	weeklyStarterMaxJitterMS = 120_000
+)
+
+// weeklyStarterJitter returns a cryptographically random delay uniformly
+// distributed across [0, 120_000] milliseconds.
+func weeklyStarterJitter() time.Duration {
+	n, err := cryptorand.Int(cryptorand.Reader, big.NewInt(weeklyStarterMaxJitterMS+1))
+	if err != nil {
+		return 0
+	}
+	return time.Duration(n.Int64()) * time.Millisecond
+}
+
+func waitWeeklyStarterDelay(ctx context.Context, delay time.Duration) bool {
+	if delay <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
 
 func (m *Manager) agyUsageEnabled(a *Auth) bool {
 	cfg := m.runtimeConfigSnapshot()
@@ -172,6 +201,22 @@ func (m *Manager) runWeeklyHarnessForChannel(ctx context.Context, g *usageGuard,
 	}
 	go func() {
 		defer g.jobs.Delete(key)
+		if !usage {
+			jitterFn := g.starterJitter
+			if jitterFn == nil {
+				jitterFn = weeklyStarterJitter
+			}
+			waitFn := g.starterWait
+			if waitFn == nil {
+				waitFn = waitWeeklyStarterDelay
+			}
+			if delay := jitterFn(); delay > 0 && !waitFn(ctx, delay) {
+				return
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
 		current, ok := m.GetByID(a.ID)
 		if !ok || current.RegistrationEpoch != a.RegistrationEpoch || current.CredentialVersion != a.CredentialVersion || current.Disabled || current.Status == StatusDisabled || RoutingStopped(current) || current.RequiresSignIn || handoffFrozen(ctx) != nil {
 			return

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -147,56 +149,280 @@ func weeklyCLI(ctx context.Context, provider, model, base, key string, answered 
 		}
 		return nil
 	}
+	if provider == "antigravity" {
+		return runWeeklyAGYACP(ctx, bin, dir, env, model, answered)
+	}
 	id := ""
 	for i, prompt := range []string{"Hi", "How are you doing?"} {
-		var args []string
-		if provider == "codex" {
-			args = []string{"exec"}
-			if i > 0 {
-				args = append(args, "resume")
-			}
-			args = append(args, "--skip-git-repo-check", "--json", "--model", model)
-			if i > 0 {
-				args = append(args, id)
-			}
-			args = append(args, prompt)
-		} else {
-			args = []string{"--model", model, "--output-format", "json", "--disable-slash-commands", "--sandbox"}
-			if i > 0 {
-				args = append(args, "--conversation", id)
-			}
-			args = append(args, "--print", prompt)
+		args := []string{"exec"}
+		if i > 0 {
+			args = append(args, "resume")
 		}
+		args = append(args, "--skip-git-repo-check", "--json", "--model", model)
+		if i > 0 {
+			args = append(args, id)
+		}
+		args = append(args, prompt)
 		out, err := run(args...)
 		if err != nil {
 			return err
 		}
-		if provider == "codex" {
-			completed, reply := false, false
-			for line := range bytes.Lines(out) {
-				event := ojson.ParseBytes(line)
-				switch event.Get("type").String() {
-				case "thread.started":
-					id = event.Get("thread_id").String()
-				case "item.completed":
-					if event.Get("item.type").String() == "agent_message" && event.Get("item.text").String() != "" {
-						reply = true
-					}
-				case "turn.completed":
-					completed = true
+		completed, reply := false, false
+		for line := range bytes.Lines(out) {
+			event := ojson.ParseBytes(line)
+			switch event.Get("type").String() {
+			case "thread.started":
+				id = event.Get("thread_id").String()
+			case "item.completed":
+				if event.Get("item.type").String() == "agent_message" && event.Get("item.text").String() != "" {
+					reply = true
 				}
+			case "turn.completed":
+				completed = true
 			}
-			if !completed || !reply {
-				return errors.New("incomplete Codex reply")
-			}
-		} else {
-			result := ojson.ParseBytes(out)
-			if result.Get("status").String() != "SUCCESS" || result.Get("response").String() == "" {
-				return errors.New("incomplete AGY reply")
-			}
-			id = result.Get("conversation_id").String()
+		}
+		if !completed || !reply {
+			return errors.New("incomplete Codex reply")
 		}
 		if answered.Load() < int32(i+1) || (i == 0 && (id == "" || strings.HasPrefix(id, "-"))) {
+			return errors.New("unconfirmed local turn")
+		}
+	}
+	return nil
+}
+
+type weeklyACPClient struct {
+	stdin  io.Writer
+	reader *bufio.Reader
+	nextID int64
+}
+
+func newWeeklyACPClient(stdin io.Writer, stdout io.Reader) *weeklyACPClient {
+	return &weeklyACPClient{
+		stdin:  stdin,
+		reader: bufio.NewReader(stdout),
+	}
+}
+
+func (c *weeklyACPClient) writeMessage(payload any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	_, err = c.stdin.Write(raw)
+	return err
+}
+
+func (c *weeklyACPClient) call(method string, params any, onNotification func(method string, params ojson.Result)) (ojson.Result, error) {
+	c.nextID++
+	reqID := c.nextID
+	if err := c.writeMessage(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      reqID,
+		"method":  method,
+		"params":  params,
+	}); err != nil {
+		return ojson.Result{}, fmt.Errorf("weekly agy acp write %s: %w", method, err)
+	}
+	for {
+		line, err := c.reader.ReadBytes('\n')
+		if err != nil && len(bytes.TrimSpace(line)) == 0 {
+			return ojson.Result{}, fmt.Errorf("weekly agy acp read %s: %w", method, err)
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 || trimmed[0] != '{' || !ojson.ValidBytes(trimmed) {
+			if err != nil {
+				return ojson.Result{}, fmt.Errorf("weekly agy acp read %s: %w", method, err)
+			}
+			continue
+		}
+		msg := ojson.ParseBytes(trimmed)
+		idField := msg.Get("id")
+		methodField := msg.Get("method")
+		if methodField.Exists() && methodField.String() != "" {
+			if idField.Exists() && idField.Type != ojson.Null {
+				if errReply := c.replyToServerRequest(idField, methodField.String()); errReply != nil {
+					return ojson.Result{}, fmt.Errorf("weekly agy acp reply %s: %w", methodField.String(), errReply)
+				}
+			} else if onNotification != nil {
+				onNotification(methodField.String(), msg.Get("params"))
+			}
+			if err != nil {
+				return ojson.Result{}, fmt.Errorf("weekly agy acp read %s: %w", method, err)
+			}
+			continue
+		}
+		if idField.Exists() && idField.Type == ojson.Number && idField.Int() == reqID {
+			if errObj := msg.Get("error"); errObj.Exists() && errObj.Type != ojson.Null {
+				return ojson.Result{}, fmt.Errorf("weekly agy acp %s failed (code %d): %s", method, errObj.Get("code").Int(), errObj.Get("message").String())
+			}
+			return msg.Get("result"), nil
+		}
+		if err != nil {
+			return ojson.Result{}, fmt.Errorf("weekly agy acp read %s: %w", method, err)
+		}
+	}
+}
+
+func (c *weeklyACPClient) replyToServerRequest(idField ojson.Result, method string) error {
+	var id any = idField.Value()
+	if method == "session/request_permission" {
+		return c.writeMessage(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"result": map[string]any{
+				"outcome": map[string]any{
+					"outcome": "cancelled",
+				},
+			},
+		})
+	}
+	return c.writeMessage(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"error": map[string]any{
+			"code":    -32601,
+			"message": "method not supported",
+		},
+	})
+}
+
+func weeklyACPModelConfigID(sessionResult ojson.Result) string {
+	configOptions := sessionResult.Get("configOptions")
+	if !configOptions.IsArray() {
+		return "model"
+	}
+	modelID := ""
+	configOptions.ForEach(func(_, opt ojson.Result) bool {
+		id := strings.TrimSpace(opt.Get("id").String())
+		category := strings.TrimSpace(opt.Get("category").String())
+		if id == "model" || category == "model" {
+			if id != "" {
+				modelID = id
+				return false
+			}
+		}
+		return true
+	})
+	if modelID == "" {
+		return "model"
+	}
+	return modelID
+}
+
+func runWeeklyAGYACP(ctx context.Context, bin, dir string, env []string, model string, answered *atomic.Int32) error {
+	cmd := exec.CommandContext(ctx, bin, "acp", "--disable-telemetry")
+	cmd.Dir = dir
+	cmd.Env = env
+	cmd.Stderr = io.Discard
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		if errClose := stdin.Close(); errClose != nil {
+			log.Debugf("weekly starter: close agy acp stdin: %v", errClose)
+		}
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+	defer func() {
+		if errClose := stdin.Close(); errClose != nil && !errors.Is(errClose, os.ErrClosed) {
+			log.Debugf("weekly starter: close agy acp stdin: %v", errClose)
+		}
+		select {
+		case <-waitDone:
+			return
+		case <-time.After(2 * time.Second):
+		}
+		if cmd.Process != nil {
+			if errKill := cmd.Process.Kill(); errKill != nil && !errors.Is(errKill, os.ErrProcessDone) {
+				log.Debugf("weekly starter: kill agy acp process: %v", errKill)
+			}
+		}
+		<-waitDone
+	}()
+
+	client := newWeeklyACPClient(stdin, stdout)
+	if _, err := client.call("initialize", map[string]any{
+		"protocolVersion": 2,
+		"clientCapabilities": map[string]any{
+			"fs": map[string]any{
+				"readTextFile":  false,
+				"writeTextFile": false,
+			},
+			"terminal": false,
+		},
+		"clientInfo": map[string]any{
+			"name":    "t3-code",
+			"title":   "T3 Code",
+			"version": "0.1.16",
+		},
+	}, nil); err != nil {
+		return err
+	}
+	if _, err := client.call("authenticate", map[string]any{
+		"methodId": "oauth-personal",
+	}, nil); err != nil {
+		return err
+	}
+	sessionRes, err := client.call("session/new", map[string]any{
+		"cwd":        dir,
+		"mcpServers": []any{},
+	}, nil)
+	if err != nil {
+		return err
+	}
+	sessionID := strings.TrimSpace(sessionRes.Get("sessionId").String())
+	if sessionID == "" || strings.HasPrefix(sessionID, "-") {
+		return errors.New("unconfirmed local turn")
+	}
+	modelConfigID := weeklyACPModelConfigID(sessionRes)
+	if _, err := client.call("session/set_config_option", map[string]any{
+		"sessionId": sessionID,
+		"configId":  modelConfigID,
+		"value":     model,
+	}, nil); err != nil {
+		return err
+	}
+
+	for i, prompt := range []string{"Hi", "How are you doing?"} {
+		reply := false
+		promptRes, err := client.call("session/prompt", map[string]any{
+			"sessionId": sessionID,
+			"prompt": []map[string]any{
+				{"type": "text", "text": prompt},
+			},
+		}, func(method string, params ojson.Result) {
+			if method != "session/update" {
+				return
+			}
+			if sid := strings.TrimSpace(params.Get("sessionId").String()); sid != "" && sid != sessionID {
+				return
+			}
+			update := params.Get("update")
+			if update.Get("sessionUpdate").String() == "agent_message_chunk" &&
+				update.Get("content.type").String() == "text" &&
+				strings.TrimSpace(update.Get("content.text").String()) != "" {
+				reply = true
+			}
+		})
+		if err != nil {
+			return err
+		}
+		if stopReason := strings.TrimSpace(promptRes.Get("stopReason").String()); stopReason != "end_turn" || !reply {
+			return errors.New("incomplete AGY reply")
+		}
+		if answered.Load() < int32(i+1) {
 			return errors.New("unconfirmed local turn")
 		}
 	}
