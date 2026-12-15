@@ -14,6 +14,10 @@ const (
 	DefaultPeerMaxHops = 8
 	// MaxPeerMaxHops is the upper cap for peer hop limits.
 	MaxPeerMaxHops = 32
+	// DefaultPeerListenPort is the default TCP port for dedicated peer-only listeners.
+	DefaultPeerListenPort = 8318
+	// DefaultTailscaleSocketPath is the default tailscaled LocalAPI Unix socket path.
+	DefaultTailscaleSocketPath = "/var/run/tailscale/tailscaled.sock"
 )
 
 // PeersConfig configures peer-to-peer linking between CLIProxyAPI instances.
@@ -24,10 +28,36 @@ type PeersConfig struct {
 	SyncInterval string `yaml:"sync-interval,omitempty" json:"sync-interval,omitempty"`
 	// MaxHops limits transitive multi-hop forwarding depth (default 8).
 	MaxHops int `yaml:"max-hops,omitempty" json:"max-hops,omitempty"`
+	// Listen specifies explicit host:port addresses for dedicated peer-only HTTP listeners.
+	// These listeners serve only /peer/v1/* and peer-token-authenticated data-plane routes,
+	// never management endpoints or regular client API keys.
+	Listen []string `yaml:"listen,omitempty" json:"listen,omitempty"`
+	// ListenInterfaces lists network interface names (e.g. "tailscale0", "eth1") on which
+	// the dedicated peer-only listener binds ListenPort. Interfaces that come up later
+	// (such as tailscale0 after joining Tailscale) are bound dynamically.
+	ListenInterfaces []string `yaml:"listen-interfaces,omitempty" json:"listen-interfaces,omitempty"`
+	// ListenPort is the TCP port used for ListenInterfaces (default 8318).
+	ListenPort int `yaml:"listen-port,omitempty" json:"listen-port,omitempty"`
+	// Tailscale configures Tailscale peer discovery and 6-digit SAS mutual pairing.
+	Tailscale PeersTailscaleConfig `yaml:"tailscale,omitempty" json:"tailscale,omitempty"`
 	// Inbound lists remote peers allowed to connect to this proxy and what is exposed to each.
 	Inbound []PeerInboundConfig `yaml:"inbound,omitempty" json:"inbound,omitempty"`
 	// Outbound lists remote peers this proxy connects to as an upstream provider.
 	Outbound []PeerOutboundConfig `yaml:"outbound,omitempty" json:"outbound,omitempty"`
+}
+
+// PeersTailscaleConfig configures automatic Tailscale device discovery and
+// mutual 6-digit SAS pairing via a dedicated tailscaled LocalAPI socket.
+type PeersTailscaleConfig struct {
+	// Enabled turns on Tailscale peer discovery and SAS pairing in the management API/UI.
+	Enabled bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	// Socket is the path to tailscaled's LocalAPI Unix socket (default "/var/run/tailscale/tailscaled.sock").
+	Socket string `yaml:"socket,omitempty" json:"socket,omitempty"`
+	// PeerPort is the peer-to-peer TCP port used on Tailscale peers (default ListenPort or 8318).
+	PeerPort int `yaml:"peer-port,omitempty" json:"peer-port,omitempty"`
+	// DefaultExposeProviders lists providers exposed by default when a new Tailscale peer pairs.
+	// When empty, all currently available local providers are exposed by default.
+	DefaultExposeProviders []string `yaml:"default-expose-providers,omitempty" json:"default-expose-providers,omitempty"`
 }
 
 // PeerInboundConfig defines an authorized remote peer connecting into this proxy.
@@ -163,12 +193,59 @@ func (c PeersConfig) EffectiveMaxHops() int {
 	return c.MaxHops
 }
 
+// EffectiveListenPort returns the dedicated peer listener port (default 8318).
+func (c PeersConfig) EffectiveListenPort() int {
+	if c.ListenPort > 0 && c.ListenPort <= 65535 {
+		return c.ListenPort
+	}
+	if c.Tailscale.PeerPort > 0 && c.Tailscale.PeerPort <= 65535 {
+		return c.Tailscale.PeerPort
+	}
+	return DefaultPeerListenPort
+}
+
+// EffectiveListenInterfaces returns deduplicated interface names for the peer listener.
+// When Tailscale discovery is enabled and no explicit listen addresses or interfaces are
+// configured, "tailscale0" is included automatically.
+func (c PeersConfig) EffectiveListenInterfaces() []string {
+	ifaces := normalizePeerStringList(c.ListenInterfaces, false)
+	if c.Tailscale.Enabled && len(ifaces) == 0 && len(c.Listen) == 0 {
+		return []string{"tailscale0"}
+	}
+	return ifaces
+}
+
+// HasDedicatedPeerListener reports whether any dedicated peer listener is configured.
+func (c PeersConfig) HasDedicatedPeerListener() bool {
+	return len(c.Listen) > 0 || len(c.EffectiveListenInterfaces()) > 0
+}
+
+// EffectiveSocket returns the configured tailscaled Unix socket path or its default.
+func (c PeersTailscaleConfig) EffectiveSocket() string {
+	if s := strings.TrimSpace(c.Socket); s != "" {
+		return s
+	}
+	return DefaultTailscaleSocketPath
+}
+
+// EffectivePeerPort returns the peer port used for Tailscale peers.
+func (c PeersTailscaleConfig) EffectivePeerPort(global PeersConfig) int {
+	if c.PeerPort > 0 && c.PeerPort <= 65535 {
+		return c.PeerPort
+	}
+	return global.EffectiveListenPort()
+}
+
 // Normalize cleans and canonicalizes peer entries in place.
 func (c *PeersConfig) Normalize() {
 	if c == nil {
 		return
 	}
 	c.SyncInterval = strings.TrimSpace(c.SyncInterval)
+	c.Listen = normalizePeerStringList(c.Listen, false)
+	c.ListenInterfaces = normalizePeerStringList(c.ListenInterfaces, false)
+	c.Tailscale.Socket = strings.TrimSpace(c.Tailscale.Socket)
+	c.Tailscale.DefaultExposeProviders = normalizePeerStringList(c.Tailscale.DefaultExposeProviders, true)
 	for i := range c.Inbound {
 		in := &c.Inbound[i]
 		in.ID = strings.TrimSpace(in.ID)
