@@ -339,3 +339,186 @@ func TestWeeklyAGYChannelsIndependent(t *testing.T) {
 		t.Fatalf("unexpected channel triggers: %v", got)
 	}
 }
+
+func TestWeeklyStarterJitterBoundsAndPrecision(t *testing.T) {
+	const maxDelay = time.Duration(weeklyStarterMaxJitterMS) * time.Millisecond
+	const halfDelay = maxDelay / 2
+	seenLow := false
+	seenHigh := false
+	seenSubSecond := false
+	distinct := make(map[time.Duration]struct{})
+	for range 2000 {
+		d := weeklyStarterJitter()
+		if d < 0 || d > maxDelay {
+			t.Fatalf("weeklyStarterJitter() = %v, want within [0, %v]", d, maxDelay)
+		}
+		if d%time.Millisecond != 0 {
+			t.Fatalf("weeklyStarterJitter() = %v, want millisecond precision", d)
+		}
+		if d < halfDelay {
+			seenLow = true
+		} else {
+			seenHigh = true
+		}
+		if d%time.Second != 0 {
+			seenSubSecond = true
+		}
+		distinct[d] = struct{}{}
+	}
+	if !seenLow || !seenHigh || !seenSubSecond || len(distinct) < 100 {
+		t.Fatalf("unexpected jitter distribution: low=%v high=%v subSecond=%v distinct=%d", seenLow, seenHigh, seenSubSecond, len(distinct))
+	}
+}
+
+func TestWeeklyStarterJitterAppliedAndCancellable(t *testing.T) {
+	if err := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "state.db")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := kvstore.ShutdownLocal(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	t.Run("delays weekly starter until wait completes", func(t *testing.T) {
+		ctx := t.Context()
+		a := &Auth{ID: "weekly-jitter", Provider: "antigravity", Metadata: map[string]any{"email": "jitter@example.com"}}
+		m, _, g := newUsageGuardManager(t, "antigravity", "gemini-4-neon-high", a)
+		a, _ = m.GetByID(a.ID)
+		cfg := &config.Config{}
+		cfg.Antigravity.Relay.Enabled = true
+		cfg.Routing.GeminiWeeklyStarter = "gemini-4-neon-high"
+		m.SetConfig(cfg)
+
+		const wantDelay = 47_123 * time.Millisecond
+		waitEntered := make(chan time.Duration, 1)
+		releaseWait := make(chan struct{})
+		g.starterJitter = func() time.Duration { return wantDelay }
+		g.starterWait = func(waitCtx context.Context, d time.Duration) bool {
+			waitEntered <- d
+			select {
+			case <-waitCtx.Done():
+				return false
+			case <-releaseWait:
+				return true
+			}
+		}
+
+		calls := make(chan string, 1)
+		m.SetWeeklyHarness(func(_ context.Context, authObj *Auth, model string) error {
+			calls <- authObj.ID + "/" + model
+			return nil
+		})
+		m.observeWeek(ctx, g, a, weeklyReading{Used: 50})
+		m.observeWeek(ctx, g, a, weeklyReading{})
+
+		select {
+		case gotDelay := <-waitEntered:
+			if gotDelay != wantDelay {
+				t.Fatalf("wait delay = %v, want %v", gotDelay, wantDelay)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("weekly starter did not wait for jitter")
+		}
+
+		select {
+		case got := <-calls:
+			t.Fatalf("weekly starter ran before jitter elapsed: %s", got)
+		default:
+		}
+
+		close(releaseWait)
+		select {
+		case got := <-calls:
+			if got != "weekly-jitter/gemini-4-neon-high" {
+				t.Fatalf("starter call = %q, want weekly-jitter/gemini-4-neon-high", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("weekly starter did not run after jitter wait released")
+		}
+	})
+
+	t.Run("cancelling context aborts during jitter wait", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a := &Auth{ID: "weekly-cancel", Provider: "antigravity", Metadata: map[string]any{"email": "cancel@example.com"}}
+		m, _, g := newUsageGuardManager(t, "antigravity", "gemini-4-neon-high", a)
+		a, _ = m.GetByID(a.ID)
+		cfg := &config.Config{}
+		cfg.Antigravity.Relay.Enabled = true
+		cfg.Routing.GeminiWeeklyStarter = "gemini-4-neon-high"
+		m.SetConfig(cfg)
+
+		waitEntered := make(chan struct{})
+		waitDone := make(chan bool, 1)
+		g.starterJitter = func() time.Duration { return 90_000 * time.Millisecond }
+		g.starterWait = func(waitCtx context.Context, d time.Duration) bool {
+			close(waitEntered)
+			ok := waitWeeklyStarterDelay(waitCtx, d)
+			waitDone <- ok
+			return ok
+		}
+
+		var ran atomic.Int32
+		m.SetWeeklyHarness(func(_ context.Context, _ *Auth, _ string) error {
+			ran.Add(1)
+			return nil
+		})
+		m.observeWeek(ctx, g, a, weeklyReading{Used: 50})
+		m.observeWeek(ctx, g, a, weeklyReading{})
+
+		select {
+		case <-waitEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("weekly starter did not enter wait")
+		}
+		cancel()
+
+		select {
+		case ok := <-waitDone:
+			if ok {
+				t.Fatal("expected cancelled waitWeeklyStarterDelay to return false")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("waitWeeklyStarterDelay did not return promptly on context cancel")
+		}
+		if ran.Load() != 0 {
+			t.Fatalf("weekly starter ran despite cancelled context: %d", ran.Load())
+		}
+	})
+
+	t.Run("usage poll skips weekly starter jitter", func(t *testing.T) {
+		ctx := t.Context()
+		a := &Auth{ID: "weekly-usage-poll", Provider: "antigravity", Metadata: map[string]any{"email": "poll@example.com"}}
+		m, _, g := newUsageGuardManager(t, "antigravity", "gemini-4-neon-high", a)
+		a, _ = m.GetByID(a.ID)
+		cfg := &config.Config{}
+		cfg.Antigravity.Relay.Enabled = true
+		cfg.Routing.AgyUsagePolling = true
+		m.SetConfig(cfg)
+
+		var jitterCalls atomic.Int32
+		g.starterJitter = func() time.Duration {
+			jitterCalls.Add(1)
+			return 60 * time.Second
+		}
+		calls := make(chan string, 1)
+		m.SetWeeklyHarness(func(_ context.Context, authObj *Auth, model string) error {
+			calls <- authObj.ID + "/" + model
+			return nil
+		})
+
+		m.runWeeklyHarness(ctx, g, a, true)
+		select {
+		case got := <-calls:
+			if got != "weekly-usage-poll/" {
+				t.Fatalf("usage poll call = %q, want weekly-usage-poll/", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("usage poll did not run immediately")
+		}
+		if jitterCalls.Load() != 0 {
+			t.Fatalf("expected usage poll not to call starterJitter, got %d", jitterCalls.Load())
+		}
+	})
+}

@@ -176,7 +176,11 @@ func newUsageGuardManager(t *testing.T, provider, model string, auths ...*Auth) 
 		t.Cleanup(func() { reg.UnregisterClient(id) })
 		manager.RefreshSchedulerEntry(auth.ID)
 	}
-	return manager, executor, &usageGuard{cancel: func() {}, holds: map[string]time.Time{}}
+	return manager, executor, &usageGuard{
+		cancel:        func() {},
+		holds:         map[string]time.Time{},
+		starterJitter: func() time.Duration { return 0 },
+	}
 }
 
 func selectUsageGuarded(t *testing.T, manager *Manager, provider, model string) string {
