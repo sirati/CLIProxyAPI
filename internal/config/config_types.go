@@ -935,6 +935,7 @@ type QuotaExceeded struct {
 type RoutingConfig struct {
 	CodexWeeklyStarter  string `yaml:"codex-weekly-starter,omitempty" json:"codex-weekly-starter,omitempty"`
 	GeminiWeeklyStarter string `yaml:"gemini-weekly-starter,omitempty" json:"gemini-weekly-starter,omitempty"`
+	Agy3PWeeklyStarter  string `yaml:"agy-3p-weekly-starter,omitempty" json:"agy-3p-weekly-starter,omitempty"`
 	AgyUsagePolling     bool   `yaml:"agy-usage-polling,omitempty" json:"agy-usage-polling,omitempty"`
 	// RecoveryNotifications adds opaque recovery IDs to unavailable-route errors.
 	RecoveryNotifications bool `yaml:"recovery-notifications,omitempty" json:"recovery-notifications,omitempty"`

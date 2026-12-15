@@ -554,9 +554,12 @@ Claude's `oauth_not_allowed_for_organization` error stops automatic usage pollin
 
 Under `routing`, set `agy-usage-polling: true` to run `agy usage --json` on
 the ordinary randomized schedule for each eligible Antigravity relay account.
-Set `codex-weekly-starter: gpt-6.3-astra` or
-`gemini-weekly-starter: gemini-4-neon-high` to start that provider's week.
-The Gemini option also enables AGY checks. Omit the model to disable prompts.
+Set `codex-weekly-starter: gpt-6.3-astra`,
+`gemini-weekly-starter: gemini-4-neon-high`, or
+`agy-3p-weekly-starter: claude-sonnet-5-5-low` (for Antigravity's `3p-weekly`
+Claude/GPT channel) to start that channel's week.
+Either Antigravity starter option also enables AGY checks. Omit the model to
+disable prompts.
 
 A fresh weekly reading going from used to entirely unused triggers two
 billable turns, "Hi" and then "How are you doing?" in the same conversation.
