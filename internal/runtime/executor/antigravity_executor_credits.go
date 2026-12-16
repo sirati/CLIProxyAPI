@@ -1526,7 +1526,10 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 			err.validationRequired = true
 			err.credentialScoped = true
 			err.validationURL = helps.AntigravityErrorInfoMetadata(body, "VALIDATION_REQUIRED", "validation_url")
-			err.validationURLText = helps.AntigravityErrorInfoMetadata(body, "VALIDATION_REQUIRED", "validation_url_text")
+			err.validationURLText = helps.AntigravityErrorInfoMetadata(body, "VALIDATION_REQUIRED", "validation_url_link_text")
+			if err.validationURLText == "" {
+				err.validationURLText = helps.AntigravityErrorInfoMetadata(body, "VALIDATION_REQUIRED", "validation_url_text")
+			}
 			err.riskClass = riskguard.ClassValidationRequired
 			annotateAntigravityTerminalError(&err, headers, body)
 		}
