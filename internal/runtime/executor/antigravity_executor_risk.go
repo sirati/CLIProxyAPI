@@ -159,6 +159,10 @@ func (e *AntigravityExecutor) applyAntigravityRiskGuards(ctx context.Context, au
 		log.Warnf("antigravity risk guard: terminal account error (class=%s credential=%s network=%s client=%s request=%s trace=%s); credential disabled, siblings untouched",
 			class, identity.credentialHash, identity.networkHash, identity.clientClass, requestID, err.terminalTraceID)
 		riskguard.DefaultBreaker().RecordTerminal(identity.networkHash, identity.credentialHash, class, settings.Breaker)
+	case class == riskguard.ClassPermissionDenied:
+		log.Warnf("antigravity risk guard: 403 PERMISSION_DENIED (class=%s credential=%s network=%s client=%s request=%s); quarantining shared network",
+			class, identity.credentialHash, identity.networkHash, identity.clientClass, requestID)
+		riskguard.DefaultBreaker().RecordTerminal(identity.networkHash, identity.credentialHash, class, settings.Breaker)
 	case class == riskguard.ClassValidationRequired:
 		err.terminalRequestID = requestID
 		log.Warnf("antigravity risk guard: account verification/sign-in required (class=%s credential=%s network=%s client=%s request=%s trace=%s); credential disabled, shared network not quarantined",
