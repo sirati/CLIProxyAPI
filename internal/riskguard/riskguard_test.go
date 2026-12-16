@@ -223,6 +223,58 @@ func TestBreakerPersistsQuarantineAcrossRestart(t *testing.T) {
 	}
 }
 
+func TestBreakerClearRemovesMemoryAndPersistedQuarantine(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "kv.db")
+	if err := kvstore.ConfigureLocal(true, dbPath); err != nil {
+		t.Fatalf("ConfigureLocal: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = kvstore.ShutdownLocal()
+		Reset()
+	})
+
+	useFakeClock(t)
+	settings := BreakerSettings{Enabled: true, Quarantine: 30 * time.Minute, Threshold: 3, Window: 10 * time.Minute}
+	netA := NetworkHash("direct")
+	netB := NetworkHash("http://proxy-b.example:8080")
+
+	DefaultBreaker().RecordTerminal(netA, "cred-a", ClassTOSViolation, settings)
+	DefaultBreaker().RecordTerminal(netB, "cred-b", ClassTOSViolation, settings)
+	// Also record a partial fingerprint-429 count on netA; Clear should reset it too.
+	DefaultBreaker().RecordFingerprint429(netA, "cred-a", settings)
+
+	// Simulate fresh process before clearing so Clear must load from KV too.
+	Reset()
+	if cleared := DefaultBreaker().Clear(netA); cleared != 1 {
+		t.Fatalf("Clear(netA) = %d, want 1", cleared)
+	}
+	if _, still := DefaultBreaker().Quarantined(netA); still {
+		t.Fatal("netA stayed quarantined after Clear")
+	}
+	if _, still := DefaultBreaker().Quarantined(netB); !still {
+		t.Fatal("netB was cleared when clearing only netA")
+	}
+
+	// Simulate restart: netA stays gone, netB stays persisted.
+	Reset()
+	if _, still := DefaultBreaker().Quarantined(netA); still {
+		t.Fatal("cleared netA quarantine came back after restart")
+	}
+	if _, still := DefaultBreaker().Quarantined(netB); !still {
+		t.Fatal("netB quarantine lost after restart")
+	}
+
+	// Clear all removes netB from both memory and KV.
+	Reset()
+	if cleared := DefaultBreaker().Clear(""); cleared != 1 {
+		t.Fatalf("Clear(all) = %d, want 1", cleared)
+	}
+	Reset()
+	if snap := DefaultBreaker().Snapshot(); len(snap) != 0 {
+		t.Fatalf("Snapshot after Clear(all) + restart = %+v, want empty", snap)
+	}
+}
+
 func TestRequestAttemptsSelectionReasons(t *testing.T) {
 	ctx := WithRequestAttempts(context.Background())
 	if again := WithRequestAttempts(ctx); RequestAttemptsFrom(again) != RequestAttemptsFrom(ctx) {

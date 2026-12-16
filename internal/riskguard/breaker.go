@@ -303,6 +303,90 @@ func (b *Breaker) Snapshot() []Quarantine {
 	return out
 }
 
+// Clear lifts active network quarantines and resets fingerprint-429 counters
+// for networkHash, or for every network identity when networkHash is empty.
+// Both in-memory and persisted KV state are removed so cleared quarantines do
+// not return after a restart or reload. It returns the number of active
+// quarantines removed.
+func (b *Breaker) Clear(networkHash string) int {
+	if b == nil {
+		return 0
+	}
+	at := now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	ctx := context.Background()
+	_, hasKV := kvstore.LocalKVClient()
+
+	if networkHash != "" {
+		b.loadOneLocked(networkHash, at)
+		cleared := 0
+		if q, ok := b.quarantined[networkHash]; ok && q.Until.After(at) {
+			cleared = 1
+		}
+		delete(b.quarantined, networkHash)
+		delete(b.fingerprints, networkHash)
+		if b.loaded == nil {
+			b.loaded = make(map[string]bool)
+		}
+		b.loaded[networkHash] = true
+		if b.persist && hasKV {
+			kvstore.KVDelBestEffort(ctx, breakerKVKey(networkHash))
+			var index []string
+			if _, found := kvstore.KVGetJSONBestEffort(ctx, breakerKVIndexKey, &index); found {
+				remaining := make([]string, 0, len(index))
+				for _, hash := range index {
+					if hash != "" && hash != networkHash {
+						remaining = append(remaining, hash)
+					}
+				}
+				if len(remaining) == 0 {
+					kvstore.KVDelBestEffort(ctx, breakerKVIndexKey)
+				} else if len(remaining) != len(index) {
+					kvstore.KVSetJSONBestEffort(ctx, breakerKVIndexKey, remaining, 0)
+				}
+			}
+		}
+		if cleared > 0 {
+			log.Infof("antigravity risk guard: manually cleared quarantine for network identity %s", networkHash)
+		}
+		return cleared
+	}
+
+	b.loadIndexLocked(at)
+	hashes := make(map[string]struct{}, len(b.quarantined))
+	cleared := 0
+	for hash, q := range b.quarantined {
+		hashes[hash] = struct{}{}
+		if q.Until.After(at) {
+			cleared++
+		}
+	}
+	if b.persist && hasKV {
+		var index []string
+		if _, found := kvstore.KVGetJSONBestEffort(ctx, breakerKVIndexKey, &index); found {
+			for _, hash := range index {
+				if hash != "" {
+					hashes[hash] = struct{}{}
+				}
+			}
+		}
+		for hash := range hashes {
+			kvstore.KVDelBestEffort(ctx, breakerKVKey(hash))
+		}
+		kvstore.KVDelBestEffort(ctx, breakerKVIndexKey)
+	}
+	b.quarantined = nil
+	b.fingerprints = nil
+	b.loaded = nil
+	b.indexLoaded = true
+	if cleared > 0 {
+		log.Infof("antigravity risk guard: manually cleared %d network quarantine(s)", cleared)
+	}
+	return cleared
+}
+
 // EventStat counts one class of risk events on a credential.
 type EventStat struct {
 	Count int64     `json:"count"`
