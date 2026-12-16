@@ -648,6 +648,52 @@ func TestAntigravityRiskNetworkBreakerQuarantinesSharedIdentity(t *testing.T) {
 	}
 }
 
+// TestAntigravityRiskValidationRequiredDoesNotQuarantineNetwork verifies that a
+// per-account 403 VALIDATION_REQUIRED sign-in/verification challenge disables
+// only that account and never trips the shared network quarantine even when
+// NetworkBreaker is enabled.
+func TestAntigravityRiskValidationRequiredDoesNotQuarantineNetwork(t *testing.T) {
+	const googleSignInValidationBody = `{"error":{"code":403,"message":"Verify your account to continue.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","domain":"cloudcode-pa.googleapis.com","metadata":{"validation_learn_more_url":"https://support.google.com/accounts?p=al_alert","validation_error_message":"Verify your account to continue.","validation_url_link_text":"Verify your account","validation_url":"https://accounts.google.com/v3/signin/continue?plt=test&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser","validation_learn_more_link_text":"Learn more"}}]}}`
+
+	var credOneToken string
+	upstream, srv := newRiskUpstream(t, func(w http.ResponseWriter, _ *http.Request, token string) {
+		if token == credOneToken {
+			w.Header().Set("X-Cloudaicompanion-Trace-Id", "trace-signin-validation")
+			writeRiskJSON(w, http.StatusForbidden, googleSignInValidationBody)
+			return
+		}
+		writeRiskJSON(w, http.StatusOK, riskGeminiOKBody)
+	})
+	cfg := &config.Config{}
+	cfg.Antigravity.RiskGuards.NetworkBreaker.Enabled = true
+	manager, creds := newRiskManager(t, cfg, srv.URL, riskGeminiModel, 2)
+	credOneToken = creds[0].token
+
+	// First request hits creds[0], which receives 403 VALIDATION_REQUIRED.
+	_ = riskExecute(manager, riskGeminiModel)
+	if got := upstream.count(creds[0].token); got != 1 {
+		t.Fatalf("challenged credential attempts = %d, want 1", got)
+	}
+	challenged, _ := manager.GetByID(creds[0].id)
+	if !challenged.Disabled || challenged.Status != cliproxyauth.StatusDisabled || challenged.StatusMessage != "validation_required" {
+		t.Fatalf("challenged credential disabled=%v status=%q msg=%q, want disabled validation_required", challenged.Disabled, challenged.Status, challenged.StatusMessage)
+	}
+	sibling, _ := manager.GetByID(creds[1].id)
+	if sibling.Disabled || sibling.Status == cliproxyauth.StatusDisabled {
+		t.Fatalf("sibling unexpectedly disabled: %+v", sibling)
+	}
+	if snap := riskguard.DefaultBreaker().Snapshot(); len(snap) != 0 {
+		t.Fatalf("VALIDATION_REQUIRED tripped network quarantine: %+v, want none", snap)
+	}
+	// Subsequent request immediately routes to the healthy sibling without any quarantine refusal.
+	if errRun := riskExecute(manager, riskGeminiModel); errRun != nil {
+		t.Fatalf("follow-up request on healthy sibling failed: %v", errRun)
+	}
+	if got := upstream.count(creds[1].token); got != 1 {
+		t.Fatalf("healthy sibling attempts = %d, want 1", got)
+	}
+}
+
 // TestAntigravityRiskUsageMetadataIsPrivacyPreserving verifies the usage
 // record carries hashes and classes, never raw identities.
 func TestAntigravityRiskUsageMetadataIsPrivacyPreserving(t *testing.T) {

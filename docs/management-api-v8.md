@@ -173,6 +173,7 @@ retain the corresponding business operation's fields.
 | `/routing/cooldown/reset` | POST | Clear credential cooldown and outage backoff. |
 | `/routing/session-affinity` | DELETE | Release session-affinity bindings for one `session_id` or one credential (`auth_index` / `name`). |
 | `/routing/outage-backoff` | GET, DELETE | List (`GET`) or clear (`DELETE`, optional `auth_index` and/or `model` query or JSON filters) active outage backoffs: `{observed_at, backoffs: [{auth_index, model, interval_ms, next_retry_in_ms, waiting, probing}]}`. |
+| `/routing/network-quarantine` | GET, DELETE | List (`GET`) or clear (`DELETE`, optional `network_hash` query or JSON filter; omitting clears all) active Antigravity risk-guard network quarantines: `{observed_at, quarantines: [{network_hash, until, remaining_ms, reason, trigger_credential_hash}]}`. |
 | `/routing/model-definitions/<channel>` | GET | Get model definitions. |
 | `/antigravity/quota/refresh` | POST | Run the official AGY usage command for eligible relay accounts. |
 | `/antigravity/quota` | GET | Quota of each Antigravity credential, read from answers the Antigravity relay passed on; see [Antigravity relay](#antigravity-relay). |

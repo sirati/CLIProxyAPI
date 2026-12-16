@@ -45,6 +45,8 @@ func (s *Server) registerManagementV8Routes() {
 	v8.GET("/routing/recovery/:id", s.mgmt.GetRecovery)
 	v8.GET("/routing/outage-backoff", s.mgmt.GetOutageBackoffs)
 	v8.DELETE("/routing/outage-backoff", s.mgmt.ResetOutageBackoffs)
+	v8.GET("/routing/network-quarantine", s.mgmt.GetNetworkQuarantines)
+	v8.DELETE("/routing/network-quarantine", s.mgmt.ResetNetworkQuarantines)
 	v8.GET("/routing/model-definitions/:channel", s.mgmt.GetStaticModelDefinitions)
 	v8.POST("/routing/model-definitions/refresh", s.mgmt.RefreshModelDefinitions)
 	v8.GET("/antigravity/quota", s.mgmt.GetAntigravityQuota)

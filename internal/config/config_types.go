@@ -397,7 +397,9 @@ type AntigravityRiskGuardsConfig struct {
 	Warmup AntigravityWarmupConfig `yaml:"warmup,omitempty" json:"warmup,omitempty"`
 
 	// NetworkBreaker quarantines every credential that shares a proxy/network
-	// identity after a terminal 403 or repeated fingerprint-like 429s.
+	// identity after a TOS_VIOLATION 403 or repeated fingerprint-like 429s.
+	// Per-account VALIDATION_REQUIRED sign-in challenges disable only that
+	// credential without quarantining the shared network.
 	NetworkBreaker AntigravityNetworkBreakerConfig `yaml:"network-breaker,omitempty" json:"network-breaker,omitempty"`
 }
 
