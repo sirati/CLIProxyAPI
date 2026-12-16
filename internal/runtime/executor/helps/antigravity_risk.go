@@ -77,6 +77,9 @@ func ClassifyAntigravityError(statusCode int, headers http.Header, body []byte) 
 		if IsAntigravityLocationError(statusCode, body) {
 			return riskguard.ClassNetworkLocation
 		}
+		if rpc, okRPC := antigravity.ParseGoogleInBandRPCError(body); okRPC && strings.EqualFold(rpc.RawStatus, "PERMISSION_DENIED") && !rpc.IsScopeInsufficientForHTTPStatus(statusCode) {
+			return riskguard.ClassPermissionDenied
+		}
 	case http.StatusBadRequest:
 		if IsAntigravityLocationError(statusCode, body) {
 			return riskguard.ClassNetworkLocation

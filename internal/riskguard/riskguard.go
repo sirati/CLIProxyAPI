@@ -35,6 +35,9 @@ const (
 	ClassTOSViolation Class = "terminal_tos_violation"
 	// ClassValidationRequired is a terminal 403 VALIDATION_REQUIRED challenge.
 	ClassValidationRequired Class = "terminal_validation_required"
+	// ClassPermissionDenied is a 403 PERMISSION_DENIED rejection other than a
+	// per-account VALIDATION_REQUIRED challenge or a geo-location rejection.
+	ClassPermissionDenied Class = "permission_denied_403"
 	// ClassNetworkLocation is a proxy exit-IP geo-location rejection.
 	ClassNetworkLocation Class = "network_location"
 	// ClassLocalLimit is a local per-credential or per-request limit refusal.

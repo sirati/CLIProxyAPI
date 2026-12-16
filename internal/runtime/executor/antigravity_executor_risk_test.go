@@ -678,6 +678,9 @@ func TestAntigravityRiskValidationRequiredDoesNotQuarantineNetwork(t *testing.T)
 	if !challenged.Disabled || challenged.Status != cliproxyauth.StatusDisabled || challenged.StatusMessage != "validation_required" {
 		t.Fatalf("challenged credential disabled=%v status=%q msg=%q, want disabled validation_required", challenged.Disabled, challenged.Status, challenged.StatusMessage)
 	}
+	if got, _ := challenged.Metadata["validation_url_text"].(string); got != "Verify your account" {
+		t.Fatalf("validation_url_text = %q, want %q", got, "Verify your account")
+	}
 	sibling, _ := manager.GetByID(creds[1].id)
 	if sibling.Disabled || sibling.Status == cliproxyauth.StatusDisabled {
 		t.Fatalf("sibling unexpectedly disabled: %+v", sibling)
@@ -691,6 +694,40 @@ func TestAntigravityRiskValidationRequiredDoesNotQuarantineNetwork(t *testing.T)
 	}
 	if got := upstream.count(creds[1].token); got != 1 {
 		t.Fatalf("healthy sibling attempts = %d, want 1", got)
+	}
+}
+
+// TestAntigravityRiskPermissionDenied403QuarantinesNetwork verifies that a
+// non-validation 403 PERMISSION_DENIED still trips the shared network
+// quarantine when NetworkBreaker is enabled.
+func TestAntigravityRiskPermissionDenied403QuarantinesNetwork(t *testing.T) {
+	const permDeniedBody = `{"error":{"code":403,"message":"Access denied.","status":"PERMISSION_DENIED"}}`
+	var credOneToken string
+	upstream, srv := newRiskUpstream(t, func(w http.ResponseWriter, _ *http.Request, token string) {
+		if token == credOneToken {
+			writeRiskJSON(w, http.StatusForbidden, permDeniedBody)
+			return
+		}
+		writeRiskJSON(w, http.StatusOK, riskGeminiOKBody)
+	})
+	cfg := &config.Config{}
+	cfg.Antigravity.RiskGuards.NetworkBreaker.Enabled = true
+	manager, creds := newRiskManager(t, cfg, srv.URL, riskGeminiModel, 2)
+	credOneToken = creds[0].token
+
+	if errRun := riskExecute(manager, riskGeminiModel); errRun == nil {
+		t.Fatal("expected 403 PERMISSION_DENIED error")
+	}
+	snapshot := riskguard.DefaultBreaker().Snapshot()
+	if len(snapshot) != 1 || snapshot[0].Reason != string(riskguard.ClassPermissionDenied) {
+		t.Fatalf("breaker snapshot = %+v, want one %s quarantine", snapshot, riskguard.ClassPermissionDenied)
+	}
+	// Subsequent request on sibling is refused locally without hitting upstream.
+	if errRun := riskExecute(manager, riskGeminiModel); errRun == nil {
+		t.Fatal("expected sibling request to be refused while quarantined")
+	}
+	if got := upstream.totalCalls(); got != 1 {
+		t.Fatalf("upstream attempts = %d, want 1 (quarantine blocks sibling locally)", got)
 	}
 }
 

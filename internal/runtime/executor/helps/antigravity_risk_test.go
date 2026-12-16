@@ -41,7 +41,10 @@ func TestClassifyAntigravityError(t *testing.T) {
 		{"VALIDATION_REQUIRED 403 is terminal", 403, nil, `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED"}]}}`, riskguard.ClassValidationRequired},
 		{"location 400 is network", 400, nil, `{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}`, riskguard.ClassNetworkLocation},
 		{"location 403 is network", 403, nil, `{"error":{"code":403,"message":"Location not supported","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"UNSUPPORTED_LOCATION"}]}}`, riskguard.ClassNetworkLocation},
-		{"plain 403 has no class", 403, nil, `{"error":{"code":403,"status":"PERMISSION_DENIED"}}`, riskguard.ClassNone},
+		{"plain 403 PERMISSION_DENIED is permission_denied_403", 403, nil, `{"error":{"code":403,"status":"PERMISSION_DENIED"}}`, riskguard.ClassPermissionDenied},
+		{"policy 403 PERMISSION_DENIED is permission_denied_403", 403, nil, `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"SECURITY_POLICY_VIOLATED"}]}}`, riskguard.ClassPermissionDenied},
+		{"scope insufficient 403 has no class", 403, nil, `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`, riskguard.ClassNone},
+		{"non-JSON 403 has no class", 403, nil, `<html>Forbidden</html>`, riskguard.ClassNone},
 		{"plain 400 has no class", 400, nil, `{"error":{"code":400,"message":"bad field","status":"INVALID_ARGUMENT"}}`, riskguard.ClassNone},
 	}
 	for _, tc := range cases {
