@@ -154,11 +154,15 @@ func (e *AntigravityExecutor) applyAntigravityRiskGuards(ctx context.Context, au
 		log.Warnf("antigravity risk guard: fingerprint-like 429 RESOURCE_EXHAUSTED (class=%s credential=%s network=%s client=%s request=%s); %s",
 			class, identity.credentialHash, identity.networkHash, identity.clientClass, requestID, action)
 		riskguard.DefaultBreaker().RecordFingerprint429(identity.networkHash, identity.credentialHash, settings.Breaker)
-	case class.Terminal():
+	case class == riskguard.ClassTOSViolation:
 		err.terminalRequestID = requestID
 		log.Warnf("antigravity risk guard: terminal account error (class=%s credential=%s network=%s client=%s request=%s trace=%s); credential disabled, siblings untouched",
 			class, identity.credentialHash, identity.networkHash, identity.clientClass, requestID, err.terminalTraceID)
 		riskguard.DefaultBreaker().RecordTerminal(identity.networkHash, identity.credentialHash, class, settings.Breaker)
+	case class == riskguard.ClassValidationRequired:
+		err.terminalRequestID = requestID
+		log.Warnf("antigravity risk guard: account verification/sign-in required (class=%s credential=%s network=%s client=%s request=%s trace=%s); credential disabled, shared network not quarantined",
+			class, identity.credentialHash, identity.networkHash, identity.clientClass, requestID, err.terminalTraceID)
 	case class == riskguard.ClassNetworkLocation:
 		log.Warnf("antigravity risk guard: upstream rejected the proxy location (credential=%s network=%s request=%s); credential not cooled, network held for %s",
 			identity.credentialHash, identity.networkHash, requestID, riskguard.LocationHold)
