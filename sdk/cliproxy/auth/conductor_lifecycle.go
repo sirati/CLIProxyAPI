@@ -675,11 +675,16 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.nonAuthCredentialRebindUntil = existing.nonAuthCredentialRebindUntil
 			auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
 			auth.forceCooldownSeeded = existing.forceCooldownSeeded
+			auth.validationStrikeCount = existing.validationStrikeCount
+			auth.validationCooldownUntil = existing.validationCooldownUntil
 		}
 		clearedAuthGrantRetry := false
 		if credChanged || mode == updateModeRefresh {
 			applyPreservedRejectedTokens(existing, auth, mode == updateModeRefresh)
 			applyPreservedRenewalState(existing, auth, mode, now)
+			if credChanged && mode != updateModeRefresh && authRefreshToken(existing) != authRefreshToken(auth) {
+				clearValidationStrikeState(auth)
+			}
 			if auth.RejectedAccessToken == "" || authAccessToken(auth) != auth.RejectedAccessToken {
 				auth.RefreshFailures = 0
 				if credChanged && mode != updateModeRefresh && auth.NextRefreshAfter.Equal(existing.NextRefreshAfter) {
@@ -789,6 +794,8 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 				auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
 			}
 			auth.forceCooldownSeeded = existing.forceCooldownSeeded
+			auth.validationStrikeCount = existing.validationStrikeCount
+			auth.validationCooldownUntil = existing.validationCooldownUntil
 			if auth.Status == StatusActive {
 				auth.Status = existing.Status
 			}
@@ -806,6 +813,8 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.nonAuthCredentialRebindUntil = existing.nonAuthCredentialRebindUntil
 			auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
 			auth.forceCooldownSeeded = existing.forceCooldownSeeded
+			auth.validationStrikeCount = existing.validationStrikeCount
+			auth.validationCooldownUntil = existing.validationCooldownUntil
 			if auth.LastError == nil && existing.LastError != nil {
 				auth.LastError = cloneError(existing.LastError)
 			}
@@ -974,6 +983,7 @@ func reconcileReenabledAuthState(auth, existing *Auth, now time.Time) bool {
 		return false
 	}
 	changed := clearTOSViolationMetadata(auth)
+	clearValidationStrikeState(auth)
 	if clearClaudeAccountOnHoldMetadata(auth) {
 		changed = true
 	}

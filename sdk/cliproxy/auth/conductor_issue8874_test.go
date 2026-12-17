@@ -37,23 +37,45 @@ func TestReconcileRegistryModelStates_PreservesCredentialLevelLockout_Issue8874(
 		}
 
 		retryAfter := 30 * time.Minute
-		manager.MarkResult(ctx, Result{
-			AuthID:          authID,
-			Provider:        "antigravity",
-			Model:           droppedModel,
-			Success:         false,
-			CredentialScope: true,
-			RetryAfter:      &retryAfter,
-			Error: &Error{
-				HTTPStatus: http.StatusForbidden,
-				Code:       "validation_required",
-				Message:    "VALIDATION_REQUIRED",
-			},
-		})
+		markValidation := func() {
+			manager.MarkResult(ctx, Result{
+				AuthID:          authID,
+				Provider:        "antigravity",
+				Model:           droppedModel,
+				Success:         false,
+				CredentialScope: true,
+				RetryAfter:      &retryAfter,
+				Error: &Error{
+					HTTPStatus: http.StatusForbidden,
+					Code:       "validation_required",
+					Message:    "VALIDATION_REQUIRED",
+				},
+			})
+		}
+
+		// First VALIDATION_REQUIRED puts the credential into a jittered cooldown;
+		// pruning the dropped model must preserve that credential-level lockout.
+		markValidation()
+		first, okFirst := manager.GetByID(authID)
+		if !okFirst || first == nil || first.Disabled || !first.Unavailable || first.Status != StatusError || first.StatusMessage != "validation_required" || first.NextRetryAfter.IsZero() {
+			t.Fatalf("unexpected strike-1 state: %+v", first)
+		}
+		reg.RegisterClient(authID, "antigravity", []*registry.ModelInfo{{ID: keptModel}})
+		manager.ReconcileRegistryModelStates(ctx, authID)
+		afterFirstReconcile, _ := manager.GetByID(authID)
+		if afterFirstReconcile.Disabled || !afterFirstReconcile.Unavailable || afterFirstReconcile.NextRetryAfter.IsZero() {
+			t.Fatalf("expected strike-1 VALIDATION_REQUIRED cooldown preserved after reconcile: %+v", afterFirstReconcile)
+		}
+
+		// Re-register dropped model, expire the strike-1 cooldown, and hit strike 2
+		// to trigger durable disablement; reconcile must preserve it as well.
+		reg.RegisterClient(authID, "antigravity", []*registry.ModelInfo{{ID: droppedModel}, {ID: keptModel}})
+		manager.ExpireValidationRequiredCooldownForTest(authID)
+		markValidation()
 
 		before, okBefore := manager.GetByID(authID)
 		if !okBefore || before == nil {
-			t.Fatal("auth missing after MarkResult")
+			t.Fatal("auth missing after strike-2 MarkResult")
 		}
 		if !before.Disabled || !before.Unavailable || before.Status != StatusDisabled || before.LastError == nil || before.StatusMessage != "validation_required" || !before.NextRetryAfter.IsZero() {
 			t.Fatalf("unexpected precondition before reconcile: disabled=%v unavailable=%v status=%q msg=%q err=%+v nextRetry=%v",

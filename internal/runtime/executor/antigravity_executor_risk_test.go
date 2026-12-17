@@ -414,6 +414,18 @@ func TestAntigravityRiskTerminal403DisablesOnlyThatCredential(t *testing.T) {
 			if upstream.count(creds[0].token) != 1 {
 				t.Fatalf("terminal credential attempts = %d, want 1", upstream.count(creds[0].token))
 			}
+			if tc.reason == "validation_required" {
+				cooled, _ := manager.GetByID(creds[0].id)
+				if cooled.Disabled || cooled.Status != cliproxyauth.StatusError || cooled.StatusMessage != tc.wantStatus || !cooled.Unavailable || cooled.NextRetryAfter.IsZero() {
+					t.Fatalf("strike 1 validation_required state disabled=%v status=%q msg=%q unavail=%v next=%v, want cooled error",
+						cooled.Disabled, cooled.Status, cooled.StatusMessage, cooled.Unavailable, cooled.NextRetryAfter)
+				}
+				manager.ExpireValidationRequiredCooldownForTest(creds[0].id)
+				_ = riskExecute(manager, riskGeminiModel)
+				if upstream.count(creds[0].token) != 2 {
+					t.Fatalf("validation_required strike 2 attempts = %d, want 2", upstream.count(creds[0].token))
+				}
+			}
 			disabled, _ := manager.GetByID(creds[0].id)
 			if !disabled.Disabled || disabled.Status != cliproxyauth.StatusDisabled || disabled.StatusMessage != tc.wantStatus {
 				t.Fatalf("terminal credential disabled=%v status=%q msg=%q, want durable %s", disabled.Disabled, disabled.Status, disabled.StatusMessage, tc.wantStatus)
@@ -670,30 +682,46 @@ func TestAntigravityRiskValidationRequiredDoesNotQuarantineNetwork(t *testing.T)
 	credOneToken = creds[0].token
 
 	// First request hits creds[0], which receives 403 VALIDATION_REQUIRED.
+	// Strike 1 cools creds[0] without disabling it and without quarantining the network.
 	_ = riskExecute(manager, riskGeminiModel)
 	if got := upstream.count(creds[0].token); got != 1 {
 		t.Fatalf("challenged credential attempts = %d, want 1", got)
 	}
-	challenged, _ := manager.GetByID(creds[0].id)
-	if !challenged.Disabled || challenged.Status != cliproxyauth.StatusDisabled || challenged.StatusMessage != "validation_required" {
-		t.Fatalf("challenged credential disabled=%v status=%q msg=%q, want disabled validation_required", challenged.Disabled, challenged.Status, challenged.StatusMessage)
-	}
-	if got, _ := challenged.Metadata["validation_url_text"].(string); got != "Verify your account" {
-		t.Fatalf("validation_url_text = %q, want %q", got, "Verify your account")
+	first, _ := manager.GetByID(creds[0].id)
+	if first.Disabled || first.Status != cliproxyauth.StatusError || first.StatusMessage != "validation_required" || !first.Unavailable || first.NextRetryAfter.IsZero() {
+		t.Fatalf("strike 1 challenged credential disabled=%v status=%q msg=%q unavail=%v next=%v, want cooled validation_required",
+			first.Disabled, first.Status, first.StatusMessage, first.Unavailable, first.NextRetryAfter)
 	}
 	sibling, _ := manager.GetByID(creds[1].id)
 	if sibling.Disabled || sibling.Status == cliproxyauth.StatusDisabled {
 		t.Fatalf("sibling unexpectedly disabled: %+v", sibling)
 	}
 	if snap := riskguard.DefaultBreaker().Snapshot(); len(snap) != 0 {
-		t.Fatalf("VALIDATION_REQUIRED tripped network quarantine: %+v, want none", snap)
+		t.Fatalf("VALIDATION_REQUIRED strike 1 tripped network quarantine: %+v, want none", snap)
 	}
-	// Subsequent request immediately routes to the healthy sibling without any quarantine refusal.
+	// Subsequent request while creds[0] is cooling immediately routes to the healthy sibling.
 	if errRun := riskExecute(manager, riskGeminiModel); errRun != nil {
 		t.Fatalf("follow-up request on healthy sibling failed: %v", errRun)
 	}
 	if got := upstream.count(creds[1].token); got != 1 {
 		t.Fatalf("healthy sibling attempts = %d, want 1", got)
+	}
+
+	// After the first-strike cooldown expires, a second VALIDATION_REQUIRED durably disables creds[0].
+	manager.ExpireValidationRequiredCooldownForTest(creds[0].id)
+	_ = riskExecute(manager, riskGeminiModel)
+	if got := upstream.count(creds[0].token); got != 2 {
+		t.Fatalf("challenged credential attempts after strike 2 = %d, want 2", got)
+	}
+	challenged, _ := manager.GetByID(creds[0].id)
+	if !challenged.Disabled || challenged.Status != cliproxyauth.StatusDisabled || challenged.StatusMessage != "validation_required" {
+		t.Fatalf("strike 2 challenged credential disabled=%v status=%q msg=%q, want disabled validation_required", challenged.Disabled, challenged.Status, challenged.StatusMessage)
+	}
+	if got, _ := challenged.Metadata["validation_url_text"].(string); got != "Verify your account" {
+		t.Fatalf("validation_url_text = %q, want %q", got, "Verify your account")
+	}
+	if snap := riskguard.DefaultBreaker().Snapshot(); len(snap) != 0 {
+		t.Fatalf("VALIDATION_REQUIRED strike 2 tripped network quarantine: %+v, want none", snap)
 	}
 }
 

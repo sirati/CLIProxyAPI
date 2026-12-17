@@ -177,6 +177,8 @@ type Auth struct {
 	nonAuthCredentialRebindUntil time.Time `json:"-"`
 	nonQuotaCooldownUntil        time.Time `json:"-"`
 	forceCooldownSeeded          bool      `json:"-"`
+	validationStrikeCount        int       `json:"-"`
+	validationCooldownUntil      time.Time `json:"-"`
 
 	recentRequests recentRequestRing `json:"-"`
 	indexAssigned  bool              `json:"-"`
