@@ -743,8 +743,26 @@ func TestAntigravityRelayKeepsASuspendedSessionOnItsAccount(t *testing.T) {
 			if resp.StatusCode != http.StatusForbidden || body != tc.body {
 				t.Fatalf("suspension answer: %d %s, want Google's 403 unchanged", resp.StatusCode, body)
 			}
-			if got := upstream.tokens(); strings.Join(got, ",") != "token-1,token-1" {
-				t.Fatalf("upstream tokens = %v, want the call to stay on the suspended account", got)
+			wantTokens := "token-1,token-1"
+			if tc.reason == "VALIDATION_REQUIRED" {
+				// First VALIDATION_REQUIRED cools ag-1 for 5m +/- 120s instead of disabling it.
+				first := rt.credential(t, "ag-1")
+				if first.Disabled || first.StatusMessage != tc.status || !first.Unavailable || first.NextRetryAfter.IsZero() {
+					t.Fatalf("ag-1 after strike 1 %s: disabled=%v status=%q unavail=%v next=%v, want cooled", tc.reason, first.Disabled, first.StatusMessage, first.Unavailable, first.NextRetryAfter)
+				}
+				if sibling := rt.credential(t, "ag-2"); sibling.Disabled || cooled(sibling, relayModel) {
+					t.Fatalf("ag-2 was touched on strike 1: %+v", sibling)
+				}
+				// Expire the strike-1 cooldown and trigger the second attempt: now durably disabled.
+				rt.manager.ExpireValidationRequiredCooldownForTest("ag-1")
+				resp, body = rt.agy(t, relayRequest{path: "/agy/one/v1internal:generateContent", body: `{"model":"` + relayModel + `"}`})
+				if resp.StatusCode != http.StatusForbidden || body != tc.body {
+					t.Fatalf("strike 2 suspension answer: %d %s, want Google's 403 unchanged", resp.StatusCode, body)
+				}
+				wantTokens = "token-1,token-1,token-1"
+			}
+			if got := upstream.tokens(); strings.Join(got, ",") != wantTokens {
+				t.Fatalf("upstream tokens = %v, want %s", got, wantTokens)
 			}
 			suspended := rt.credential(t, "ag-1")
 			if !suspended.Disabled || suspended.StatusMessage != tc.status || !auth.HasTerminalAccountSuspension(suspended) {
@@ -774,7 +792,11 @@ func TestAntigravityRelayKeepsASuspendedSessionOnItsAccount(t *testing.T) {
 					t.Fatalf("%s after the suspension: %d %s", call.path, resp.StatusCode, body)
 				}
 			}
-			if got := upstream.tokens(); len(got) != 2 {
+			wantCount := 2
+			if tc.reason == "VALIDATION_REQUIRED" {
+				wantCount = 3
+			}
+			if got := upstream.tokens(); len(got) != wantCount {
 				t.Fatalf("upstream tokens = %v, want no call for the suspended session", got)
 			}
 			raw := rt.management(t, "/v8/management/antigravity/relay/sessions")
@@ -820,6 +842,19 @@ func TestAntigravityRelayHandlesASuspensionInsideA200Answer(t *testing.T) {
 			if resp.StatusCode != http.StatusOK || body != tc.answer {
 				t.Fatalf("answer: %d %q, want Google's 200 unchanged", resp.StatusCode, body)
 			}
+			wantCalls := 1
+			if tc.reason == "VALIDATION_REQUIRED" {
+				waitForRelay(t, "strike 1 validation_required to cool ag-1", func() bool {
+					cred := rt.credential(t, "ag-1")
+					return cred != nil && !cred.Disabled && cred.Unavailable && cred.StatusMessage == "validation_required"
+				})
+				rt.manager.ExpireValidationRequiredCooldownForTest("ag-1")
+				resp, body = rt.agy(t, relayRequest{path: tc.path, body: `{"model":"` + relayModel + `","request":{}}`})
+				if resp.StatusCode != http.StatusOK || body != tc.answer {
+					t.Fatalf("strike 2 answer: %d %q, want Google's 200 unchanged", resp.StatusCode, body)
+				}
+				wantCalls = 2
+			}
 			waitForRelay(t, "the suspension to disable ag-1", func() bool {
 				return auth.HasTerminalAccountSuspension(rt.credential(t, "ag-1"))
 			})
@@ -830,8 +865,8 @@ func TestAntigravityRelayHandlesASuspensionInsideA200Answer(t *testing.T) {
 			if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, tc.reason) || !strings.Contains(body, tc.link) {
 				t.Fatalf("call after the suspension: %d %s", resp.StatusCode, body)
 			}
-			if got := upstream.tokens(); len(got) != 1 {
-				t.Fatalf("upstream tokens = %v, want only the first call", got)
+			if got := upstream.tokens(); len(got) != wantCalls {
+				t.Fatalf("upstream tokens = %v, want %d call(s)", got, wantCalls)
 			}
 		})
 	}

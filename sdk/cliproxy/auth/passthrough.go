@@ -518,10 +518,11 @@ func (s *SessionAffinitySelector) passthroughBoundAuth(providers []string, opts 
 }
 
 // keepsPassthroughBinding reports whether a failed passthrough result leaves
-// its session bound to the credential: a terminal account error does, so the
-// session's next calls are refused instead of moving to another account.
+// its session bound to the credential: a terminal account suspension does, so
+// the session's next calls are refused instead of moving to another account.
+// A first-strike VALIDATION_REQUIRED cooldown does not tombstone the session.
 func keepsPassthroughBinding(res Result) bool {
-	return res.Options.Passthrough != nil && !res.Success && isTerminalAccountResultError(res.Error)
+	return res.Options.Passthrough != nil && !res.Success && (isTOSViolationResultError(res.Error) || res.terminalSuspension)
 }
 
 const antigravityRelayProvider = "antigravity"
