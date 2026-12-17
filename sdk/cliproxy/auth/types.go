@@ -199,6 +199,8 @@ type Auth struct {
 	nonTransientNotFoundUntil    time.Time `json:"-"`
 	nonTransientNotFoundError    *Error    `json:"-"`
 	forceCooldownSeeded          bool      `json:"-"`
+	validationStrikeCount        int       `json:"-"`
+	validationCooldownUntil      time.Time `json:"-"`
 
 	recentRequests recentRequestRing `json:"-"`
 	indexAssigned  bool              `json:"-"`

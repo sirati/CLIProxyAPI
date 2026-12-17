@@ -128,6 +128,9 @@ type Result struct {
 	// startedAt records when the upstream attempt started so Windows Modern
 	// Standby readiness only counts remote requests initiated after standby entry.
 	startedAt time.Time
+	// terminalSuspension reports that applying this result left the credential
+	// durably suspended (TOS_VIOLATION or repeat VALIDATION_REQUIRED).
+	terminalSuspension bool
 	// AccessToken captures the active access token under which the request was executed.
 	AccessToken string
 	// RefreshToken captures the refresh credential associated with the request,

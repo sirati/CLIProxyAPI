@@ -165,7 +165,7 @@ func (e *AntigravityExecutor) applyAntigravityRiskGuards(ctx context.Context, au
 		riskguard.DefaultBreaker().RecordTerminal(identity.networkHash, identity.credentialHash, class, settings.Breaker)
 	case class == riskguard.ClassValidationRequired:
 		err.terminalRequestID = requestID
-		log.Warnf("antigravity risk guard: account verification/sign-in required (class=%s credential=%s network=%s client=%s request=%s trace=%s); credential disabled, shared network not quarantined",
+		log.Warnf("antigravity risk guard: account verification/sign-in required (class=%s credential=%s network=%s client=%s request=%s trace=%s); credential cooled on first hit or disabled on repeat, shared network not quarantined",
 			class, identity.credentialHash, identity.networkHash, identity.clientClass, requestID, err.terminalTraceID)
 	case class == riskguard.ClassNetworkLocation:
 		log.Warnf("antigravity risk guard: upstream rejected the proxy location (credential=%s network=%s request=%s); credential not cooled, network held for %s",
