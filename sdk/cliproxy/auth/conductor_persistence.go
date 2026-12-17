@@ -329,6 +329,12 @@ func mergeRuntimeCooldownSaveDelta(target, before, after *Auth, preserveConcurre
 	if after.forceCooldownSeeded != before.forceCooldownSeeded && (!preserveConcurrent || target.forceCooldownSeeded == before.forceCooldownSeeded) {
 		target.forceCooldownSeeded = after.forceCooldownSeeded
 	}
+	if after.validationStrikeCount != before.validationStrikeCount && (!preserveConcurrent || target.validationStrikeCount == before.validationStrikeCount) {
+		target.validationStrikeCount = after.validationStrikeCount
+	}
+	if !after.validationCooldownUntil.Equal(before.validationCooldownUntil) && (!preserveConcurrent || target.validationCooldownUntil.Equal(before.validationCooldownUntil)) {
+		target.validationCooldownUntil = after.validationCooldownUntil
+	}
 	if after.cooldownRecordedSeq != before.cooldownRecordedSeq && (!preserveConcurrent || target.cooldownRecordedSeq == before.cooldownRecordedSeq) {
 		target.cooldownRecordedSeq = after.cooldownRecordedSeq
 	}

@@ -114,6 +114,9 @@ type Result struct {
 	// success reconciliation) without counting a second upstream execution or
 	// emitting a duplicate OnResult hook.
 	stateOnly bool
+	// terminalSuspension reports that applying this result left the credential
+	// durably suspended (TOS_VIOLATION or repeat VALIDATION_REQUIRED).
+	terminalSuspension bool
 	// AccessToken captures the active access token under which the request was executed.
 	AccessToken string
 	// RefreshToken captures the refresh credential associated with the request,

@@ -2,10 +2,12 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -2442,6 +2444,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		m.hook.OnResult(ctx, result)
 	}
 	m.publishErrorEvent(result, authSnapshot)
+	if authSnapshot != nil && hasTerminalAccountSuspension(authSnapshot) {
+		result.terminalSuspension = true
+	}
 	m.updateSessionAffinity(result)
 	return appliedVerification
 }
@@ -2548,6 +2553,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 			auth.nonAuthCredentialRetryAfter = time.Time{}
 			auth.nonAuthCredentialLastError = nil
 			auth.nonAuthCredentialRebindUntil = time.Time{}
+			clearValidationStrikeState(auth)
 			updateAggregatedAvailability(auth, now)
 			if !auth.Disabled && auth.Status != StatusDisabled && (!hasModelError(auth, now) || recoveredModelSummary(auth, now)) && !effectiveAuthForceUntil(auth).After(now) {
 				auth.LastError = nil
@@ -2623,6 +2629,14 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				}
 
 				statusCode := statusCodeFromResult(result.Error)
+				validationRequired := isValidationRequiredResultError(result.Error)
+				validationDisable := false
+				var validationCooldownUntil time.Time
+				if validationRequired {
+					result.CredentialScope = true
+					validationDisable, validationCooldownUntil = evaluateValidationRequiredStrike(auth, now)
+				}
+				terminalDisable := isTOSViolationResultError(result.Error) || validationDisable
 				if isModelSupportResultError(result.Error) {
 					if disableCooling {
 						state.NextRetryAfter = time.Time{}
@@ -2674,14 +2688,23 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					}
 					state.NextRetryAfter = next
 					state.Unavailable = !next.IsZero()
-				} else if isTerminalAccountResultError(result.Error) {
-					// Terminal account state (TOS suspension or validation
+				} else if terminalDisable {
+					// Terminal account state (TOS suspension or repeat validation
 					// challenge): keep the model state blocked without a retry
 					// deadline; the auth-level terminal state is finalized below.
 					state.NextRetryAfter = time.Time{}
 					state.Unavailable = true
 					state.Status = StatusDisabled
 					state.StatusMessage = terminalAccountStatusMessage(result.Error)
+				} else if validationRequired {
+					// First VALIDATION_REQUIRED hit (or concurrent burst during its
+					// active cooldown): cool the credential for 5m +/- 120s instead
+					// of immediately disabling it.
+					state.NextRetryAfter = validationCooldownUntil
+					state.Unavailable = true
+					state.Status = StatusError
+					state.StatusMessage = "validation_required"
+					ownModelNonQuotaDeadline = validationCooldownUntil
 				} else {
 					switch statusCode {
 					case 401, 402, 403:
@@ -2873,7 +2896,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					}
 				}
 
-				if disableCooling && !isTerminalAccountResultError(result.Error) && state.NextRetryAfter.IsZero() && state.Quota.NextRecoverAt.IsZero() {
+				if disableCooling && !terminalDisable && !validationRequired && state.NextRetryAfter.IsZero() && state.Quota.NextRecoverAt.IsZero() {
 					state.Unavailable = false
 					state.Quota.Exceeded = false
 				}
@@ -3021,7 +3044,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						}
 					}
 				}
-				if result.CredentialScope && !disableCooling && !appliedCredQuotaWrap && !isTerminalAccountResultError(result.Error) && !wasTerminalUnauthorized && ownModelNonQuotaDeadline.After(now) {
+				if result.CredentialScope && (!disableCooling || validationRequired) && !appliedCredQuotaWrap && !terminalDisable && !wasTerminalUnauthorized && ownModelNonQuotaDeadline.After(now) {
 					if ownModelNonQuotaDeadline.After(auth.credentialRetryAfter) {
 						auth.credentialRetryAfter = ownModelNonQuotaDeadline
 					}
@@ -3051,13 +3074,23 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					}
 					auth.cooldownRecordedSeq = cooldownSeq
 				}
-				if isTerminalAccountResultError(result.Error) {
+				if terminalDisable {
 					auth.StatusMessage = terminalAccountStatusMessage(result.Error)
 					auth.Status = StatusDisabled
 					auth.Disabled = true
 					auth.Unavailable = true
 					auth.NextRetryAfter = time.Time{}
+					clearValidationStrikeState(auth)
 					persistTOSViolationMetadata(auth, result.Error)
+				} else if validationRequired {
+					if auth.validationStrikeCount == 0 {
+						auth.validationStrikeCount = 1
+					}
+					auth.validationCooldownUntil = validationCooldownUntil
+					auth.Status = StatusError
+					if !wasTerminalUnauthorized {
+						auth.StatusMessage = "validation_required"
+					}
 				} else {
 					auth.Status = StatusError
 				}
@@ -3073,6 +3106,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				// terminal until explicitly re-enabled; a late auth-level failure
 				// must not overwrite its disabled state or arm a new cooldown.
 			} else if !wasTerminalUnauthorized {
+				if isValidationRequiredResultError(result.Error) {
+					result.CredentialScope = true
+				}
 				prevAuthCredActive := auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)
 				prevAuthCredRecoverAt := auth.Quota.NextRecoverAt
 				prevAuthCredSignals := maps.Clone(auth.Quota.cooldownSignals)
@@ -3145,7 +3181,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						}
 					}
 				} else {
-					if result.CredentialScope && !disableCooling && !shouldSkipCredentialCooldown(result.Error) && !ownAuthRetryDeadline.IsZero() && ownAuthRetryDeadline.After(now) {
+					if result.CredentialScope && (!disableCooling || isValidationRequiredResultError(result.Error)) && !shouldSkipCredentialCooldown(result.Error) && !ownAuthRetryDeadline.IsZero() && ownAuthRetryDeadline.After(now) {
 						if ownAuthRetryDeadline.After(auth.credentialRetryAfter) {
 							auth.credentialRetryAfter = ownAuthRetryDeadline
 						}
@@ -3165,7 +3201,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 							}
 						}
 					}
-					if isolatedModelAgg && !isCloudflareChallengeResultError(result.Error) && !isTerminalAccountResultError(result.Error) {
+					if isolatedModelAgg && !isCloudflareChallengeResultError(result.Error) && !(auth.Disabled || auth.Status == StatusDisabled) {
 						savedModelAggQuota.Signals = mergeQuotaObservation(auth.Quota, savedModelAggQuota).Signals
 						applyCooldownFields(&auth.Quota, savedModelAggQuota)
 						updateAggregatedAvailability(auth, now)
@@ -3976,6 +4012,7 @@ func clearAuthStateOnSuccess(auth *Auth, now time.Time) {
 	auth.nonAuthCredentialLastError = nil
 	auth.nonAuthCredentialRebindUntil = time.Time{}
 	auth.nonQuotaCooldownUntil = time.Time{}
+	clearValidationStrikeState(auth)
 	auth.UpdatedAt = now
 }
 
@@ -5277,18 +5314,128 @@ func hasAntigravityTOSViolation(auth *Auth) bool {
 	return false
 }
 
+const (
+	validationRequiredCooldownBase   = 5 * time.Minute
+	validationRequiredCooldownJitter = 120 * time.Second
+)
+
+// validationRequiredCooldownFunc returns the first-strike cooldown for a 403
+// VALIDATION_REQUIRED response: 5 minutes +/- 120 seconds at millisecond
+// precision ([180_000 ms, 420_000 ms]). Overridden in unit tests for
+// deterministic timing.
+var validationRequiredCooldownFunc = defaultValidationRequiredCooldown
+
+func defaultValidationRequiredCooldown() time.Duration {
+	const spanMs = int64(2*validationRequiredCooldownJitter/time.Millisecond) + 1
+	offsetMs := int64(0)
+	if n, errRand := rand.Int(rand.Reader, big.NewInt(spanMs)); errRand == nil {
+		offsetMs = n.Int64() - int64(validationRequiredCooldownJitter/time.Millisecond)
+	}
+	return validationRequiredCooldownBase + time.Duration(offsetMs)*time.Millisecond
+}
+
+func validationRequiredCooldown() time.Duration {
+	if validationRequiredCooldownFunc == nil {
+		return defaultValidationRequiredCooldown()
+	}
+	return validationRequiredCooldownFunc()
+}
+
+// SetValidationRequiredCooldownForTest overrides the first-strike
+// VALIDATION_REQUIRED cooldown duration in tests and returns a restore func.
+func SetValidationRequiredCooldownForTest(fn func() time.Duration) func() {
+	prev := validationRequiredCooldownFunc
+	if fn == nil {
+		validationRequiredCooldownFunc = defaultValidationRequiredCooldown
+	} else {
+		validationRequiredCooldownFunc = fn
+	}
+	return func() { validationRequiredCooldownFunc = prev }
+}
+
+// ExpireValidationRequiredCooldownForTest expires an active first-strike
+// VALIDATION_REQUIRED cooldown on authID without wall-clock sleeping so tests
+// can deterministically verify post-cooldown recovery or second-strike disable.
+func (m *Manager) ExpireValidationRequiredCooldownForTest(authID string) {
+	if m == nil || strings.TrimSpace(authID) == "" {
+		return
+	}
+	past := time.Now().Add(-time.Second)
+	m.mu.Lock()
+	auth := m.auths[authID]
+	if auth == nil {
+		m.mu.Unlock()
+		return
+	}
+	auth.validationCooldownUntil = past
+	auth.NextRetryAfter = time.Time{}
+	auth.Unavailable = false
+	auth.credentialRetryAfter = time.Time{}
+	auth.nonAuthCredentialRetryAfter = time.Time{}
+	auth.nonAuthCredentialLastError = nil
+	auth.nonAuthCredentialRebindUntil = time.Time{}
+	auth.nonQuotaCooldownUntil = time.Time{}
+	for _, state := range auth.ModelStates {
+		if state != nil && state.StatusMessage == "validation_required" {
+			state.NextRetryAfter = time.Time{}
+			state.Unavailable = false
+			state.nonQuotaCooldownUntil = time.Time{}
+			state.nonCapacityCooldownUntil = time.Time{}
+			state.nonAuthNonQuotaCooldownUntil = time.Time{}
+			state.nonAuthNonCapacityCooldownUntil = time.Time{}
+		}
+	}
+	auth.Generation++
+	snapshot := auth.Clone()
+	m.mu.Unlock()
+	if m.scheduler != nil && snapshot != nil {
+		m.scheduler.upsertAuthResult(snapshot, nil, true)
+	}
+	if snapshot != nil {
+		m.applyAuthRegistryProjections(snapshot, time.Now())
+	}
+}
+
+func isValidationRequiredResultError(err *Error) bool {
+	return err != nil && statusCodeFromResult(err) == http.StatusForbidden &&
+		strings.EqualFold(strings.TrimSpace(err.Code), "validation_required")
+}
+
+// evaluateValidationRequiredStrike determines whether a 403 validation_required
+// failure should cool the credential (first strike or concurrent burst during the
+// active first-strike cooldown) or escalate to durable disablement (second
+// failure after the first-strike cooldown has elapsed).
+func evaluateValidationRequiredStrike(auth *Auth, now time.Time) (disable bool, cooldownUntil time.Time) {
+	if auth == nil {
+		return true, time.Time{}
+	}
+	if auth.validationStrikeCount > 0 {
+		if auth.validationCooldownUntil.After(now) {
+			return false, auth.validationCooldownUntil
+		}
+		return true, time.Time{}
+	}
+	return false, now.Add(validationRequiredCooldown())
+}
+
+func clearValidationStrikeState(auth *Auth) {
+	if auth == nil {
+		return
+	}
+	auth.validationStrikeCount = 0
+	auth.validationCooldownUntil = time.Time{}
+}
+
 // isTerminalAccountResultError reports a terminal account state that must
 // durably disable the credential: a TOS_VIOLATION suspension or an executor-
 // classified VALIDATION_REQUIRED challenge (error code validation_required).
-// Neither clears by waiting, refreshing or probing; only an operator re-enable
-// (after an appeal or account validation) restores the credential. Both must
-// arrive as HTTP 403, like isTOSViolationResultError requires.
+// TOS_VIOLATION disables immediately; VALIDATION_REQUIRED cools for 5m +/- 120s
+// on the first hit and durably disables on a repeat hit after cooldown expiry.
 func isTerminalAccountResultError(err *Error) bool {
 	if isTOSViolationResultError(err) {
 		return true
 	}
-	return err != nil && statusCodeFromResult(err) == http.StatusForbidden &&
-		strings.EqualFold(strings.TrimSpace(err.Code), "validation_required")
+	return isValidationRequiredResultError(err)
 }
 
 // shouldSkipAntigravityTOSRefresh reports whether background OAuth refresh
@@ -5344,6 +5491,26 @@ const TerminalReasonMetadataKey = "terminal_reason"
 // terminalAtMetadataKey records when the terminal account error disabled the credential.
 const terminalAtMetadataKey = "terminal_at"
 
+const (
+	validationURLMetadataKey       = "validation_url"
+	validationURLTextMetadataKey   = "validation_url_text"
+	terminalErrorDomainMetadataKey = "terminal_error_domain"
+	terminalTraceIDMetadataKey     = "terminal_trace_id"
+	terminalRequestIDMetadataKey   = "terminal_request_id"
+	terminalMessageMetadataKey     = "terminal_message"
+)
+
+var terminalAccountMetadataKeys = []string{
+	TerminalReasonMetadataKey,
+	terminalAtMetadataKey,
+	terminalMessageMetadataKey,
+	validationURLMetadataKey,
+	validationURLTextMetadataKey,
+	terminalErrorDomainMetadataKey,
+	terminalTraceIDMetadataKey,
+	terminalRequestIDMetadataKey,
+}
+
 // persistTOSViolationMetadata persists the terminal account state on the
 // credential record so process restarts preserve it even when Google omits
 // appeal_url metadata: disabled_reason=TOS_VIOLATION for a TOS suspension,
@@ -5397,15 +5564,20 @@ func HasTerminalAccountSuspension(auth *Auth) bool {
 	return hasTerminalAccountSuspension(auth)
 }
 
-// ClearTerminalAccountState removes the terminal reason markers when an
-// operator re-enables a credential, so a later manual disable does not count
-// as a terminal suspension. Appeal and validation links stay for reference.
+// ClearTerminalAccountState removes all terminal account markers, validation
+// links, trace metadata, and strike state when an operator re-enables a
+// credential so stale verification details never linger on an active account.
 func ClearTerminalAccountState(auth *Auth) {
-	if auth == nil || auth.Metadata == nil {
+	if auth == nil {
 		return
 	}
-	delete(auth.Metadata, TerminalReasonMetadataKey)
-	delete(auth.Metadata, terminalAtMetadataKey)
+	clearValidationStrikeState(auth)
+	if auth.Metadata == nil {
+		return
+	}
+	for _, key := range terminalAccountMetadataKeys {
+		delete(auth.Metadata, key)
+	}
 }
 
 // skipBackgroundRefreshForTerminalSuspension reports whether background OAuth
@@ -5429,7 +5601,7 @@ func clearTOSViolationMetadata(auth *Auth) bool {
 		delete(auth.Metadata, antigravityTOSDisabledReasonKey)
 		changed = true
 	}
-	for _, key := range []string{antigravityTOSViolationMetaKey, antigravityTOSAppealURLMetaKey, antigravityTOSAppealTextMetaKey, TerminalReasonMetadataKey, terminalAtMetadataKey} {
+	for _, key := range append([]string{antigravityTOSViolationMetaKey, antigravityTOSAppealURLMetaKey, antigravityTOSAppealTextMetaKey}, terminalAccountMetadataKeys...) {
 		if _, exists := auth.Metadata[key]; exists {
 			delete(auth.Metadata, key)
 			changed = true
@@ -5869,11 +6041,18 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 	var ownAuthForceDeadline time.Time
 	var ownAuthNonQuotaDeadline time.Time
 	isForceAuth := isForceCooldownError(resultErr)
-	if !isTerminalAccountResultError(resultErr) && shouldSkipCredentialCooldown(resultErr) {
+	validationRequired := isValidationRequiredResultError(resultErr)
+	validationDisable := false
+	var validationCooldownUntil time.Time
+	if validationRequired {
+		validationDisable, validationCooldownUntil = evaluateValidationRequiredStrike(auth, now)
+	}
+	terminalDisable := isTOSViolationResultError(resultErr) || validationDisable
+	if !terminalDisable && !validationRequired && shouldSkipCredentialCooldown(resultErr) {
 		return time.Time{}, time.Time{}
 	}
 	defer func() {
-		if disableCooling && !isTerminalAccountResultError(resultErr) && auth.NextRetryAfter.IsZero() && auth.Quota.NextRecoverAt.IsZero() {
+		if disableCooling && !terminalDisable && !validationRequired && auth.NextRetryAfter.IsZero() && auth.Quota.NextRecoverAt.IsZero() {
 			auth.Unavailable = false
 			auth.Quota.Exceeded = false
 		}
@@ -5888,20 +6067,31 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 		}
 	}
 	statusCode := statusCodeFromResult(resultErr)
-	if isTerminalAccountResultError(resultErr) {
-		// Terminal credential suspension (TOS_VIOLATION or VALIDATION_REQUIRED):
+	if terminalDisable {
+		// Terminal credential suspension (TOS_VIOLATION or repeat VALIDATION_REQUIRED):
 		// deactivate so the credential is excluded from selection/rotation.
 		// Background OAuth refresh stops too unless
 		// antigravity.risk-guards.refresh-suspended-credentials keeps it
-		// (issues #7715, #7668). The appeal detail travels on the result
-		// error's Metadata and is persisted onto the credential record below.
+		// (issues #7715, #7668). The appeal or validation detail travels on the
+		// result error's Metadata and is persisted onto the credential record below.
 		auth.StatusMessage = terminalAccountStatusMessage(resultErr)
 		auth.Status = StatusDisabled
 		auth.Disabled = true
 		auth.Unavailable = true
 		auth.NextRetryAfter = time.Time{}
 		auth.LastError = cloneError(resultErr)
+		clearValidationStrikeState(auth)
 		persistTOSViolationMetadata(auth, resultErr)
+	} else if validationRequired {
+		if auth.validationStrikeCount == 0 {
+			auth.validationStrikeCount = 1
+		}
+		auth.validationCooldownUntil = validationCooldownUntil
+		auth.StatusMessage = "validation_required"
+		auth.Status = StatusError
+		auth.Unavailable = true
+		auth.NextRetryAfter = validationCooldownUntil
+		ownAuthNonQuotaDeadline = validationCooldownUntil
 	} else if isTransientRateLimitResultError(resultErr) && statusCode == http.StatusTooManyRequests {
 		// Without a model key the transient capacity rejection degrades to an
 		// auth-level transient cooldown (issue 7017), never quota exhaustion.

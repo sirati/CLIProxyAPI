@@ -166,6 +166,7 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 		if baseDisabled && !hasNewConcurrentError && !hasActiveCredentialQuota && !hasActiveCooldown {
 			clearTOSViolationMetadata(merged)
 			clearClaudeAccountOnHoldMetadata(merged)
+			clearValidationStrikeState(merged)
 		}
 
 		if hasNewConcurrentError {
@@ -280,7 +281,19 @@ func preserveTOSViolationMetadata(current, target *Auth) {
 			target.Metadata[antigravityTOSDisabledReasonKey] = cloneMetadataValue(val)
 		}
 	}
-	for _, key := range []string{antigravityTOSViolationMetaKey, antigravityTOSAppealURLMetaKey, antigravityTOSAppealTextMetaKey} {
+	for _, key := range []string{
+		antigravityTOSViolationMetaKey,
+		antigravityTOSAppealURLMetaKey,
+		antigravityTOSAppealTextMetaKey,
+		TerminalReasonMetadataKey,
+		terminalAtMetadataKey,
+		terminalMessageMetadataKey,
+		validationURLMetadataKey,
+		validationURLTextMetadataKey,
+		terminalErrorDomainMetadataKey,
+		terminalTraceIDMetadataKey,
+		terminalRequestIDMetadataKey,
+	} {
 		if val, exists := current.Metadata[key]; exists {
 			target.Metadata[key] = cloneMetadataValue(val)
 		}
