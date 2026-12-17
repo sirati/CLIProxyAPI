@@ -2,8 +2,10 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -519,6 +521,161 @@ func TestWeeklyStarterJitterAppliedAndCancellable(t *testing.T) {
 		}
 		if jitterCalls.Load() != 0 {
 			t.Fatalf("expected usage poll not to call starterJitter, got %d", jitterCalls.Load())
+		}
+	})
+}
+
+func TestWeeklyAGY3PStalePastResetTimeStillTriggers(t *testing.T) {
+	if err := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "state.db")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := kvstore.ShutdownLocal(); err != nil {
+			t.Error(err)
+		}
+	})
+	cfg := &config.Config{}
+	cfg.Antigravity.Relay.Enabled = true
+	cfg.Routing.Agy3PWeeklyStarter = "claude-sonnet-5-5-low"
+
+	a := &Auth{ID: "weekly-agy-3p-past-reset", Provider: "antigravity", Metadata: map[string]any{"email": "pastreset@example.com"}}
+	m, _, g := newUsageGuardManager(t, "antigravity", "claude-sonnet-5-5-low", a)
+	m.SetConfig(cfg)
+	g.ctx = t.Context()
+	g.starterJitter = func() time.Duration { return 0 }
+	m.usageGuard = g
+
+	calls := make(chan string, 2)
+	m.SetWeeklyHarness(func(_ context.Context, authObj *Auth, model string) error {
+		calls <- authObj.ID + "/" + model
+		return nil
+	})
+	antigravityrelay.ResetQuotaForTest()
+	t.Cleanup(antigravityrelay.ResetQuotaForTest)
+	antigravityrelay.SetSummaryCallback(m.ObserveGeminiSummary)
+
+	pastReset := time.Now().Add(-5 * time.Minute).UTC().Format(time.RFC3339)
+	// First poll sees exhausted 3p-weekly with its reset time; second poll sees
+	// remainingFraction=1 while Google still echoes the now-elapsed resetTime.
+	antigravityrelay.CaptureQuota(a.ID, antigravityrelay.MethodRetrieveUserQuotaSummary,
+		[]byte(`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0,"resetTime":"`+pastReset+`"}]}]}`))
+	antigravityrelay.CaptureQuota(a.ID, antigravityrelay.MethodRetrieveUserQuotaSummary,
+		[]byte(`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":1,"resetTime":"`+pastReset+`"}]}]}`))
+
+	select {
+	case got := <-calls:
+		if got != "weekly-agy-3p-past-reset/claude-sonnet-5-5-low" {
+			t.Fatalf("starter call = %q, want weekly-agy-3p-past-reset/claude-sonnet-5-5-low", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("stale past resetTime at 0% used prevented 3p-weekly starter from running")
+	}
+}
+
+func TestWeeklyStarterRollbackOnFailureAndJitterCancel(t *testing.T) {
+	if err := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "state.db")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := kvstore.ShutdownLocal(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	t.Run("retries on next poll after transient CLI failure", func(t *testing.T) {
+		ctx := t.Context()
+		a := &Auth{ID: "weekly-retry-fail", Provider: "antigravity", Metadata: map[string]any{"email": "retryfail@example.com"}}
+		m, _, g := newUsageGuardManager(t, "antigravity", "claude-sonnet-5-5-low", a)
+		a, _ = m.GetByID(a.ID)
+		cfg := &config.Config{}
+		cfg.Antigravity.Relay.Enabled = true
+		cfg.Routing.Agy3PWeeklyStarter = "claude-sonnet-5-5-low"
+		m.SetConfig(cfg)
+		g.starterJitter = func() time.Duration { return 0 }
+
+		var attempts atomic.Int32
+		done := make(chan int32, 2)
+		m.SetWeeklyHarness(func(_ context.Context, _ *Auth, _ string) error {
+			n := attempts.Add(1)
+			done <- n
+			if n == 1 {
+				return errors.New("transient CLI failure")
+			}
+			return nil
+		})
+
+		m.observeWeekChannel(ctx, g, a, agy3PWeeklyChannel, weeklyReading{Used: 100})
+		m.observeWeekChannel(ctx, g, a, agy3PWeeklyChannel, weeklyReading{Used: 0})
+		if got := <-done; got != 1 {
+			t.Fatalf("first attempt = %d, want 1", got)
+		}
+		// Wait until the failed goroutine rolls back KV and releases its job slot.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, busy := g.jobs.Load(a.ID + "/claude-sonnet-5-5-low"); !busy {
+				break
+			}
+			runtime.Gosched()
+		}
+		// Next quota observation still sees Used=0 and retries the starter.
+		m.observeWeekChannel(ctx, g, a, agy3PWeeklyChannel, weeklyReading{Used: 0})
+		select {
+		case got := <-done:
+			if got != 2 {
+				t.Fatalf("second attempt = %d, want 2", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("weekly starter did not retry after KV rollback on CLI failure")
+		}
+	})
+
+	t.Run("routine OAuth refresh during jitter does not abort starter", func(t *testing.T) {
+		ctx := t.Context()
+		a := &Auth{ID: "weekly-oauth-refresh", Provider: "antigravity", Metadata: map[string]any{"email": "oauthrefresh@example.com"}}
+		m, _, g := newUsageGuardManager(t, "antigravity", "claude-sonnet-5-5-low", a)
+		a, _ = m.GetByID(a.ID)
+		cfg := &config.Config{}
+		cfg.Antigravity.Relay.Enabled = true
+		cfg.Routing.Agy3PWeeklyStarter = "claude-sonnet-5-5-low"
+		m.SetConfig(cfg)
+
+		waitEntered := make(chan struct{})
+		releaseWait := make(chan struct{})
+		g.starterJitter = func() time.Duration { return 15_000 * time.Millisecond }
+		g.starterWait = func(waitCtx context.Context, _ time.Duration) bool {
+			close(waitEntered)
+			select {
+			case <-waitCtx.Done():
+				return false
+			case <-releaseWait:
+				return true
+			}
+		}
+
+		gotVersion := make(chan uint64, 1)
+		m.SetWeeklyHarness(func(_ context.Context, authObj *Auth, _ string) error {
+			gotVersion <- authObj.CredentialVersion
+			return nil
+		})
+
+		m.observeWeekChannel(ctx, g, a, agy3PWeeklyChannel, weeklyReading{Used: 80})
+		m.observeWeekChannel(ctx, g, a, agy3PWeeklyChannel, weeklyReading{Used: 0})
+
+		<-waitEntered
+		// Simulate a routine 30-minute OAuth token refresh bumping CredentialVersion.
+		m.mu.Lock()
+		m.auths[a.ID].CredentialVersion++
+		wantVersion := m.auths[a.ID].CredentialVersion
+		m.mu.Unlock()
+		close(releaseWait)
+
+		select {
+		case v := <-gotVersion:
+			if v != wantVersion {
+				t.Fatalf("starter ran with CredentialVersion=%d, want refreshed %d", v, wantVersion)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("routine OAuth refresh during jitter aborted weekly starter")
 		}
 	})
 }
