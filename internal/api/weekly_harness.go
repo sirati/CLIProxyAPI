@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -137,7 +138,17 @@ func weeklyCLI(ctx context.Context, provider, model, base, key string, answered 
 		cmd := exec.CommandContext(ctx, bin, args...)
 		cmd.Dir = dir
 		cmd.Env = env
-		return cmd.Output()
+		out, errRun := cmd.Output()
+		if errRun != nil {
+			var exitErr *exec.ExitError
+			if errors.As(errRun, &exitErr) {
+				if stderr := trimWeeklyStderr(string(exitErr.Stderr)); stderr != "" {
+					return out, fmt.Errorf("%w: %s", errRun, stderr)
+				}
+			}
+			return out, errRun
+		}
+		return out, nil
 	}
 	if model == "" {
 		out, err := run("usage", "--json")
@@ -311,11 +322,55 @@ func weeklyACPModelConfigID(sessionResult ojson.Result) string {
 	return modelID
 }
 
-func runWeeklyAGYACP(ctx context.Context, bin, dir string, env []string, model string, answered *atomic.Int32) error {
+const weeklyStderrLimit = 4096
+
+type lockedTailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (b *lockedTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(p) >= weeklyStderrLimit {
+		b.buf = append(b.buf[:0], p[len(p)-weeklyStderrLimit:]...)
+		return len(p), nil
+	}
+	if overflow := len(b.buf) + len(p) - weeklyStderrLimit; overflow > 0 {
+		copy(b.buf, b.buf[overflow:])
+		b.buf = b.buf[:len(b.buf)-overflow]
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *lockedTailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return trimWeeklyStderr(string(b.buf))
+}
+
+func trimWeeklyStderr(raw string) string {
+	text := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+	if len(text) > 512 {
+		return text[len(text)-512:]
+	}
+	return text
+}
+
+func runWeeklyAGYACP(ctx context.Context, bin, dir string, env []string, model string, answered *atomic.Int32) (retErr error) {
 	cmd := exec.CommandContext(ctx, bin, "acp", "--disable-telemetry")
 	cmd.Dir = dir
 	cmd.Env = env
-	cmd.Stderr = io.Discard
+	stderrBuf := &lockedTailBuffer{}
+	cmd.Stderr = stderrBuf
+	defer func() {
+		if retErr != nil {
+			if stderr := stderrBuf.String(); stderr != "" {
+				retErr = fmt.Errorf("%w (stderr: %s)", retErr, stderr)
+			}
+		}
+	}()
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

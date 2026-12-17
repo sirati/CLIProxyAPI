@@ -59,7 +59,7 @@ func (m *Manager) agyUsageEnabled(a *Auth) bool {
 	if cfg == nil || !cfg.Antigravity.Relay.Enabled || (!cfg.Routing.AgyUsagePolling && strings.TrimSpace(cfg.Routing.GeminiWeeklyStarter) == "" && strings.TrimSpace(cfg.Routing.Agy3PWeeklyStarter) == "") {
 		return false
 	}
-	if a.Disabled || a.Status == StatusDisabled || a.AuthKind() != AuthKindOAuth || a.RequiresSignIn || hasAntigravityTOSViolation(a) || hasUnauthorizedAuthFailure(a) || isTerminalAccountResultError(a.LastError) {
+	if a.Disabled || a.Status == StatusDisabled || a.AuthKind() != AuthKindOAuth || a.RequiresSignIn || hasAntigravityTOSViolation(a) || hasUnauthorizedAuthFailure(a) || hasTerminalAccountSuspension(a) {
 		return false
 	}
 	pin := strings.TrimSpace(cfg.Antigravity.Relay.Credential)
@@ -71,12 +71,13 @@ type weeklyReading struct {
 	Reset int64
 }
 
-func antigravitySummaryWeek(s antigravityrelay.SummaryQuota, bucketID string) *weeklyReading {
+func antigravitySummaryWeek(s antigravityrelay.SummaryQuota, bucketID string, now time.Time) *weeklyReading {
 	for _, group := range s.Groups {
 		for _, b := range group.Buckets {
 			if b.BucketID != bucketID || b.Disabled || b.RemainingFraction == nil {
 				continue
 			}
+			used := 100 * (1 - *b.RemainingFraction)
 			var resetUnix int64
 			if b.ResetTime != nil {
 				reset, err := time.Parse(time.RFC3339, *b.ResetTime)
@@ -84,8 +85,14 @@ func antigravitySummaryWeek(s antigravityrelay.SummaryQuota, bucketID string) *w
 					continue
 				}
 				resetUnix = reset.Unix()
+				// A fresh full bucket may briefly echo the expired previous
+				// window's resetTime before Google clears it to null; treat an
+				// already-elapsed reset timestamp at 0% used as an unstarted window.
+				if used == 0 && resetUnix <= now.Unix() {
+					resetUnix = 0
+				}
 			}
-			return &weeklyReading{Used: 100 * (1 - *b.RemainingFraction), Reset: resetUnix}
+			return &weeklyReading{Used: used, Reset: resetUnix}
 		}
 	}
 	return nil
@@ -124,12 +131,38 @@ func (m *Manager) observeWeek(ctx context.Context, g *usageGuard, a *Auth, w wee
 	m.observeWeekChannel(ctx, g, a, "", w)
 }
 
+type weeklyClaim struct {
+	key      string
+	prevRaw  []byte
+	prevEx   bool
+	savedRaw []byte
+}
+
+// rollbackWeeklyClaim restores the prior KV reading if a claimed weekly starter
+// aborts during jitter, skips due to transient unavailability, or fails, so the
+// next quota observation retries. CAS against savedRaw guarantees a concurrent
+// real request that started the window is never overwritten.
+func rollbackWeeklyClaim(claim weeklyClaim) {
+	if claim.key == "" || len(claim.savedRaw) == 0 {
+		return
+	}
+	client, ok := kvstore.LocalKVClient()
+	if !ok {
+		return
+	}
+	rbCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := client.KVCompareAndSwap(rbCtx, claim.key, claim.savedRaw, true, claim.prevRaw, 0); err != nil {
+		log.WithError(err).Debug("weekly starter: failed to roll back claim")
+	}
+}
+
 func (m *Manager) observeWeekChannel(ctx context.Context, g *usageGuard, a *Auth, channel string, w weeklyReading) {
 	if _, claiming := g.resetting.Load(resetKey(a)); claiming && a.Provider == "codex" {
 		return
 	}
-	if m.recordWeekChannel(ctx, a, channel, w) {
-		m.runWeeklyHarnessForChannel(ctx, g, a, false, channel)
+	if claim, ok := m.recordWeekChannelClaim(ctx, a, channel, w); ok {
+		m.runWeeklyHarnessWithClaim(ctx, g, a, false, channel, claim)
 	}
 }
 
@@ -138,19 +171,24 @@ func (m *Manager) recordWeek(ctx context.Context, a *Auth, w weeklyReading) bool
 }
 
 func (m *Manager) recordWeekChannel(ctx context.Context, a *Auth, channel string, w weeklyReading) bool {
+	_, ok := m.recordWeekChannelClaim(ctx, a, channel, w)
+	return ok
+}
+
+func (m *Manager) recordWeekChannelClaim(ctx context.Context, a *Auth, channel string, w weeklyReading) (weeklyClaim, bool) {
 	if a == nil || a.AuthKind() != AuthKindOAuth || w.Used < 0 || w.Used > 100 || w.Reset < 0 || ctx.Err() != nil || m.starterModelForChannel(a, channel) == "" {
-		return false
+		return weeklyClaim{}, false
 	}
 	client, ok := kvstore.LocalKVClient()
 	if !ok {
-		return false
+		return weeklyClaim{}, false
 	}
 	identity := authMetadataString(a, "account_id")
 	if a.Provider == "antigravity" {
 		identity = authMetadataString(a, "email")
 	}
 	if identity == "" {
-		return false
+		return weeklyClaim{}, false
 	}
 	keyPart := a.Provider + "/" + identity
 	if channel != "" {
@@ -159,48 +197,66 @@ func (m *Manager) recordWeekChannel(ctx context.Context, a *Auth, channel string
 	key := "weekly-starter:" + kvstore.HashKeyPart(keyPart)
 	raw, found, err := client.KVGet(ctx, key)
 	if err != nil {
-		return false
+		return weeklyClaim{}, false
 	}
 	var old weeklyReading
 	if found && (json.Unmarshal(raw, &old) != nil || old == w) {
-		return false
+		return weeklyClaim{}, false
 	}
 	data, err := json.Marshal(w)
 	if err != nil {
-		return false
+		return weeklyClaim{}, false
 	}
 	// Claim the transition before launching, including across restart/handoff.
 	saved, err := client.KVCompareAndSwap(ctx, key, raw, found, data, 0)
 	if err != nil || !saved || !found || !weeklyReset(old, w, time.Now()) {
-		return false
+		return weeklyClaim{}, false
 	}
-	return true
+	return weeklyClaim{key: key, prevRaw: raw, prevEx: found, savedRaw: data}, true
 }
 
 func (m *Manager) runWeeklyHarness(ctx context.Context, g *usageGuard, a *Auth, usage bool) {
-	m.runWeeklyHarnessForChannel(ctx, g, a, usage, "")
+	m.runWeeklyHarnessWithClaim(ctx, g, a, usage, "", weeklyClaim{})
 }
 
 func (m *Manager) runWeeklyHarnessForChannel(ctx context.Context, g *usageGuard, a *Auth, usage bool, channel string) {
+	m.runWeeklyHarnessWithClaim(ctx, g, a, usage, channel, weeklyClaim{})
+}
+
+func (m *Manager) runWeeklyHarnessWithClaim(ctx context.Context, g *usageGuard, a *Auth, usage bool, channel string, claim weeklyClaim) {
 	m.mu.RLock()
 	run := m.weeklyHarness
 	m.mu.RUnlock()
 	if run == nil || ctx.Err() != nil {
+		rollbackWeeklyClaim(claim)
 		return
 	}
 	model := ""
 	if !usage {
 		model = m.starterModelForChannel(a, channel)
 		if model == "" {
+			rollbackWeeklyClaim(claim)
 			return
 		}
 	}
 	key := a.ID + "/" + model
 	if _, busy := g.jobs.LoadOrStore(key, true); busy {
+		rollbackWeeklyClaim(claim)
 		return
 	}
 	go func() {
 		defer g.jobs.Delete(key)
+		completed := false
+		defer func() {
+			if !completed {
+				rollbackWeeklyClaim(claim)
+			}
+		}()
+		fields := log.Fields{"provider": a.Provider, "auth_index": a.Index, "model": model}
+		if channel != "" {
+			fields["channel"] = channel
+		}
+		entry := log.WithFields(fields)
 		if !usage {
 			jitterFn := g.starterJitter
 			if jitterFn == nil {
@@ -210,15 +266,25 @@ func (m *Manager) runWeeklyHarnessForChannel(ctx context.Context, g *usageGuard,
 			if waitFn == nil {
 				waitFn = waitWeeklyStarterDelay
 			}
-			if delay := jitterFn(); delay > 0 && !waitFn(ctx, delay) {
-				return
+			if delay := jitterFn(); delay > 0 {
+				entry.WithField("delay", delay).Info("weekly starter: scheduled")
+				if !waitFn(ctx, delay) {
+					entry.WithField("reason", "jitter_cancelled").Warn("weekly starter: skipped")
+					return
+				}
 			}
 		}
 		if ctx.Err() != nil {
+			if !usage {
+				entry.WithField("reason", "context_cancelled").Warn("weekly starter: skipped")
+			}
 			return
 		}
 		current, ok := m.GetByID(a.ID)
-		if !ok || current.RegistrationEpoch != a.RegistrationEpoch || current.CredentialVersion != a.CredentialVersion || current.Disabled || current.Status == StatusDisabled || RoutingStopped(current) || current.RequiresSignIn || handoffFrozen(ctx) != nil {
+		if !ok || current.RegistrationEpoch != a.RegistrationEpoch || current.Disabled || current.Status == StatusDisabled || RoutingStopped(current) || current.RequiresSignIn || handoffFrozen(ctx) != nil {
+			if !usage {
+				entry.WithField("reason", "auth_unavailable").Warn("weekly starter: skipped")
+			}
 			return
 		}
 		if usage {
@@ -227,16 +293,17 @@ func (m *Manager) runWeeklyHarnessForChannel(ctx context.Context, g *usageGuard,
 			}
 		} else {
 			if blocked, _, _ := isAuthBlockedForModel(current, model, time.Now()); blocked || model != m.starterModelForChannel(current, channel) {
+				entry.WithField("reason", "model_blocked").Warn("weekly starter: skipped")
 				return
 			}
 		}
-		entry := log.WithFields(log.Fields{"provider": a.Provider, "auth_index": a.Index, "model": model})
 		if err := run(ctx, current, model); err != nil {
 			if ctx.Err() == nil {
-				entry.Warn("weekly starter: CLI failed")
+				entry.WithError(err).Warn("weekly starter: CLI failed")
 			}
 			return
 		}
+		completed = true
 		if !usage {
 			entry.Info("weekly starter: two turns completed")
 		}
@@ -270,11 +337,12 @@ func (m *Manager) ObserveGeminiSummary(id string) {
 	if !ok || !m.agyUsageEnabled(a) {
 		return
 	}
+	now := time.Now()
 	summary := antigravityrelay.Quota(id).Summary
-	if w := antigravitySummaryWeek(summary, "gemini-weekly"); w != nil {
+	if w := antigravitySummaryWeek(summary, "gemini-weekly", now); w != nil {
 		m.observeWeekChannel(g.ctx, g, a, "", *w)
 	}
-	if w := antigravitySummaryWeek(summary, agy3PWeeklyChannel); w != nil {
+	if w := antigravitySummaryWeek(summary, agy3PWeeklyChannel, now); w != nil {
 		m.observeWeekChannel(g.ctx, g, a, agy3PWeeklyChannel, *w)
 	}
 }
