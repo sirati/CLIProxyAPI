@@ -22,6 +22,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
@@ -2820,12 +2821,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			return false
 		}
 		if !result.stateOnly {
-			auth.recordRecentRequest(now, result.Success)
-			if result.Success {
-				auth.Success++
-			} else {
-				auth.Failed++
-			}
+			recordAuthRequestMetric(auth, result, now)
 		}
 		scheduleUnauthorizedRefresh, terminalAntigravityGrant = effect.scheduleUnauthorizedRefresh, effect.terminalAntigravityGrant
 		releasedCredentialQuota, appliedVerification = effect.releasedCredentialQuota, effect.appliedVerification
@@ -3943,6 +3939,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					if !wasTerminalUnauthorized {
 						auth.StatusMessage = "validation_required"
 					}
+					persistValidationChallengeMetadata(auth, result.Error)
 				} else {
 					auth.Status = StatusError
 				}
@@ -4277,12 +4274,7 @@ func (m *Manager) recordAvailabilityNeutralResult(ctx context.Context, result Re
 			return
 		}
 		now := time.Now()
-		auth.recordRecentRequest(now, result.Success)
-		if result.Success {
-			auth.Success++
-		} else {
-			auth.Failed++
-		}
+		recordAuthRequestMetric(auth, result, now)
 		auth.Generation++
 		auth.UpdatedAt = now
 		adopted, adoptedCooldown, _ = m.persistLockedWithAdoption(WithCodexDiskOuterProtection(ctx), auth)
@@ -5110,6 +5102,18 @@ func resultErrorFromError(err error) *Error {
 	if errors.As(err, &tmp) && tmp != nil {
 		if meta := tmp.TOSAppealMetadata(); len(meta) > 0 {
 			resultErr.Metadata = meta
+		}
+	}
+	type riskClassProvider interface {
+		RiskClass() string
+	}
+	var rcp riskClassProvider
+	if errors.As(err, &rcp) && rcp != nil {
+		if cls := strings.TrimSpace(rcp.RiskClass()); cls == "network_quarantine" || cls == "local_limit" {
+			if resultErr.Metadata == nil {
+				resultErr.Metadata = make(map[string]string, 1)
+			}
+			resultErr.Metadata["risk_class"] = cls
 		}
 	}
 	switch {
@@ -6477,6 +6481,128 @@ func upstreamErrorMessage(raw string) string {
 	return text
 }
 
+// persistValidationChallengeMetadata stores the Google verification link and
+// trace metadata on strike-1 VALIDATION_REQUIRED cooldown so operators can
+// inspect or use the link during the 5-minute retry window without marking the
+// credential as durably suspended. Recovery on success or operator re-enable
+// clears these keys automatically.
+func persistValidationChallengeMetadata(auth *Auth, err *Error) {
+	if auth == nil || err == nil || len(err.Metadata) == 0 {
+		return
+	}
+	if auth.Metadata == nil {
+		auth.Metadata = make(map[string]any)
+	}
+	for _, key := range []string{
+		validationURLMetadataKey,
+		validationURLTextMetadataKey,
+		terminalErrorDomainMetadataKey,
+		terminalTraceIDMetadataKey,
+		terminalRequestIDMetadataKey,
+	} {
+		if trimmed := strings.TrimSpace(err.Metadata[key]); trimmed != "" {
+			auth.Metadata[key] = trimmed
+		}
+	}
+}
+
+func isControlPlaneResult(result Result) bool {
+	if result.Options.Passthrough == nil {
+		return false
+	}
+	return result.Options.Passthrough.API == antigravityrelay.APIUserinfo ||
+		!antigravityrelay.GenerateMethod(result.Options.Passthrough.Call)
+}
+
+func isProxyRejectedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isOutageDeferredError(err) {
+		return true
+	}
+	if _, ok := errors.AsType[*modelCooldownError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*passthroughSwitchoverCooldownError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*passthroughSuspendedSessionError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*antigravityRelayOnlyError](err); ok {
+		return true
+	}
+	type riskClassProvider interface {
+		RiskClass() string
+	}
+	var rcp riskClassProvider
+	if errors.As(err, &rcp) && rcp != nil {
+		switch strings.TrimSpace(rcp.RiskClass()) {
+		case "network_quarantine", "local_limit":
+			return true
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(errorCodeFromError(err))) {
+	case ErrorCodeAntigravityTOSPoolPaused,
+		"antigravity_relay_only",
+		"antigravity_session_suspended",
+		"antigravity_switchover_cooldown",
+		"model_cooldown",
+		"auth_unavailable":
+		return true
+	}
+	return false
+}
+
+func isProxyRejectedResultError(err *Error) bool {
+	if err == nil {
+		return false
+	}
+	if err.Metadata != nil {
+		switch strings.TrimSpace(err.Metadata["risk_class"]) {
+		case "network_quarantine", "local_limit":
+			return true
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(err.Code)) {
+	case ErrorCodeAntigravityTOSPoolPaused,
+		"antigravity_relay_only",
+		"antigravity_session_suspended",
+		"antigravity_switchover_cooldown",
+		"model_cooldown",
+		"auth_unavailable":
+		return true
+	}
+	return false
+}
+
+func recordAuthRequestMetric(auth *Auth, result Result, now time.Time) {
+	if auth == nil {
+		return
+	}
+	if !result.Success && isProxyRejectedResultError(result.Error) {
+		auth.ProxyRejected++
+		auth.recordRecentProxyRejected(now)
+		return
+	}
+	if isControlPlaneResult(result) {
+		auth.recordRecentControlPlane(now)
+		if result.Success {
+			auth.ControlPlaneSuccess++
+		} else {
+			auth.ControlPlaneFailed++
+		}
+		return
+	}
+	auth.recordRecentRequest(now, result.Success)
+	if result.Success {
+		auth.Success++
+	} else {
+		auth.Failed++
+	}
+}
+
 // persistTOSViolationMetadata persists the terminal account state on the
 // credential record so process restarts preserve it even when Google omits
 // appeal_url metadata: disabled_reason=TOS_VIOLATION for a TOS suspension,
@@ -7063,6 +7189,7 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 		auth.Unavailable = true
 		auth.NextRetryAfter = validationCooldownUntil
 		ownAuthNonQuotaDeadline = validationCooldownUntil
+		persistValidationChallengeMetadata(auth, resultErr)
 	} else if isTransientRateLimitResultError(resultErr) && statusCode == http.StatusTooManyRequests {
 		// Without a model key the transient capacity rejection degrades to an
 		// auth-level transient cooldown (issue 7017), never quota exhaustion.
