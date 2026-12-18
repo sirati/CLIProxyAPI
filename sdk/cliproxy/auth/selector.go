@@ -1301,6 +1301,9 @@ func isAuthBlockedForModelWithOptions(ctx context.Context, auth *Auth, model str
 				}
 			}
 		}
+		if isValidationRequiredResultError(auth.nonAuthCredentialLastError) || isValidationRequiredResultError(auth.LastError) || strings.EqualFold(strings.TrimSpace(auth.StatusMessage), "validation_required") {
+			return true, blockReasonCooldown, credNext
+		}
 		return true, blockReasonOther, credNext
 	}
 	unavailable := codexRefreshUnavailableForRequest(ctx, auth, now, clientHeaders...)
@@ -2161,6 +2164,25 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		}
 	}
 	if cacheHit {
+		// Before a passthrough session has sent its first generate turn (only
+		// model-less startup control-plane calls have run so far), allow
+		// weekly-reset-first routing to place Turn 1 onto the soonest-resetting
+		// account for the requested model's bucket (e.g. 3p-weekly vs gemini-weekly).
+		if opts.Passthrough != nil && model != "" &&
+			opts.Passthrough.API != antigravityrelay.APIUserinfo &&
+			antigravityrelay.GenerateMethod(opts.Passthrough.Call) &&
+			!antigravityrelay.HasAnyGenerateBinding(primaryID, opts.Passthrough.Body) {
+			if cw, okCW := s.fallback.(*ClaudeWeeklyResetFirstSelector); okCW && cw != nil {
+				if preferred, hasPreferred := cw.preferredWeeklyAuth(fallbackAuths, model, now); hasPreferred && preferred != nil && preferred.ID != cachedAuthID {
+					if opts.Metadata != nil {
+						opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+					}
+					bind(preferred.ID, true, true)
+					entry.Infof("session-affinity: pre-generation weekly-reset rebind | session=%s from=%s to=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, preferred.ID, provider, model)
+					return s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, preferred, &reservation)
+				}
+			}
+		}
 		for _, auth := range available {
 			if auth.ID == cachedAuthID {
 				if cachedCrossAccount && opts.Metadata != nil {

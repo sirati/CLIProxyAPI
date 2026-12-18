@@ -978,3 +978,34 @@ func HasGenerateBinding(sessionKey string, body []byte, authID string) bool {
 	_, ok := LookupGenerateBinding(sessionKey, body, authID)
 	return ok
 }
+
+// HasAnyGenerateBinding reports whether (sessionKey, body) has previously
+// completed a generate call on any credential.
+func HasAnyGenerateBinding(sessionKey string, body []byte) bool {
+	keys := switchoverGateKeys(sessionKey, body)
+	if len(keys) == 0 {
+		return false
+	}
+	ctx := context.Background()
+	for _, key := range keys {
+		isolationMu.Lock()
+		stored, ok := generateBindings.Get(key)
+		isolationMu.Unlock()
+		if ok {
+			if parsed, okParsed := decodeGenerateBinding(stored); okParsed && parsed.Value != "" {
+				return true
+			}
+		}
+		var persisted persistedGenerateBinding
+		if _, found := kvstore.KVGetJSONBestEffort(ctx, generateBindingKVPrefix+kvstore.HashKeyPart(key), &persisted); found && strings.TrimSpace(persisted.Value) != "" {
+			persisted.Value = strings.TrimSpace(persisted.Value)
+			if encoded, err := json.Marshal(persisted); err == nil {
+				isolationMu.Lock()
+				lruSet(generateBindings, key, string(encoded))
+				isolationMu.Unlock()
+			}
+			return true
+		}
+	}
+	return false
+}

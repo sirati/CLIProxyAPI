@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
@@ -93,6 +94,23 @@ func (e *AntigravityExecutor) executePassthrough(ctx context.Context, auth *clip
 		defer call.reporter.TrackFailure(ctx, &err)
 	}
 	defer call.release()
+	cacheableControl := call.pt != nil && call.auth != nil &&
+		call.pt.Method == http.MethodGet && len(call.pt.Body) == 0 &&
+		antigravityrelay.IsCacheableControlPlaneCall(call.pt.API, call.pt.Call)
+	if cacheableControl {
+		if antigravityInTOSPause(e.cfg, call.auth) {
+			return resp, newAntigravityTOSPauseStatusErr()
+		}
+		if errQuarantine := e.checkAntigravityNetworkQuarantine(ctx, call.auth, call.pt.Header); errQuarantine != nil {
+			return resp, errQuarantine
+		}
+		if cachedHdr, cachedBody, ok := antigravityrelay.LookupControlPlaneCache(call.auth.ID, call.pt.API, call.pt.Call, call.pt.RawQuery, time.Now()); ok {
+			if call.pt.Response != nil {
+				call.pt.Response(http.StatusOK, cachedHdr.Clone())
+			}
+			return cliproxyexecutor.Response{Payload: cachedBody, Headers: cachedHdr}, nil
+		}
+	}
 	httpResp, errSend := e.sendPassthrough(ctx, call)
 	if errSend != nil {
 		return resp, errSend
@@ -115,6 +133,9 @@ func (e *AntigravityExecutor) executePassthrough(ctx context.Context, auth *clip
 		e.observePassthroughAnswer(observeCtx, call, decoded, failure)
 		if terminal, ok := passthroughTerminalFailure(failure); ok {
 			return resp, antigravityPassthroughError{statusErr: terminal, status: httpResp.StatusCode, header: httpResp.Header.Clone(), body: body}
+		}
+		if cacheableControl && failure == nil && httpResp.StatusCode == http.StatusOK {
+			antigravityrelay.StoreControlPlaneCache(call.auth.ID, call.pt.API, call.pt.Call, call.pt.RawQuery, httpResp.Header, body, time.Now())
 		}
 	} else if call.generate {
 		logAntigravityRelayDecodeFailure(call, httpResp.Header, httpResp.Header.Get("Content-Encoding"), len(body), true, nil, nil)

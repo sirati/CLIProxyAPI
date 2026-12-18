@@ -168,6 +168,8 @@ func newRelayFixture(t *testing.T, upstream *fakeCloudCode, opts relayFixtureOpt
 	t.Cleanup(antigravityrelay.ResetQuotaForTest)
 	antigravityrelay.ResetIsolationForTest()
 	t.Cleanup(antigravityrelay.ResetIsolationForTest)
+	antigravityrelay.ClearControlPlaneCacheForTest()
+	t.Cleanup(antigravityrelay.ClearControlPlaneCacheForTest)
 	riskguard.Reset()
 	t.Cleanup(riskguard.Reset)
 
@@ -2043,5 +2045,43 @@ func TestAntigravityRelaySiblingModelExhaustionRebindsSessionAffinity(t *testing
 	calls := upstream.snapshot()[beforeControl:]
 	if len(calls) != 1 || calls[0].Token != "token-2" {
 		t.Fatalf("post-rebind fetchConfig tokens = %+v, want single call on rebound token-2", calls)
+	}
+}
+
+func TestAntigravityRelay_FetchConfigCacheAndControlPlaneMetrics(t *testing.T) {
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		if strings.HasSuffix(call.Path, ":fetchConfig") {
+			w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+			_, _ = io.WriteString(w, `{"configVersion":"1","owner":"`+call.Token+`"}`)
+			return
+		}
+		answerOK(w, call)
+	})
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{
+		credentials: []*auth.Auth{relayCredential("ag-1", "one@example.com", "token-1")},
+	})
+
+	for _, inst := range []string{"inst-a", "inst-b", "inst-c"} {
+		resp, body := rt.agy(t, relayRequest{
+			method: http.MethodGet,
+			path:   "/agy/" + inst + "/v1alpha:fetchConfig",
+		})
+		if resp.StatusCode != http.StatusOK || body != `{"configVersion":"1","owner":"token-1"}` {
+			t.Fatalf("%s fetchConfig = %d %q, want 200 cached config", inst, resp.StatusCode, body)
+		}
+	}
+	if got := len(upstream.snapshot()); got != 1 {
+		t.Fatalf("upstream fetchConfig calls across 3 instances = %d, want 1 (per-account cache hit)", got)
+	}
+
+	cred, ok := rt.manager.GetByID("ag-1")
+	if !ok || cred == nil {
+		t.Fatal("credential ag-1 missing")
+	}
+	if cred.Success != 0 || cred.Failed != 0 {
+		t.Fatalf("inference counters after fetchConfig = (success=%d, failed=%d), want (0, 0)", cred.Success, cred.Failed)
+	}
+	if cred.ControlPlaneSuccess != 3 || cred.ControlPlaneFailed != 0 {
+		t.Fatalf("control-plane counters after 3 fetchConfigs = (success=%d, failed=%d), want (3, 0)", cred.ControlPlaneSuccess, cred.ControlPlaneFailed)
 	}
 }

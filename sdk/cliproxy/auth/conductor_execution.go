@@ -4683,11 +4683,15 @@ func warnLogUpstreamFailure(ctx context.Context, entry *log.Entry, provider, mod
 	authIdent := formatAuthIdentity(auth, provider)
 	errSummary := safeErrorDiagnosticForLog(err)
 	duration = duration.Round(time.Millisecond)
+	label := "upstream execution failed"
+	if isProxyRejectedError(err) {
+		label = "proxy rejected"
+	}
 	if statusCode := statusCodeFromError(err); statusCode != 0 {
-		entry.Warnf("%3d | %13v | upstream execution failed: provider=%s model=%s auth=%s err=%s", statusCode, duration, provider, model, authIdent, errSummary)
+		entry.Warnf("%3d | %13v | %s: provider=%s model=%s auth=%s err=%s", statusCode, duration, label, provider, model, authIdent, errSummary)
 		return
 	}
-	entry.Warnf("upstream execution failed: provider=%s model=%s auth=%s duration=%s err=%s", provider, model, authIdent, duration, errSummary)
+	entry.Warnf("%s: provider=%s model=%s auth=%s duration=%s err=%s", label, provider, model, authIdent, duration, errSummary)
 }
 
 // InjectCredentials delegates per-provider HTTP request preparation when supported.

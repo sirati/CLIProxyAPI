@@ -1,13 +1,18 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	log "github.com/sirupsen/logrus"
 )
 
 func newTerminalTestAuth(id string) *Auth {
@@ -80,8 +85,24 @@ func TestTerminalValidationRequiredIsDurableAndSkipsBackgroundRefresh(t *testing
 	if delay < 179*time.Second || delay > 421*time.Second {
 		t.Fatalf("strike 1 cooldown delay = %v, want within [3m, 7m]", delay)
 	}
-	if _, ok := first.Metadata["validation_url"]; ok {
-		t.Fatal("strike 1 cooldown unexpectedly persisted validation_url")
+	if gotURL, _ := first.Metadata["validation_url"].(string); gotURL != "https://accounts.google.com/signin/continue" {
+		t.Fatalf("strike 1 cooldown validation_url = %q, want verification link exposed", gotURL)
+	}
+	if gotText, _ := first.Metadata["validation_url_text"].(string); gotText != "Verify your account" {
+		t.Fatalf("strike 1 cooldown validation_url_text = %q, want Verify your account", gotText)
+	}
+	if _, ok := first.Metadata[TerminalReasonMetadataKey]; ok {
+		t.Fatal("strike 1 cooldown unexpectedly persisted terminal_reason")
+	}
+	if blocked, reason, next := isAuthBlockedForModelWithOptions(ctx, first, "gemini-3-flash", time.Now(), true); !blocked || reason != blockReasonCooldown || next.IsZero() {
+		t.Fatalf("strike 1 isAuthBlockedForModelWithOptions = (%v, %v, %v), want (true, blockReasonCooldown, non-zero)", blocked, reason, next)
+	}
+	views := CooldownSnapshotForAuth(first, time.Now())
+	if len(views) == 0 || views[0].Scope != "credential" || views[0].Reason != "validation_required" {
+		t.Fatalf("strike 1 CooldownSnapshotForAuth = %+v, want credential validation_required", views)
+	}
+	if summary := authCoolingSummary(first, "gemini-3-flash", time.Now(), first.NextRetryAfter); summary == "" || !strings.Contains(summary, "reason=validation_required") {
+		t.Fatalf("strike 1 authCoolingSummary = %q, want reason=validation_required", summary)
 	}
 	if !m.shouldRefresh(first, time.Now()) {
 		t.Fatal("strike 1 cooldown stopped background OAuth refresh")
@@ -409,3 +430,136 @@ func (fingerprintStopTestError) Error() string {
 func (fingerprintStopTestError) StatusCode() int       { return http.StatusTooManyRequests }
 func (fingerprintStopTestError) IsRequestScoped() bool { return true }
 func (fingerprintStopTestError) IsRequestStop() bool   { return true }
+
+type riskClassTestError struct {
+	code      int
+	riskClass string
+	msg       string
+}
+
+func (e riskClassTestError) Error() string     { return e.msg }
+func (e riskClassTestError) StatusCode() int   { return e.code }
+func (e riskClassTestError) RiskClass() string { return e.riskClass }
+
+func TestControlPlaneAndProxyRejectedMetricsAreSeparated(t *testing.T) {
+	ctx := context.Background()
+	m := NewManager(nil, nil, nil)
+	cred := &Auth{ID: "metrics-sep-cred", Provider: "antigravity", Status: StatusActive}
+	if _, errRegister := m.Register(ctx, cred); errRegister != nil {
+		t.Fatalf("Register error = %v", errRegister)
+	}
+
+	// Control-plane passthrough calls (fetchConfig, userinfo) must not inflate inference Success/Failed.
+	m.MarkResult(ctx, Result{
+		AuthID:   cred.ID,
+		Provider: "antigravity",
+		Success:  true,
+		Options: cliproxyexecutor.Options{
+			Passthrough: &cliproxyexecutor.PassthroughRequest{
+				API:  antigravityrelay.APIAICode,
+				Call: antigravityrelay.MethodFetchConfig,
+			},
+		},
+	})
+	m.MarkResult(ctx, Result{
+		AuthID:   cred.ID,
+		Provider: "antigravity",
+		Success:  true,
+		Options: cliproxyexecutor.Options{
+			Passthrough: &cliproxyexecutor.PassthroughRequest{
+				API: antigravityrelay.APIUserinfo,
+			},
+		},
+	})
+	m.MarkResult(ctx, Result{
+		AuthID:   cred.ID,
+		Provider: "antigravity",
+		Success:  true,
+		Options: cliproxyexecutor.Options{
+			Passthrough: &cliproxyexecutor.PassthroughRequest{
+				API:  antigravityrelay.APICloudCode,
+				Call: antigravityrelay.MethodLoadCodeAssist,
+			},
+		},
+	})
+
+	// Proxy-rejected failures (local backoff/quarantine/TOS pause) must not inflate upstream Failed.
+	m.MarkResult(ctx, Result{
+		AuthID:   cred.ID,
+		Provider: "antigravity",
+		Model:    "gemini-3-flash",
+		Success:  false,
+		Error:    resultErrorFromError(riskClassTestError{code: http.StatusServiceUnavailable, riskClass: "network_quarantine", msg: "quarantine"}),
+	})
+	m.MarkResult(ctx, Result{
+		AuthID:   cred.ID,
+		Provider: "antigravity",
+		Model:    "gemini-3-flash",
+		Success:  false,
+		Error:    &Error{HTTPStatus: http.StatusTooManyRequests, Code: ErrorCodeAntigravityTOSPoolPaused, Message: "tos pause"},
+	})
+
+	// Real inference generate call updates Success.
+	m.MarkResult(ctx, Result{
+		AuthID:   cred.ID,
+		Provider: "antigravity",
+		Model:    "gemini-3-flash",
+		Success:  true,
+		Options: cliproxyexecutor.Options{
+			Passthrough: &cliproxyexecutor.PassthroughRequest{
+				API:  antigravityrelay.APICloudCode,
+				Call: "streamGenerateContent",
+			},
+		},
+	})
+
+	got, _ := m.GetByID(cred.ID)
+	if got.Success != 1 || got.Failed != 0 {
+		t.Fatalf("inference counters = (success=%d, failed=%d), want (1, 0)", got.Success, got.Failed)
+	}
+	if got.ControlPlaneSuccess != 3 || got.ControlPlaneFailed != 0 {
+		t.Fatalf("control_plane counters = (success=%d, failed=%d), want (3, 0)", got.ControlPlaneSuccess, got.ControlPlaneFailed)
+	}
+	if got.ProxyRejected != 2 {
+		t.Fatalf("proxy_rejected = %d, want 2", got.ProxyRejected)
+	}
+
+	buckets := got.RecentRequestsSnapshot(time.Now())
+	var sumSuccess, sumFailed, sumCP, sumPR int64
+	for _, b := range buckets {
+		sumSuccess += b.Success
+		sumFailed += b.Failed
+		sumCP += b.ControlPlane
+		sumPR += b.ProxyRejected
+	}
+	if sumSuccess != 1 || sumFailed != 0 || sumCP != 3 || sumPR != 2 {
+		t.Fatalf("recent_requests sums = (success=%d failed=%d cp=%d pr=%d), want (1, 0, 3, 2)", sumSuccess, sumFailed, sumCP, sumPR)
+	}
+}
+
+func TestWarnLogUpstreamFailureDistinguishesProxyRejected(t *testing.T) {
+	var buf bytes.Buffer
+	logger := log.New()
+	logger.SetOutput(&buf)
+	logger.SetLevel(log.WarnLevel)
+	entry := log.NewEntry(logger)
+	auth := &Auth{ID: "log-test-cred", Provider: "antigravity"}
+
+	warnLogUpstreamFailure(context.Background(), entry, "antigravity", "gemini-3-flash", auth, time.Millisecond, riskClassTestError{
+		code:      http.StatusServiceUnavailable,
+		riskClass: "network_quarantine",
+		msg:       "antigravity network quarantine active",
+	})
+	if !strings.Contains(buf.String(), "proxy rejected:") || strings.Contains(buf.String(), "upstream execution failed:") {
+		t.Fatalf("quarantine log = %q, want proxy rejected label", buf.String())
+	}
+
+	buf.Reset()
+	warnLogUpstreamFailure(context.Background(), entry, "antigravity", "gemini-3-flash", auth, time.Millisecond, &Error{
+		HTTPStatus: http.StatusInternalServerError,
+		Message:    "backend error",
+	})
+	if !strings.Contains(buf.String(), "upstream execution failed:") {
+		t.Fatalf("upstream error log = %q, want upstream execution failed label", buf.String())
+	}
+}

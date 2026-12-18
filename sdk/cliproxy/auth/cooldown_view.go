@@ -31,6 +31,12 @@ func CooldownSnapshotForAuth(auth *Auth, now time.Time) []CooldownView {
 	// auth-level fields can be model aggregates and must not become global gates.
 	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
 		views = append(views, newCooldownView("credential", "", auth.Quota.NextRecoverAt, now, auth.Quota, auth.StatusMessage, auth.LastError))
+	} else if !auth.credentialRetryAfter.IsZero() && auth.credentialRetryAfter.After(now) {
+		credErr := auth.nonAuthCredentialLastError
+		if credErr == nil {
+			credErr = auth.LastError
+		}
+		views = append(views, newCooldownView("credential", "", auth.credentialRetryAfter, now, QuotaState{}, auth.StatusMessage, credErr))
 	} else if len(auth.ModelStates) == 0 {
 		if blocked, _, next := availabilityBlock(auth.Unavailable, auth.Quota.Exceeded, auth.NextRetryAfter, auth.Quota.NextRecoverAt, now); blocked && next.After(now) {
 			views = append(views, newCooldownView("credential", "", next, now, auth.Quota, auth.StatusMessage, auth.LastError))
@@ -133,6 +139,8 @@ func newCooldownView(scope, model string, next, now time.Time, quota QuotaState,
 
 func cooldownErrorReason(err *Error) string {
 	switch {
+	case isValidationRequiredResultError(err):
+		return "validation_required"
 	case isModelSupportResultError(err):
 		return "model_not_supported"
 	case isCloudflareChallengeResultError(err):
@@ -170,7 +178,7 @@ func cooldownStatusReason(message string) string {
 		return "quota"
 	case "cloudflare challenge":
 		return "cloudflare_challenge"
-	case "invalid_grant", "unauthorized", "payment_required", "not_found":
+	case "invalid_grant", "unauthorized", "payment_required", "not_found", "validation_required":
 		return strings.TrimSpace(message)
 	case "model_not_supported":
 		return "model_not_supported"

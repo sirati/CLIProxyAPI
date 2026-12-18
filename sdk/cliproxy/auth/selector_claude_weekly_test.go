@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -273,5 +274,97 @@ func TestClaudeWeeklyResetFirst_SpentFableWindowReservesNothing(t *testing.T) {
 	later := claudeWeeklyAuth("b", claudeWeeklySignals(now.Add(5*24*time.Hour)))
 	if got := pickClaudeWeekly(t, "claude-opus-5-5", spent, later); got != "a" {
 		t.Fatalf("picked %q, want a (no Fable quota left to protect)", got)
+	}
+}
+
+func TestClaudeWeeklyResetFirst_AntigravityPicksSoonestBucketAndRebindsPreGeneration(t *testing.T) {
+	antigravityrelay.ResetQuotaForTest()
+	antigravityrelay.ResetIsolationForTest()
+	t.Cleanup(func() {
+		antigravityrelay.ResetQuotaForTest()
+		antigravityrelay.ResetIsolationForTest()
+	})
+
+	now := time.Now().UTC()
+	soon := now.Add(48 * time.Hour).Format(time.RFC3339)
+	late := now.Add(144 * time.Hour).Format(time.RFC3339)
+	exhausted := now.Add(24 * time.Hour).Format(time.RFC3339)
+
+	// ag-exhausted: 3p-weekly exhausted (0%), resets soonest -> must be skipped.
+	antigravityrelay.CaptureQuota("ag-exhausted", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0,"resetTime":"`+exhausted+`"}]},{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0,"resetTime":"`+exhausted+`"}]}]}`,
+	))
+	// ag-soon: gemini exhausted, 3p-weekly 74% left resetting in 48h -> must win for Claude Opus.
+	antigravityrelay.CaptureQuota("ag-soon", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0,"resetTime":"`+soon+`"}]},{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.74,"resetTime":"`+soon+`"}]}]}`,
+	))
+	// ag-late: both buckets healthy, 3p-weekly resetting in 144h -> startup picks it, but Turn 1 Opus must rebind to ag-soon.
+	antigravityrelay.CaptureQuota("ag-late", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.4,"resetTime":"`+late+`"}]},{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.82,"resetTime":"`+late+`"}]}]}`,
+	))
+
+	auths := []*Auth{
+		{ID: "ag-exhausted", Provider: "antigravity", Status: StatusActive},
+		{ID: "ag-soon", Provider: "antigravity", Status: StatusActive},
+		{ID: "ag-late", Provider: "antigravity", Status: StatusActive},
+	}
+	selector := NewSessionAffinitySelector(NewClaudeWeeklyResetFirstSelector(&WeightedRoundRobinSelector{}))
+	headers := http.Header{"X-Session-Id": []string{"agy-relay:s:inst-opus-1"}}
+
+	// Startup control-plane call (model="") picks ag-late (only account with both buckets clean).
+	startupOpts := cliproxyexecutor.Options{
+		Headers:  headers,
+		Metadata: map[string]any{},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{
+			API:  antigravityrelay.APICloudCode,
+			Call: antigravityrelay.MethodLoadCodeAssist,
+		},
+	}
+	startupAuth, err := selector.Pick(context.Background(), "antigravity", "", startupOpts, auths)
+	if err != nil {
+		t.Fatalf("startup Pick error = %v", err)
+	}
+	if startupAuth.ID != "ag-late" {
+		t.Fatalf("startup Pick = %q, want ag-late", startupAuth.ID)
+	}
+
+	// Turn 1 streamGenerateContent for claude-opus-5-5-high rebinds pre-generation to ag-soon.
+	turn1Opts := cliproxyexecutor.Options{
+		Headers:  headers,
+		Metadata: map[string]any{},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{
+			API:  antigravityrelay.APICloudCode,
+			Call: "streamGenerateContent",
+			Body: []byte(`{"model":"claude-opus-5-5-high"}`),
+		},
+	}
+	turn1Auth, err := selector.Pick(context.Background(), "antigravity", "claude-opus-5-5-high", turn1Opts, auths)
+	if err != nil {
+		t.Fatalf("turn 1 Pick error = %v", err)
+	}
+	if turn1Auth.ID != "ag-soon" {
+		t.Fatalf("turn 1 Pick = %q, want ag-soon (soonest non-exhausted 3p-weekly reset)", turn1Auth.ID)
+	}
+	if xa, _ := turn1Opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); !xa {
+		t.Fatal("expected CrossAccountFailoverMetadataKey=true on pre-generation rebind so project ID is isolated")
+	}
+
+	// Once Turn 1 completes and records a generate binding, Turn 2 stays sticky even if another account appears.
+	antigravityrelay.RecordGenerateBinding("header:agy-relay:s:inst-opus-1", turn1Opts.Passthrough.Body, "ag-soon", now)
+	turn2Opts := cliproxyexecutor.Options{
+		Headers:  headers,
+		Metadata: map[string]any{},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{
+			API:  antigravityrelay.APICloudCode,
+			Call: "streamGenerateContent",
+			Body: []byte(`{"model":"claude-opus-5-5-high"}`),
+		},
+	}
+	turn2Auth, err := selector.Pick(context.Background(), "antigravity", "claude-opus-5-5-high", turn2Opts, auths)
+	if err != nil {
+		t.Fatalf("turn 2 Pick error = %v", err)
+	}
+	if turn2Auth.ID != "ag-soon" {
+		t.Fatalf("turn 2 Pick = %q, want sticky ag-soon", turn2Auth.ID)
 	}
 }

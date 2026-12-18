@@ -596,6 +596,9 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	}
 	auth.Success = existing.Success
 	auth.Failed = existing.Failed
+	auth.ControlPlaneSuccess = existing.ControlPlaneSuccess
+	auth.ControlPlaneFailed = existing.ControlPlaneFailed
+	auth.ProxyRejected = existing.ProxyRejected
 	auth.recentRequests = existing.recentRequests
 	auth.antigravityEnumRegistration = existing.antigravityEnumRegistration
 	auth.antigravityEnumRegistrationID = existing.antigravityEnumRegistrationID

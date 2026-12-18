@@ -711,6 +711,9 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 	}
 	entry["success"] = auth.Success
 	if quota.v8 {
+		entry["control_plane_success"] = auth.ControlPlaneSuccess
+		entry["control_plane_failed"] = auth.ControlPlaneFailed
+		entry["proxy_rejected"] = auth.ProxyRejected
 		entry["use_once"] = auth.Metadata[coreauth.MetadataUseOnce]
 		entry["min_remaining"] = auth.Metadata[coreauth.MetadataMinRemaining]
 		entry["use_once_target"] = auth.Metadata[coreauth.MetadataUseOnceTarget]

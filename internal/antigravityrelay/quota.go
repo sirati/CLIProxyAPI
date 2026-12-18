@@ -973,7 +973,98 @@ func ModelQuotaExhaustedUntil(authID, model string, now time.Time) (time.Time, b
 		}
 		break
 	}
+	if weeklyID, fiveHourID := WeeklyBucketIDForModel(modelKey); weeklyID != "" {
+		var latest time.Time
+		for _, group := range snap.Summary.Groups {
+			for _, bucket := range group.Buckets {
+				id := strings.TrimSpace(bucket.BucketID)
+				if id != weeklyID && id != fiveHourID {
+					continue
+				}
+				if bucket.Disabled || bucket.RemainingFraction == nil || *bucket.RemainingFraction > 0 {
+					continue
+				}
+				if resetAt, ok := parseRFC3339Ptr(bucket.ResetTime); ok && resetAt.After(now) {
+					if resetAt.After(latest) {
+						latest = resetAt
+					}
+				}
+			}
+		}
+		if !latest.IsZero() {
+			return latest, true
+		}
+	}
 	return time.Time{}, false
+}
+
+// WeeklyBucketIDForModel maps an Antigravity model ID to its summary weekly
+// and 5-hour quota bucket IDs.
+func WeeklyBucketIDForModel(model string) (weeklyID, fiveHourID string) {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case lower == "":
+		return "", ""
+	case strings.Contains(lower, "claude") || strings.Contains(lower, "gpt"):
+		return "3p-weekly", "3p-5h"
+	case strings.Contains(lower, "gemini"):
+		return "gemini-weekly", "gemini-5h"
+	default:
+		return "", ""
+	}
+}
+
+// WeeklyBucketReset inspects authID's effective quota snapshot for model's
+// weekly bucket. It reports whether the bucket (or model/5h sibling) is
+// exhausted, and if not, whether a running weekly window with remaining quota
+// was observed along with its reset timestamp.
+func WeeklyBucketReset(authID, model string, now time.Time) (resetAt time.Time, exhausted bool, running bool) {
+	authID = strings.TrimSpace(authID)
+	modelKey := strings.ToLower(strings.TrimSpace(model))
+	weeklyID, fiveHourID := WeeklyBucketIDForModel(modelKey)
+	if authID == "" || weeklyID == "" {
+		return time.Time{}, false, false
+	}
+	if now.IsZero() {
+		now = quotaNow().UTC()
+	}
+	snap := EffectiveQuota(authID, now)
+	for _, item := range snap.Models.Items {
+		if !strings.EqualFold(strings.TrimSpace(item.Model), modelKey) {
+			continue
+		}
+		if item.RemainingFraction != nil && *item.RemainingFraction <= 0 {
+			if rt, ok := parseRFC3339Ptr(item.ResetTime); ok && rt.After(now) {
+				return time.Time{}, true, false
+			}
+		}
+		break
+	}
+	var weeklyReset time.Time
+	var weeklyRunning bool
+	for _, group := range snap.Summary.Groups {
+		for _, bucket := range group.Buckets {
+			id := strings.TrimSpace(bucket.BucketID)
+			if id != weeklyID && id != fiveHourID {
+				continue
+			}
+			if bucket.Disabled || bucket.RemainingFraction == nil {
+				continue
+			}
+			rt, hasReset := parseRFC3339Ptr(bucket.ResetTime)
+			if *bucket.RemainingFraction <= 0 && hasReset && rt.After(now) {
+				return time.Time{}, true, false
+			}
+			if id == weeklyID && *bucket.RemainingFraction > 0 && hasReset && rt.After(now) {
+				weeklyReset = rt
+				weeklyRunning = true
+			}
+		}
+	}
+	if weeklyRunning {
+		return weeklyReset, false, true
+	}
+	return time.Time{}, false, false
 }
 
 // ModelQuotaExhaustedRecordedAt returns when the active durable exhaustion

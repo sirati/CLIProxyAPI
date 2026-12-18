@@ -2,8 +2,9 @@ package auth
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"fmt"
-	"math/rand/v2"
+	"math/big"
 	"strconv"
 	"strings"
 	"sync"
@@ -242,7 +243,12 @@ func jitterUsage(base time.Duration) time.Duration {
 	default:
 		return base
 	}
-	return base - spread + time.Duration(rand.Int64N(2*spread.Milliseconds()+1))*time.Millisecond
+	spanMs := 2*spread.Milliseconds() + 1
+	offsetMs := int64(0)
+	if n, err := cryptorand.Int(cryptorand.Reader, big.NewInt(spanMs)); err == nil {
+		offsetMs = n.Int64() - spread.Milliseconds()
+	}
+	return base + time.Duration(offsetMs)*time.Millisecond
 }
 
 func (u *usageGuard) nextDelay(now time.Time) time.Duration {

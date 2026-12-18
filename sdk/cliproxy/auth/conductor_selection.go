@@ -3598,7 +3598,10 @@ func authCoolingSummary(auth *Auth, model string, next time.Time, now time.Time)
 	}
 	ident := formatAuthIdentity(auth, auth.Provider)
 	reason := ""
-	if model != "" && len(auth.ModelStates) > 0 {
+	if auth.credentialRetryAfter.After(now) && (isValidationRequiredResultError(auth.nonAuthCredentialLastError) || isValidationRequiredResultError(auth.LastError) || strings.EqualFold(strings.TrimSpace(auth.StatusMessage), "validation_required")) {
+		reason = "validation_required"
+	}
+	if reason == "" && model != "" && len(auth.ModelStates) > 0 {
 		if state := existingModelState(auth, model); state != nil {
 			reason = cooldownReason(state.StatusMessage, state.Quota, state.LastError)
 		}
@@ -3958,7 +3961,7 @@ func (m *Manager) warnLogAuthUnavailable(ctx context.Context, providers []string
 		totalCandidates++
 		checkModel := m.selectionModelForAuth(candidate, model)
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, opts.Headers)
-		if blocked && reason == blockReasonCooldown {
+		if blocked && (reason == blockReasonCooldown || (reason == blockReasonOther && !next.IsZero() && next.After(now))) {
 			coolingSummaries = append(coolingSummaries, authCoolingSummary(candidate, checkModel, next, now))
 		}
 	}

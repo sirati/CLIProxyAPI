@@ -158,8 +158,11 @@ type Auth struct {
 	// LastRenewalVerifiedAt records when the current credential version last completed a token refresh.
 	LastRenewalVerifiedAt time.Time `json:"-"`
 
-	Success int64 `json:"-"`
-	Failed  int64 `json:"-"`
+	Success             int64 `json:"-"`
+	Failed              int64 `json:"-"`
+	ControlPlaneSuccess int64 `json:"-"`
+	ControlPlaneFailed  int64 `json:"-"`
+	ProxyRejected       int64 `json:"-"`
 
 	// cooldownRecordedSeq is the execution sequence watermark captured when
 	// the current auth-level cooldown was recorded. Successes from executions
@@ -350,9 +353,11 @@ const (
 )
 
 type recentRequestBucket struct {
-	bucketID int64
-	success  int64
-	failed   int64
+	bucketID      int64
+	success       int64
+	failed        int64
+	controlPlane  int64
+	proxyRejected int64
 }
 
 type recentRequestRing struct {
@@ -360,9 +365,11 @@ type recentRequestRing struct {
 }
 
 type RecentRequestBucket struct {
-	Time    string `json:"time"`
-	Success int64  `json:"success"`
-	Failed  int64  `json:"failed"`
+	Time          string `json:"time"`
+	Success       int64  `json:"success"`
+	Failed        int64  `json:"failed"`
+	ControlPlane  int64  `json:"control_plane,omitempty"`
+	ProxyRejected int64  `json:"proxy_rejected,omitempty"`
 }
 
 // QuotaState contains limiter tracking data for a credential.
@@ -473,9 +480,9 @@ func formatRecentRequestBucketLabel(bucketID int64) string {
 	return start.Format("15:04") + "-" + end.Format("15:04")
 }
 
-func (a *Auth) recordRecentRequest(now time.Time, success bool) {
+func (a *Auth) ensureRecentRequestBucket(now time.Time) *recentRequestBucket {
 	if a == nil {
-		return
+		return nil
 	}
 	bucketID := recentRequestBucketID(now)
 	idx := recentRequestBucketIndex(bucketID)
@@ -484,12 +491,34 @@ func (a *Auth) recordRecentRequest(now time.Time, success bool) {
 		bucket.bucketID = bucketID
 		bucket.success = 0
 		bucket.failed = 0
+		bucket.controlPlane = 0
+		bucket.proxyRejected = 0
+	}
+	return bucket
+}
+
+func (a *Auth) recordRecentRequest(now time.Time, success bool) {
+	bucket := a.ensureRecentRequestBucket(now)
+	if bucket == nil {
+		return
 	}
 	if success {
 		bucket.success++
 		return
 	}
 	bucket.failed++
+}
+
+func (a *Auth) recordRecentControlPlane(now time.Time) {
+	if bucket := a.ensureRecentRequestBucket(now); bucket != nil {
+		bucket.controlPlane++
+	}
+}
+
+func (a *Auth) recordRecentProxyRejected(now time.Time) {
+	if bucket := a.ensureRecentRequestBucket(now); bucket != nil {
+		bucket.proxyRejected++
+	}
 }
 
 func (a *Auth) RecentRequestsSnapshot(now time.Time) []RecentRequestBucket {
@@ -509,6 +538,8 @@ func (a *Auth) RecentRequestsSnapshot(now time.Time) []RecentRequestBucket {
 		if bucket.bucketID == bucketID {
 			entry.Success = bucket.success
 			entry.Failed = bucket.failed
+			entry.ControlPlane = bucket.controlPlane
+			entry.ProxyRejected = bucket.proxyRejected
 		}
 		out = append(out, entry)
 	}
