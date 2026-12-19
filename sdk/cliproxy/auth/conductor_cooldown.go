@@ -5708,17 +5708,56 @@ func isProxyRejectedResultError(err *Error) bool {
 	return false
 }
 
+// isInternalRequest reports whether opts belong to a request CLIProxy issued
+// itself rather than one a client sent.
+func isInternalRequest(opts cliproxyexecutor.Options) bool {
+	internal, _ := opts.Metadata[cliproxyexecutor.InternalRequestMetadataKey].(bool)
+	return internal
+}
+
+// recentQuotaBucketForModels maps the first model that belongs to an
+// Antigravity weekly bucket to its recent-request bucket. Models outside both
+// weekly buckets, or no model at all, count as general.
+func recentQuotaBucketForModels(models ...string) recentQuotaBucket {
+	for _, model := range models {
+		switch weeklyID, _ := antigravityrelay.WeeklyBucketIDForModel(model); weeklyID {
+		case "gemini-weekly":
+			return recentQuotaGemini
+		case "3p-weekly":
+			return recentQuotaThirdParty
+		}
+	}
+	return recentQuotaGeneral
+}
+
+// recentQuotaBucketForResult picks the Antigravity quota bucket a result is
+// counted under in recent requests. Only Antigravity credentials are split.
+// Control-plane, CLIProxy-internal, and operator verification calls are
+// general; other requests follow the requested model, so a proxy rejection
+// lands in the bucket of the model the client asked for.
+func recentQuotaBucketForResult(auth *Auth, result Result) recentQuotaBucket {
+	if auth == nil || !isAntigravityProvider(auth.Provider) {
+		return recentQuotaNone
+	}
+	if isControlPlaneResult(result) || result.OperatorVerify || isInternalRequest(result.Options) {
+		return recentQuotaGeneral
+	}
+	requested, _ := result.Options.Metadata[cliproxyexecutor.RequestedModelMetadataKey].(string)
+	return recentQuotaBucketForModels(result.Model, result.RouteModel, requested)
+}
+
 func recordAuthRequestMetric(auth *Auth, result Result, now time.Time) {
 	if auth == nil {
 		return
 	}
+	quota := recentQuotaBucketForResult(auth, result)
 	if !result.Success && isProxyRejectedResultError(result.Error) {
 		auth.ProxyRejected++
-		auth.recordRecentProxyRejected(now)
+		auth.recordRecentProxyRejected(now, quota)
 		return
 	}
 	if isControlPlaneResult(result) {
-		auth.recordRecentControlPlane(now)
+		auth.recordRecentControlPlane(now, result.Success, quota)
 		if result.Success {
 			auth.ControlPlaneSuccess++
 		} else {
@@ -5726,7 +5765,7 @@ func recordAuthRequestMetric(auth *Auth, result Result, now time.Time) {
 		}
 		return
 	}
-	auth.recordRecentRequest(now, result.Success)
+	auth.recordRecentRequest(now, result.Success, quota)
 	if result.Success {
 		auth.Success++
 	} else {
