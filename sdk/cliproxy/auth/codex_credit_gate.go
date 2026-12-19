@@ -36,10 +36,21 @@ type codexCreditView struct {
 	hasBalance   bool
 }
 
-// creditsAbsent reports an account that cannot spend credits, so Codex
-// itself rejects requests once a window is used up.
+// creditsAbsent reports an account known to have no credits, so Codex itself
+// rejects requests once a window is used up. Unknown credits count as
+// present: holding a used-up credential costs nothing Codex would not refuse.
 func (v codexCreditView) creditsAbsent() bool {
 	return v.creditsKnown && !v.hasCredits && !v.unlimited && (!v.hasBalance || v.balance <= 0)
+}
+
+// withCreditsFrom fills missing credit fields from an earlier view, since not
+// every response repeats the x-codex-credits-* headers.
+func (v codexCreditView) withCreditsFrom(earlier codexCreditView) codexCreditView {
+	if !v.creditsKnown && earlier.creditsKnown {
+		v.creditsKnown, v.hasCredits, v.unlimited = true, earlier.hasCredits, earlier.unlimited
+		v.balance, v.hasBalance = earlier.balance, earlier.hasBalance
+	}
+	return v
 }
 
 func codexCreditViewOf(signals map[string]string, now time.Time) codexCreditView {
@@ -131,10 +142,10 @@ func (m *Manager) codexCreditGateReason(auth *Auth, previous map[string]string, 
 	if auth == nil || !strings.EqualFold(auth.Provider, "codex") || m.codexCreditUsageAllowed(auth) {
 		return ""
 	}
-	if view.exhausted && !view.creditsAbsent() {
+	before := codexCreditViewOf(previous, now)
+	if merged := view.withCreditsFrom(before); merged.exhausted && !merged.creditsAbsent() {
 		return fmt.Sprintf("%s window used up, credit usage is off", view.window)
 	}
-	before := codexCreditViewOf(previous, now)
 	if before.hasBalance && view.hasBalance && view.balance < before.balance {
 		return fmt.Sprintf("credit balance fell from %s to %s, credit usage is off",
 			strconv.FormatFloat(before.balance, 'f', -1, 64), strconv.FormatFloat(view.balance, 'f', -1, 64))
