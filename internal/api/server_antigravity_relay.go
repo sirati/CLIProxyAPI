@@ -209,6 +209,7 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 				return
 			}
 			metadata[cliproxyexecutor.PinnedAuthMetadataKey] = pin.id
+			metadata[cliproxyexecutor.InternalRequestMetadataKey] = true
 		}
 		stream := call == "streamGenerateContent" || strings.Contains(c.Request.URL.RawQuery, "alt=sse")
 

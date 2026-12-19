@@ -352,12 +352,36 @@ const (
 	recentRequestBucketCount         = 20
 )
 
+// recentQuotaBucket names the Antigravity quota bucket a recent request is
+// counted under.
+type recentQuotaBucket int
+
+const (
+	// recentQuotaNone marks a request that is not split per quota bucket.
+	recentQuotaNone recentQuotaBucket = iota - 1
+	// recentQuotaGeneral covers control-plane calls, CLIProxy-internal calls,
+	// and requests whose model belongs to no weekly bucket.
+	recentQuotaGeneral
+	// recentQuotaGemini covers requests counted against gemini-weekly.
+	recentQuotaGemini
+	// recentQuotaThirdParty covers requests counted against 3p-weekly.
+	recentQuotaThirdParty
+	recentQuotaBucketCount
+)
+
+type recentRequestCounts struct {
+	success       int64
+	failed        int64
+	proxyRejected int64
+}
+
 type recentRequestBucket struct {
 	bucketID      int64
 	success       int64
 	failed        int64
 	controlPlane  int64
 	proxyRejected int64
+	quota         [recentQuotaBucketCount]recentRequestCounts
 }
 
 type recentRequestRing struct {
@@ -370,6 +394,32 @@ type RecentRequestBucket struct {
 	Failed        int64  `json:"failed"`
 	ControlPlane  int64  `json:"control_plane,omitempty"`
 	ProxyRejected int64  `json:"proxy_rejected,omitempty"`
+	// QuotaBuckets splits the slot per Antigravity quota bucket. It is set
+	// only for Antigravity credentials.
+	QuotaBuckets *RecentRequestQuotaBuckets `json:"quota_buckets,omitempty"`
+}
+
+// RecentRequestCounts counts one slot's outcomes. Failed counts upstream
+// failures (control-plane failures included); ProxyRejected counts requests
+// the proxy refused before reaching upstream.
+type RecentRequestCounts struct {
+	Success       int64 `json:"success"`
+	Failed        int64 `json:"failed"`
+	ProxyRejected int64 `json:"proxy_rejected"`
+}
+
+// RecentRequestQuotaBuckets splits one recent-request slot of an Antigravity
+// credential by the quota bucket each request counts against.
+type RecentRequestQuotaBuckets struct {
+	// General covers control-plane calls, CLIProxy-internal calls (usage
+	// polls, weekly starter, operator verification), and requests whose model
+	// belongs to no weekly bucket.
+	General RecentRequestCounts `json:"general"`
+	// Gemini covers requests counted against the gemini-weekly bucket.
+	Gemini RecentRequestCounts `json:"gemini"`
+	// ThirdParty covers requests counted against the 3p-weekly bucket
+	// (Claude and GPT-OSS models).
+	ThirdParty RecentRequestCounts `json:"3p"`
 }
 
 // QuotaState contains limiter tracking data for a credential.
@@ -493,32 +543,65 @@ func (a *Auth) ensureRecentRequestBucket(now time.Time) *recentRequestBucket {
 		bucket.failed = 0
 		bucket.controlPlane = 0
 		bucket.proxyRejected = 0
+		bucket.quota = [recentQuotaBucketCount]recentRequestCounts{}
 	}
 	return bucket
 }
 
-func (a *Auth) recordRecentRequest(now time.Time, success bool) {
+func (b *recentRequestBucket) quotaCounts(quota recentQuotaBucket) *recentRequestCounts {
+	if b == nil || quota < 0 || quota >= recentQuotaBucketCount {
+		return nil
+	}
+	return &b.quota[quota]
+}
+
+func (a *Auth) recordRecentRequest(now time.Time, success bool, quota recentQuotaBucket) {
 	bucket := a.ensureRecentRequestBucket(now)
 	if bucket == nil {
 		return
 	}
+	counts := bucket.quotaCounts(quota)
 	if success {
 		bucket.success++
+		if counts != nil {
+			counts.success++
+		}
 		return
 	}
 	bucket.failed++
-}
-
-func (a *Auth) recordRecentControlPlane(now time.Time) {
-	if bucket := a.ensureRecentRequestBucket(now); bucket != nil {
-		bucket.controlPlane++
+	if counts != nil {
+		counts.failed++
 	}
 }
 
-func (a *Auth) recordRecentProxyRejected(now time.Time) {
-	if bucket := a.ensureRecentRequestBucket(now); bucket != nil {
-		bucket.proxyRejected++
+func (a *Auth) recordRecentControlPlane(now time.Time, success bool, quota recentQuotaBucket) {
+	bucket := a.ensureRecentRequestBucket(now)
+	if bucket == nil {
+		return
 	}
+	bucket.controlPlane++
+	if counts := bucket.quotaCounts(quota); counts != nil {
+		if success {
+			counts.success++
+		} else {
+			counts.failed++
+		}
+	}
+}
+
+func (a *Auth) recordRecentProxyRejected(now time.Time, quota recentQuotaBucket) {
+	bucket := a.ensureRecentRequestBucket(now)
+	if bucket == nil {
+		return
+	}
+	bucket.proxyRejected++
+	if counts := bucket.quotaCounts(quota); counts != nil {
+		counts.proxyRejected++
+	}
+}
+
+func recentRequestCountsView(c recentRequestCounts) RecentRequestCounts {
+	return RecentRequestCounts{Success: c.success, Failed: c.failed, ProxyRejected: c.proxyRejected}
 }
 
 func (a *Auth) RecentRequestsSnapshot(now time.Time) []RecentRequestBucket {
@@ -527,6 +610,7 @@ func (a *Auth) RecentRequestsSnapshot(now time.Time) []RecentRequestBucket {
 		return out
 	}
 
+	splitQuota := isAntigravityProvider(a.Provider)
 	currentBucketID := recentRequestBucketID(now)
 	for i := recentRequestBucketCount - 1; i >= 0; i-- {
 		bucketID := currentBucketID - int64(i)
@@ -540,6 +624,15 @@ func (a *Auth) RecentRequestsSnapshot(now time.Time) []RecentRequestBucket {
 			entry.Failed = bucket.failed
 			entry.ControlPlane = bucket.controlPlane
 			entry.ProxyRejected = bucket.proxyRejected
+		}
+		if splitQuota {
+			quota := RecentRequestQuotaBuckets{}
+			if bucket.bucketID == bucketID {
+				quota.General = recentRequestCountsView(bucket.quota[recentQuotaGeneral])
+				quota.Gemini = recentRequestCountsView(bucket.quota[recentQuotaGemini])
+				quota.ThirdParty = recentRequestCountsView(bucket.quota[recentQuotaThirdParty])
+			}
+			entry.QuotaBuckets = &quota
 		}
 		out = append(out, entry)
 	}
