@@ -548,6 +548,11 @@ type CodexConfig struct {
 	// ModelLevelCooling scopes Codex usage_limit_reached quota cooldowns to the requested model
 	// rather than cooling down the entire credential across all sibling models.
 	ModelLevelCooling bool `yaml:"model-level-cooling" json:"model-level-cooling"`
+	// AllowCreditUsage is the default for Codex OAuth credentials without their own
+	// allow_credit_usage setting. When false, a credential whose 5-hour or weekly window
+	// is used up stops receiving requests until the window resets, instead of Codex
+	// billing the account's credit balance. Default is false.
+	AllowCreditUsage bool `yaml:"allow-credit-usage,omitempty" json:"allow-credit-usage,omitempty"`
 	// LiveMediaRelay terminates and relays Codex Live WebRTC media in this process.
 	LiveMediaRelay CodexLiveMediaRelayConfig `yaml:"live-media-relay" json:"live-media-relay"`
 	// ResponseSteering enables full-duplex Codex WebSockets, bound to one
