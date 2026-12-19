@@ -719,6 +719,17 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		entry["use_once_target"] = auth.Metadata[coreauth.MetadataUseOnceTarget]
 		entry["routing_stopped"] = coreauth.UseOnceStopped(auth)
 		entry["subscription_lapsed"] = coreauth.ClaudeSubscriptionLapsed(auth)
+		if phase := coreauth.UseOncePhase(auth); phase != "" {
+			entry["use_once_phase"] = phase
+		}
+		if steps, step, ok := coreauth.UseOncePlanState(auth); ok {
+			entry["use_once_plan"] = steps
+			entry["use_once_step"] = step
+		}
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
+			entry["allow_credit_usage"] = h.authManager.CodexCreditUsageAllowed(auth)
+			entry["credit_gate_held"] = coreauth.CodexCreditGateHolding(auth, time.Now())
+		}
 	}
 	entry["failed"] = auth.Failed
 	entry["recent_requests"] = auth.RecentRequestsSnapshot(time.Now())

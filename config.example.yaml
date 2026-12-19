@@ -1408,6 +1408,12 @@ oauth:
       # Identifier (agent_name_hint and User-Agent prefix) for Sign in with ChatGPT (SIWC) OAuth and API requests.
       signin-with-chatgpt-identifier: "CLIProxyAPI"
 
+      # Default for Codex OAuth credentials without their own "allow_credit_usage" setting.
+      # When false, a credential whose 5-hour or weekly window is used up stops receiving
+      # requests until the window resets, instead of Codex billing the account's credit balance.
+      # Default: false
+      # allow-credit-usage: false
+
       # Default headers for Codex OAuth model requests.
       # These are used only for file-backed/OAuth Codex requests when the client
       # does not send the header. `user-agent` applies to HTTP and websocket requests;

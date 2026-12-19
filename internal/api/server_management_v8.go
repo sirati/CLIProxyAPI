@@ -72,6 +72,8 @@ func (s *Server) registerManagementV8Routes() {
 	v8.PATCH("/credentials/fields", s.mgmt.PatchAuthFileFields)
 	v8.POST("/credentials/refresh", s.mgmt.RefreshAuthFiles)
 	v8.POST("/credentials/use-once", s.mgmt.StartUseOnce)
+	v8.DELETE("/credentials/use-once", s.mgmt.CancelUseOnce)
+	v8.PUT("/credentials/credit-usage", s.mgmt.SetCodexCreditUsage)
 	v8.GET("/credentials/banked-reset", s.mgmt.BankedReset)
 	v8.PUT("/credentials/banked-reset", s.mgmt.BankedReset)
 	v8.POST("/credentials/verify", s.mgmt.VerifyAuthFileV8)

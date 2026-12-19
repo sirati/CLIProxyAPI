@@ -66,6 +66,9 @@ type usageGuardSettings struct {
 	hasLastRemaining bool
 	// retired keeps the credential out of routing until explicitly restarted.
 	retired bool
+	// resetStep is set while a use-once plan waits on a weekly reset step;
+	// the credential receives no requests meanwhile.
+	resetStep bool
 }
 
 func usageGuardSettingsOf(auth *Auth) (usageGuardSettings, bool) {
@@ -81,6 +84,13 @@ func usageGuardSettingsOf(auth *Auth) (usageGuardSettings, bool) {
 		if target, ok := metadataNumber(auth.Metadata[MetadataUseOnceTarget]); ok {
 			settings.minRemaining, settings.hasMinRemaining = target, target > 0
 		}
+		if steps, index, ok := useOncePlanOf(auth); ok {
+			if step := steps[index]; step.Action == UseOnceStepReset {
+				settings.resetStep = true
+			} else {
+				settings.minRemaining, settings.hasMinRemaining = step.Target, step.Target > 0
+			}
+		}
 	}
 	if settings.hasMinRemaining && settings.minRemaining <= 0 {
 		settings.hasMinRemaining = false
@@ -91,7 +101,7 @@ func usageGuardSettingsOf(auth *Auth) (usageGuardSettings, bool) {
 // UseOnceStopped reports a persistent routing stop, independently of login status.
 func UseOnceStopped(auth *Auth) bool {
 	settings, _ := usageGuardSettingsOf(auth)
-	return settings.useOnce && settings.retired
+	return settings.useOnce && (settings.retired || settings.resetStep)
 }
 
 type usageGuardAction int
@@ -226,6 +236,8 @@ type usageGuard struct {
 	codexUsage    map[string]map[string]string
 	wake          chan string
 	probeFailures map[string]usageProbeFailure
+	// planResets marks credentials with a use-once reset redemption in flight.
+	planResets sync.Map
 }
 
 type usageDeadline struct {
@@ -417,6 +429,7 @@ func (m *Manager) applyUsageCheck(ctx context.Context, guard *usageGuard, auth *
 	guard.clearUsageFailure(auth.ID)
 	reset := guard.observeCodexUsage(auth, observation.signals)
 	m.applyUsageObservation(ctx, auth, observation)
+	m.checkCodexCreditGate(ctx, auth, observation)
 	if ClaudeSubscriptionLapsed(auth) {
 		log.Infof("usage guard: %s subscription works again, resuming request routing", auth.ID)
 		m.setClaudeSubscriptionLapse(ctx, auth.ID, false)
@@ -424,6 +437,10 @@ func (m *Manager) applyUsageCheck(ctx context.Context, guard *usageGuard, auth *
 	remaining := 100 - observation.weeklyUsed
 	if settings.useOnce && settings.retired {
 		return reset // Keep observing usage without restarting request routing.
+	}
+	if settings.useOnce && settings.resetStep {
+		m.runUseOnceResetStep(ctx, guard, auth.ID, remaining)
+		return reset
 	}
 	decision := decideUsageGuard(settings, remaining)
 	if observation.week != nil && guard.ctx != nil && observation.week.Used > 0 {
@@ -444,7 +461,9 @@ func (m *Manager) applyUsageCheck(ctx context.Context, guard *usageGuard, auth *
 	}
 	switch decision.action {
 	case usageGuardRetire:
-		m.retireUseOnce(ctx, guard, auth.ID, decision.reason)
+		if !m.advanceUseOncePlan(ctx, guard, auth.ID, decision.reason, remaining) {
+			m.retireUseOnce(ctx, guard, auth.ID, decision.reason)
+		}
 	case usageGuardHold:
 		if _, held := guard.held(auth.ID); !held {
 			log.Infof("usage guard: holding %s: %s", auth.ID, decision.reason)
