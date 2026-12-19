@@ -940,6 +940,10 @@ type RoutingConfig struct {
 	GeminiWeeklyStarter string `yaml:"gemini-weekly-starter,omitempty" json:"gemini-weekly-starter,omitempty"`
 	Agy3PWeeklyStarter  string `yaml:"agy-3p-weekly-starter,omitempty" json:"agy-3p-weekly-starter,omitempty"`
 	AgyUsagePolling     bool   `yaml:"agy-usage-polling,omitempty" json:"agy-usage-polling,omitempty"`
+	// Harness selects the external CLI binaries the weekly starters and agy
+	// usage polling run. The proxy runs none of them unless one of the
+	// features above is configured.
+	Harness HarnessConfig `yaml:"harness,omitempty" json:"harness,omitempty"`
 	// RecoveryNotifications adds opaque recovery IDs to unavailable-route errors.
 	RecoveryNotifications bool `yaml:"recovery-notifications,omitempty" json:"recovery-notifications,omitempty"`
 	// Strategy selects the credential selection strategy.

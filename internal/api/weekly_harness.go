@@ -22,6 +22,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/harness"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/openai"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -89,10 +91,18 @@ func (s *Server) runWeeklyHarness(ctx context.Context, a *auth.Auth, model strin
 			log.Warn("weekly starter: listener close failed")
 		}
 	}()
-	return weeklyCLI(ctx, a.Provider, model, "http://"+listener.Addr().String(), key, &answered)
+	return weeklyCLI(ctx, s.getConfig(), a.Provider, model, "http://"+listener.Addr().String(), key, &answered)
 }
 
-func weeklyCLI(ctx context.Context, provider, model, base, key string, answered *atomic.Int32) error {
+func weeklyCLI(ctx context.Context, cfg *config.Config, provider, model, base, key string, answered *atomic.Int32) error {
+	name := harness.Codex
+	if provider == "antigravity" {
+		name = harness.Agy
+	}
+	bin, err := harness.Resolve(cfg, name)
+	if err != nil {
+		return err
+	}
 	dir, err := os.MkdirTemp("", "weekly-cli-")
 	if err != nil {
 		return err
@@ -108,9 +118,7 @@ func weeklyCLI(ctx context.Context, provider, model, base, key string, answered 
 			env = append(env, name+"="+value)
 		}
 	}
-	bin := "codex"
 	if provider == "antigravity" {
-		bin = "/run/wrappers/bin/agy-namespace"
 		relay := base + "/agy/" + uuid.NewString()
 		env = append(env, "CLOUD_CODE_URL="+relay, "AICODE_ENDPOINT_URL="+relay, "BAICODE_ENDPOINT_URL="+relay, "USER_INFO_OVERRIDE_URL="+relay+"/oauth2/v2/userinfo", "AGY_ACP_FORCE_FILE_STORAGE=1", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
 		data := filepath.Join(dir, ".gemini", "antigravity-cli")
