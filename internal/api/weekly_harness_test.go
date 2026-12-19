@@ -105,7 +105,7 @@ data: {"type":"response.completed","response":{"id":"resp_a","status":"completed
 				}
 			}))
 			defer srv.Close()
-			if err := weeklyCLI(t.Context(), tc.provider, tc.model, srv.URL, "fixture", &answered); err != nil {
+			if err := weeklyCLI(t.Context(), nil, tc.provider, tc.model, srv.URL, "fixture", &answered); err != nil {
 				t.Fatal(err)
 			}
 		})

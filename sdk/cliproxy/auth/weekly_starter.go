@@ -11,6 +11,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/harness"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	log "github.com/sirupsen/logrus"
 )
@@ -57,6 +58,9 @@ func waitWeeklyStarterDelay(ctx context.Context, delay time.Duration) bool {
 func (m *Manager) agyUsageEnabled(a *Auth) bool {
 	cfg := m.runtimeConfigSnapshot()
 	if cfg == nil || !cfg.Antigravity.Relay.Enabled || (!cfg.Routing.AgyUsagePolling && strings.TrimSpace(cfg.Routing.GeminiWeeklyStarter) == "" && strings.TrimSpace(cfg.Routing.Agy3PWeeklyStarter) == "") {
+		return false
+	}
+	if !harness.Runnable(cfg, harness.Agy) {
 		return false
 	}
 	if a.Disabled || a.Status == StatusDisabled || a.AuthKind() != AuthKindOAuth || a.RequiresSignIn || hasAntigravityTOSViolation(a) || hasUnauthorizedAuthFailure(a) || hasTerminalAccountSuspension(a) {
@@ -108,7 +112,11 @@ func (m *Manager) starterModelForChannel(a *Auth, channel string) string {
 		return ""
 	}
 	if a.Provider == "codex" && channel == "" {
-		return strings.TrimSpace(cfg.Routing.CodexWeeklyStarter)
+		model := strings.TrimSpace(cfg.Routing.CodexWeeklyStarter)
+		if model == "" || !harness.Runnable(cfg, harness.Codex) {
+			return ""
+		}
+		return model
 	}
 	if a.Provider == "antigravity" && m.agyUsageEnabled(a) {
 		if channel == agy3PWeeklyChannel {

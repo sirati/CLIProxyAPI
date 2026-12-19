@@ -27,6 +27,9 @@ let
   bridgeSocketHost = "${bridgeHostDir}/api.sock";
   bridgeContainerDir = "/run/cliproxyapi-bridge";
   bridgeSocketContainer = "${bridgeContainerDir}/api.sock";
+  harnessPackages =
+    lib.optional cfg.harnesses.codex.enable cfg.harnesses.codex.package
+    ++ lib.optional cfg.harnesses.claude.enable cfg.harnesses.claude.package;
   peerInterfaces = lib.unique (
     [ "tailscale0" ] ++ cfg.extraPeerInterfaces ++ (map (iface: "mv-${iface}") cfg.extraMacvlans)
   );
@@ -229,6 +232,32 @@ in
       default = "";
       description = "Extra top-level YAML appended when initializing config.yaml on first boot.";
     };
+
+    # External CLIs that CLIProxyAPI features run inside the container
+    # (routing.codex-weekly-starter, routing.gemini-weekly-starter,
+    # routing.agy-3p-weekly-starter, routing.agy-usage-polling). None is
+    # installed unless enabled. Package defaults come from the host's pkgs, so
+    # a host overlay that replaces pkgs.codex, pkgs.claude-code or
+    # pkgs.antigravity-cli is picked up automatically.
+    harnesses = {
+      codex = {
+        enable = lib.mkEnableOption "the Codex CLI inside the container (codex weekly starter)";
+        package = lib.mkPackageOption pkgs "codex" { };
+      };
+      claude = {
+        enable = lib.mkEnableOption "the Claude Code CLI inside the container";
+        package = lib.mkPackageOption pkgs "claude-code" { };
+      };
+      agy = {
+        enable = lib.mkEnableOption "the sandboxed Antigravity CLI (agy-namespace) inside the container (agy usage polling and weekly starters)";
+        package = lib.mkPackageOption pkgs "antigravity-cli" { };
+        supportedVersions = lib.mkOption {
+          type = lib.types.nullOr (lib.types.listOf lib.types.str);
+          default = null;
+          description = "Overrides programs.agy.supportedVersions inside the container; null keeps the agy module's default.";
+        };
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -319,6 +348,8 @@ in
       config =
         { config, pkgs, ... }:
         {
+          imports = [ self.nixosModules.agy ];
+
           system.stateVersion = lib.mkDefault "24.11";
           networking.useHostResolvConf = lib.mkDefault true;
           networking.firewall = {
@@ -338,7 +369,21 @@ in
           environment.systemPackages = [
             cfg.package
             pkgs.tailscale
-          ];
+          ]
+          ++ harnessPackages;
+
+          # agy-namespace only: the proxy starts agy itself, so the interactive
+          # `agy` wrapper is not installed.
+          programs.agy = lib.mkIf cfg.harnesses.agy.enable (
+            {
+              enable = true;
+              package = cfg.harnesses.agy.package;
+              wrapper.enable = false;
+            }
+            // lib.optionalAttrs (cfg.harnesses.agy.supportedVersions != null) {
+              inherit (cfg.harnesses.agy) supportedVersions;
+            }
+          );
 
           systemd.services.cliproxyapi = {
             description = "CLIProxyAPI (containerized)";
@@ -351,6 +396,9 @@ in
               "tailscaled.service"
             ];
             wantedBy = [ "multi-user.target" ];
+            # Service PATH does not include system packages; codex and claude
+            # are looked up here, agy-namespace in /run/wrappers/bin.
+            path = harnessPackages;
             environment = lib.optionalAttrs (cfg.managementPanel != null) {
               MANAGEMENT_STATIC_PATH = "${cfg.managementPanel}";
             };
