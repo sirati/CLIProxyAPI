@@ -203,6 +203,17 @@ routing:
   # codex-weekly-starter: "gpt-6.3-astra"
   # gemini-weekly-starter: "gemini-4-neon-high"
   # agy-3p-weekly-starter: "claude-sonnet-5-5-low"
+  # The proxy runs a CLI only while one of the features above needs it, and
+  # only if the binary resolves (see GET /v8/management/server/harnesses).
+  # harness:
+  #   codex-command: "codex"          # bare names are looked up in PATH
+  #   # agy must run sandboxed: the relay environment variables redirect its
+  #   # Cloud Code, AICode and userinfo calls, but not its telemetry to
+  #   # play.googleapis.com. agy-namespace (nixosModules.agy) blocks the direct
+  #   # Google hosts in a private mount namespace. Looked up in PATH, then
+  #   # /run/wrappers/bin.
+  #   agy-command: "agy-namespace"
+  #   allow-unsandboxed-agy: false    # true permits an agy-command that is not agy-namespace
   strategy: "round-robin" # round-robin (default), weighted-round-robin, fill-first
   # weighted-round-robin uses each credential's integer weight (default 1, maximum 1,000,000).
   # Non-positive weights exclude the credential while this strategy is active.
