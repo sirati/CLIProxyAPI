@@ -297,6 +297,7 @@ in
       description = "Localhost socket bridge for CLIProxyAPI container (${cfg.containerName})";
       wantedBy = [ "sockets.target" ];
       listenStreams = [ "127.0.0.1:${toString cfg.hostPort}" ];
+      socketConfig.Backlog = 4096;
     };
 
     systemd.services."cliproxyapi-container-proxy-${cfg.containerName}" = {
@@ -310,7 +311,7 @@ in
         "container@${cfg.containerName}.service"
       ];
       serviceConfig = {
-        ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd ${bridgeSocketHost}";
+        ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --connections-max=4096 ${bridgeSocketHost}";
         PrivateTmp = true;
         PrivateNetwork = false;
       };
@@ -412,14 +413,32 @@ in
           };
 
           # Exposes container 127.0.0.1:<hostPort> ONLY over the bind-mounted Unix socket.
+          # Uses socket-activated systemd-socket-proxyd with Backlog=4096 instead of
+          # socat (whose default UNIX-LISTEN backlog is 5 and forks per connection,
+          # causing EAGAIN drops under concurrent request bursts).
+          systemd.sockets.cliproxyapi-bridge = {
+            description = "Unix socket for CLIProxyAPI container bridge";
+            wantedBy = [ "sockets.target" ];
+            listenStreams = [ bridgeSocketContainer ];
+            socketConfig = {
+              SocketMode = "0660";
+              Backlog = 4096;
+            };
+          };
+
           systemd.services.cliproxyapi-bridge = {
             description = "Unix socket bridge to container localhost CLIProxyAPI";
-            after = [ "cliproxyapi.service" ];
-            requires = [ "cliproxyapi.service" ];
-            wantedBy = [ "multi-user.target" ];
+            after = [
+              "cliproxyapi-bridge.socket"
+              "cliproxyapi.service"
+            ];
+            requires = [
+              "cliproxyapi-bridge.socket"
+              "cliproxyapi.service"
+            ];
             serviceConfig = {
-              ExecStart = "${pkgs.socat}/bin/socat UNIX-LISTEN:${bridgeSocketContainer},fork,unlink-early,mode=0660 TCP:127.0.0.1:${toString cfg.hostPort}";
-              Restart = "always";
+              ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --connections-max=4096 127.0.0.1:${toString cfg.hostPort}";
+              Restart = "on-failure";
               RestartSec = 2;
             };
           };
