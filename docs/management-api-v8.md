@@ -220,8 +220,12 @@ The Antigravity relay (`oauth.providers.antigravity.relay`, documented in
 `config.example.yaml`) lets the official Antigravity CLI (agy) run in
 Google-account mode against the proxy. Each relayed call runs through the
 normal credential pipeline. Pooling several credentials needs
-`routing.session-affinity: true`: each agy instance (`/agy/<instance>/...`) is
-then one session bound to one account. While the relay is enabled,
+`routing.session-affinity: true`: each agy instance (`/agy/<instance>/...` or
+`/agy/<instance>/model/<model>/...`) is then one session bound to one account.
+When `/model/<model>` is present, model-less startup control-plane calls
+(`userinfo`, `loadCodeAssist`, `fetchConfig`, `fetchAvailableModels`) select an
+account that can serve `<model>` immediately instead of waiting for the first
+generation request. While the relay is enabled,
 `/requests/api-call` refuses Antigravity credentials with 403, since only the
 official CLI may call Google with them.
 

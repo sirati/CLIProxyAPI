@@ -2849,7 +2849,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
 		}
 		if opts.Passthrough != nil && strings.TrimSpace(model) == "" && isBuiltInSelector(selector) {
-			selectorAuths = preferUnexhaustedPassthroughControlPlaneAuths(selectorAuths, now)
+			selectorAuths = selectPassthroughControlPlaneAuths(ctx, selectorAuths, opts, now)
 		}
 		selected, errPick = selector.Pick(selectorCtx, provider, selectionArgForSelector(selector, model), opts, selectorAuths)
 		if errPick != nil {
@@ -3424,7 +3424,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 			}
 		}
 		if opts.Passthrough != nil && strings.TrimSpace(model) == "" && isBuiltInSelector(selector) {
-			selectorAuths = preferUnexhaustedPassthroughControlPlaneAuths(selectorAuths, now)
+			selectorAuths = selectPassthroughControlPlaneAuths(ctx, selectorAuths, opts, now)
 		}
 		selected, errPick = selector.Pick(selectorCtx, "mixed", selectionArgForSelector(selector, model), opts, selectorAuths)
 		if errPick != nil {
