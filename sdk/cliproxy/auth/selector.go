@@ -2058,7 +2058,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			return nil, errAvailable
 		}
 		if opts.Passthrough != nil && strings.TrimSpace(model) == "" {
-			fallbackAuths = preferUnexhaustedPassthroughControlPlaneAuths(fallbackAuths, now)
+			fallbackAuths = selectPassthroughControlPlaneAuths(ctx, fallbackAuths, opts, now)
 		}
 		entry.Debugf("session-affinity: no session ID extracted, falling back to default selector | provider=%s model=%s", provider, model)
 		return s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
@@ -2072,7 +2072,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	}
 	fallbackAuths := highestPriorityAuths(available)
 	if opts.Passthrough != nil && strings.TrimSpace(model) == "" {
-		fallbackAuths = preferUnexhaustedPassthroughControlPlaneAuths(fallbackAuths, now)
+		fallbackAuths = selectPassthroughControlPlaneAuths(ctx, fallbackAuths, opts, now)
 	}
 
 	modelKey := sessionAffinityModelKey(model, opts)

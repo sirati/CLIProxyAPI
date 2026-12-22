@@ -368,3 +368,75 @@ func TestClaudeWeeklyResetFirst_AntigravityPicksSoonestBucketAndRebindsPreGenera
 		t.Fatalf("turn 2 Pick = %q, want sticky ag-soon", turn2Auth.ID)
 	}
 }
+
+func TestClaudeWeeklyResetFirst_AntigravityStartupModelHintPicksSoonestWithoutRebind(t *testing.T) {
+	antigravityrelay.ResetQuotaForTest()
+	antigravityrelay.ResetIsolationForTest()
+	t.Cleanup(func() {
+		antigravityrelay.ResetQuotaForTest()
+		antigravityrelay.ResetIsolationForTest()
+	})
+
+	now := time.Now().UTC()
+	soon := now.Add(48 * time.Hour).Format(time.RFC3339)
+	late := now.Add(144 * time.Hour).Format(time.RFC3339)
+	exhausted := now.Add(24 * time.Hour).Format(time.RFC3339)
+
+	antigravityrelay.CaptureQuota("ag-exhausted", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0,"resetTime":"`+exhausted+`"}]},{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0,"resetTime":"`+exhausted+`"}]}]}`,
+	))
+	antigravityrelay.CaptureQuota("ag-soon", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0,"resetTime":"`+soon+`"}]},{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.74,"resetTime":"`+soon+`"}]}]}`,
+	))
+	antigravityrelay.CaptureQuota("ag-late", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.4,"resetTime":"`+late+`"}]},{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.82,"resetTime":"`+late+`"}]}]}`,
+	))
+
+	auths := []*Auth{
+		{ID: "ag-exhausted", Provider: "antigravity", Status: StatusActive},
+		{ID: "ag-soon", Provider: "antigravity", Status: StatusActive},
+		{ID: "ag-late", Provider: "antigravity", Status: StatusActive},
+	}
+	selector := NewSessionAffinitySelector(NewClaudeWeeklyResetFirstSelector(&WeightedRoundRobinSelector{}))
+	headers := http.Header{"X-Session-Id": []string{"agy-relay:s:inst-opus-hint"}}
+
+	// With the startup URL model hint, loadCodeAssist picks ag-soon right away.
+	startupOpts := cliproxyexecutor.Options{
+		Headers: headers,
+		Metadata: map[string]any{
+			cliproxyexecutor.AntigravityStartupModelHintMetadataKey: "claude-opus-5-5",
+		},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{
+			API:  antigravityrelay.APICloudCode,
+			Call: antigravityrelay.MethodLoadCodeAssist,
+		},
+	}
+	startupAuth, err := selector.Pick(context.Background(), "antigravity", "", startupOpts, auths)
+	if err != nil {
+		t.Fatalf("startup Pick error = %v", err)
+	}
+	if startupAuth.ID != "ag-soon" {
+		t.Fatalf("startup Pick = %q, want ag-soon", startupAuth.ID)
+	}
+
+	// Turn 1 hits ag-soon directly with no cross-account failover rebind.
+	turn1Opts := cliproxyexecutor.Options{
+		Headers:  headers,
+		Metadata: map[string]any{},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{
+			API:  antigravityrelay.APICloudCode,
+			Call: "streamGenerateContent",
+			Body: []byte(`{"model":"claude-opus-5-5-high"}`),
+		},
+	}
+	turn1Auth, err := selector.Pick(context.Background(), "antigravity", "claude-opus-5-5-high", turn1Opts, auths)
+	if err != nil {
+		t.Fatalf("turn 1 Pick error = %v", err)
+	}
+	if turn1Auth.ID != "ag-soon" {
+		t.Fatalf("turn 1 Pick = %q, want ag-soon", turn1Auth.ID)
+	}
+	if xa, _ := turn1Opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); xa {
+		t.Fatal("expected CrossAccountFailoverMetadataKey=false because startup already picked ag-soon")
+	}
+}
