@@ -55,7 +55,13 @@ func (s *ClaudeWeeklyResetFirstSelector) Pick(ctx context.Context, provider, mod
 		return nil, err
 	}
 
-	picked, open, resetAt := s.rankWeeklyCandidates(available, model, now)
+	rankModel := strings.TrimSpace(model)
+	if opts.Passthrough != nil && rankModel == "" {
+		available = selectPassthroughControlPlaneAuths(ctx, available, opts, now)
+		rankModel = passthroughStartupModelHint(opts)
+	}
+
+	picked, open, resetAt := s.rankWeeklyCandidates(available, rankModel, now)
 	if picked != nil {
 		selectorLogEntry(ctx).Debugf("claude-weekly-reset-first: picked %s, weekly window resets %s", picked.ID, resetAt.Format(time.RFC3339))
 		return picked, nil

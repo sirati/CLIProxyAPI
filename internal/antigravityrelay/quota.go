@@ -639,17 +639,50 @@ func sameQuotaBucket(failed, candidate ModelQuota) bool {
 	return failed.RemainingFraction == nil && candidate.RemainingFraction == nil
 }
 
+var effortTierSuffixes = []string{"-low", "-medium", "-high", "-xhigh"}
+
 func effortSiblingModels(modelKey string) []string {
 	out := []string{modelKey}
-	for _, suffix := range []string{"-low", "-medium", "-high", "-xhigh"} {
+	for _, suffix := range effortTierSuffixes {
 		if stem, ok := strings.CutSuffix(modelKey, suffix); ok && stem != "" {
-			for _, siblingSuffix := range []string{"-low", "-medium", "-high", "-xhigh"} {
+			if !slices.Contains(out, stem) {
+				out = append(out, stem)
+			}
+			for _, siblingSuffix := range effortTierSuffixes {
 				cand := stem + siblingSuffix
 				if !slices.Contains(out, cand) {
 					out = append(out, cand)
 				}
 			}
 			break
+		}
+	}
+	return out
+}
+
+// EffortSiblingModels returns modelKey together with its Antigravity effort-tier
+// siblings (both the bare stem and -low/-medium/-high/-xhigh variants) for quota
+// and cooldown lookups.
+func EffortSiblingModels(modelKey string) []string {
+	modelKey = strings.ToLower(strings.TrimSpace(modelKey))
+	if modelKey == "" {
+		return nil
+	}
+	stem := modelKey
+	for _, suffix := range effortTierSuffixes {
+		if cut, ok := strings.CutSuffix(modelKey, suffix); ok && cut != "" {
+			stem = cut
+			break
+		}
+	}
+	out := []string{modelKey}
+	if !slices.Contains(out, stem) {
+		out = append(out, stem)
+	}
+	for _, suffix := range effortTierSuffixes {
+		cand := stem + suffix
+		if !slices.Contains(out, cand) {
+			out = append(out, cand)
 		}
 	}
 	return out
@@ -961,17 +994,41 @@ func ModelQuotaExhaustedUntil(authID, model string, now time.Time) (time.Time, b
 	if rec, ok := ex.models[modelKey]; ok && rec.ExhaustedUntil.After(now) {
 		return rec.ExhaustedUntil, true
 	}
+	siblings := EffortSiblingModels(modelKey)
+	for _, sibling := range siblings {
+		if sibling == modelKey {
+			continue
+		}
+		if rec, ok := ex.models[sibling]; ok && rec.ExhaustedUntil.After(now) {
+			return rec.ExhaustedUntil, true
+		}
+	}
 	snap := entryLocked(authID).snapshot
+	matchedExact := false
 	for _, item := range snap.Models.Items {
 		if !strings.EqualFold(strings.TrimSpace(item.Model), modelKey) {
 			continue
 		}
+		matchedExact = true
 		if item.RemainingFraction != nil && *item.RemainingFraction <= 0 {
 			if resetAt, ok := parseRFC3339Ptr(item.ResetTime); ok && resetAt.After(now) {
 				return resetAt, true
 			}
 		}
 		break
+	}
+	if !matchedExact {
+		for _, item := range snap.Models.Items {
+			itemKey := strings.ToLower(strings.TrimSpace(item.Model))
+			if !slices.Contains(siblings, itemKey) {
+				continue
+			}
+			if item.RemainingFraction != nil && *item.RemainingFraction <= 0 {
+				if resetAt, ok := parseRFC3339Ptr(item.ResetTime); ok && resetAt.After(now) {
+					return resetAt, true
+				}
+			}
+		}
 	}
 	if weeklyID, fiveHourID := WeeklyBucketIDForModel(modelKey); weeklyID != "" {
 		var latest time.Time
@@ -1028,17 +1085,36 @@ func WeeklyBucketReset(authID, model string, now time.Time) (resetAt time.Time, 
 	if now.IsZero() {
 		now = quotaNow().UTC()
 	}
+	if _, exhausted := ModelQuotaExhaustedUntil(authID, modelKey, now); exhausted {
+		return time.Time{}, true, false
+	}
 	snap := EffectiveQuota(authID, now)
+	siblings := EffortSiblingModels(modelKey)
+	matchedExact := false
 	for _, item := range snap.Models.Items {
 		if !strings.EqualFold(strings.TrimSpace(item.Model), modelKey) {
 			continue
 		}
+		matchedExact = true
 		if item.RemainingFraction != nil && *item.RemainingFraction <= 0 {
 			if rt, ok := parseRFC3339Ptr(item.ResetTime); ok && rt.After(now) {
 				return time.Time{}, true, false
 			}
 		}
 		break
+	}
+	if !matchedExact {
+		for _, item := range snap.Models.Items {
+			itemKey := strings.ToLower(strings.TrimSpace(item.Model))
+			if !slices.Contains(siblings, itemKey) {
+				continue
+			}
+			if item.RemainingFraction != nil && *item.RemainingFraction <= 0 {
+				if rt, ok := parseRFC3339Ptr(item.ResetTime); ok && rt.After(now) {
+					return time.Time{}, true, false
+				}
+			}
+		}
 	}
 	var weeklyReset time.Time
 	var weeklyRunning bool

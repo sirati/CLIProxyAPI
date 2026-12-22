@@ -2085,3 +2085,74 @@ func TestAntigravityRelay_FetchConfigCacheAndControlPlaneMetrics(t *testing.T) {
 		t.Fatalf("control-plane counters after 3 fetchConfigs = (success=%d, failed=%d), want (3, 0)", cred.ControlPlaneSuccess, cred.ControlPlaneFailed)
 	}
 }
+
+func TestAntigravityRelay_StartupModelHintURLRoutesStartupToTargetBucket(t *testing.T) {
+	upstream := newFakeCloudCode(t, nil)
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{
+		credentials: []*auth.Auth{
+			relayCredential("ag-exhausted", "exhausted@example.com", "token-exhausted"),
+			relayCredential("ag-soon", "soon@example.com", "token-soon"),
+			relayCredential("ag-late", "late@example.com", "token-late"),
+		},
+	})
+	rt.manager.SetSelector(auth.NewSessionAffinitySelectorWithConfig(auth.SessionAffinityConfig{
+		Fallback: auth.NewClaudeWeeklyResetFirstSelector(&auth.RoundRobinSelector{}),
+		TTL:      time.Hour,
+	}))
+
+	now := time.Now().UTC()
+	exhausted := now.Add(24 * time.Hour).Format(time.RFC3339)
+	soon := now.Add(48 * time.Hour).Format(time.RFC3339)
+	late := now.Add(144 * time.Hour).Format(time.RFC3339)
+
+	antigravityrelay.CaptureQuota("ag-exhausted", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0,"resetTime":"`+exhausted+`"}]},{"displayName":"Claude","buckets":[{"bucketId":"3p-weekly","remainingFraction":0,"resetTime":"`+exhausted+`"}]}]}`,
+	))
+	antigravityrelay.CaptureQuota("ag-soon", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0,"resetTime":"`+soon+`"}]},{"displayName":"Claude","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.74,"resetTime":"`+soon+`"}]}]}`,
+	))
+	antigravityrelay.CaptureQuota("ag-late", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.5,"resetTime":"`+late+`"}]},{"displayName":"Claude","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.82,"resetTime":"`+late+`"}]}]}`,
+	))
+
+	// Invalid model path segment must be rejected with 404.
+	if resp, _ := rt.agy(t, relayRequest{
+		method: http.MethodGet,
+		path:   "/agy/hint-bad/model/bad$model/oauth2/v2/userinfo",
+	}); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("invalid model segment status = %d, want 404", resp.StatusCode)
+	}
+
+	// Startup control-plane calls targeting claude-opus-5-5 select ag-soon immediately
+	// (despite ag-soon's Gemini bucket being exhausted) and stay on ag-soon for Turn 1.
+	for _, call := range []relayRequest{
+		{method: http.MethodGet, path: "/agy/hint-claude/model/claude-opus-5-5/oauth2/v2/userinfo"},
+		{method: http.MethodPost, path: "/agy/hint-claude/model/claude-opus-5-5/v1internal:loadCodeAssist", body: `{}`},
+		{method: http.MethodGet, path: "/agy/hint-claude/model/claude-opus-5-5/v1alpha:fetchConfig"},
+		{method: http.MethodPost, path: "/agy/hint-claude/model/claude-opus-5-5/v1internal:streamGenerateContent?alt=sse", body: `{"model":"claude-opus-5-5-high","request":{"contents":[]}}`},
+	} {
+		resp, body := rt.agy(t, call)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s %s = %d %s, want 200", call.method, call.path, resp.StatusCode, body)
+		}
+	}
+	for idx, tok := range upstream.tokens() {
+		if tok != "token-soon" {
+			t.Fatalf("claude startup call[%d] used token %q, want token-soon (all tokens=%v)", idx, tok, upstream.tokens())
+		}
+	}
+
+	// A second instance targeting gemini-4-neon selects ag-late immediately on userinfo
+	// because ag-soon's Gemini bucket is exhausted.
+	beforeGemini := len(upstream.snapshot())
+	if resp, body := rt.agy(t, relayRequest{
+		method: http.MethodGet,
+		path:   "/agy/hint-gemini/model/gemini-4-neon/oauth2/v2/userinfo",
+	}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("gemini userinfo = %d %s, want 200", resp.StatusCode, body)
+	}
+	geminiCalls := upstream.snapshot()[beforeGemini:]
+	if len(geminiCalls) != 1 || geminiCalls[0].Token != "token-late" {
+		t.Fatalf("gemini startup userinfo = %+v, want token-late", geminiCalls)
+	}
+}

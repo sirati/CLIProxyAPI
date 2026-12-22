@@ -1,10 +1,12 @@
 package auth
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 func TestPreferUnexhaustedPassthroughControlPlaneAuthsAvoidsFullyExhaustedAccount(t *testing.T) {
@@ -121,5 +123,86 @@ func TestPreferUnexhaustedPassthroughControlPlaneAuthsPrefersFewestExhaustedBuck
 			ids = append(ids, a.ID)
 		}
 		t.Fatalf("preferUnexhaustedPassthroughControlPlaneAuths() = %v, want [ag-gemini-ready-1 ag-gemini-ready-2]", ids)
+	}
+}
+
+func TestSelectPassthroughControlPlaneAuthsUsesStartupModelHint(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	antigravityrelay.ResetQuotaForTest()
+	t.Cleanup(antigravityrelay.ResetQuotaForTest)
+
+	// ag-claude-only: Gemini exhausted, Claude available.
+	if !antigravityrelay.CaptureQuota("ag-claude-only", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(`{
+		"groups": [
+			{"displayName": "Gemini", "buckets": [{"bucketId": "gemini-weekly", "remainingFraction": 0, "resetTime": "2026-12-15T12:00:00Z"}]},
+			{"displayName": "Claude", "buckets": [{"bucketId": "3p-weekly", "remainingFraction": 0.7, "resetTime": "2026-12-15T12:00:00Z"}]}
+		]
+	}`)) {
+		t.Fatal("failed to capture ag-claude-only quota")
+	}
+	// ag-gemini-only: Claude exhausted, Gemini available.
+	if !antigravityrelay.CaptureQuota("ag-gemini-only", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(`{
+		"groups": [
+			{"displayName": "Gemini", "buckets": [{"bucketId": "gemini-weekly", "remainingFraction": 0.9, "resetTime": "2026-12-15T12:00:00Z"}]},
+			{"displayName": "Claude", "buckets": [{"bucketId": "3p-weekly", "remainingFraction": 0, "resetTime": "2026-12-15T12:00:00Z"}]}
+		]
+	}`)) {
+		t.Fatal("failed to capture ag-gemini-only quota")
+	}
+
+	authClaude := &Auth{
+		ID:       "ag-claude-only",
+		Provider: "antigravity",
+		ModelStates: map[string]*ModelState{
+			"gemini-4-neon-xhigh": {Quota: QuotaState{Exceeded: true, NextRecoverAt: now.Add(time.Hour)}},
+		},
+	}
+	authGemini := &Auth{
+		ID:       "ag-gemini-only",
+		Provider: "antigravity",
+		ModelStates: map[string]*ModelState{
+			"claude-opus-5-5-high": {Quota: QuotaState{Exceeded: true, NextRecoverAt: now.Add(time.Hour)}},
+		},
+	}
+
+	claudeOpts := cliproxyexecutor.Options{
+		Metadata:    map[string]any{cliproxyexecutor.AntigravityStartupModelHintMetadataKey: "claude-opus-5-5"},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{API: antigravityrelay.APICloudCode, Call: antigravityrelay.MethodLoadCodeAssist},
+	}
+	gotClaude := selectPassthroughControlPlaneAuths(context.Background(), []*Auth{authClaude, authGemini}, claudeOpts, now)
+	if len(gotClaude) != 1 || gotClaude[0].ID != "ag-claude-only" {
+		t.Fatalf("claude hint selected %v, want [ag-claude-only]", gotClaude)
+	}
+
+	geminiOpts := cliproxyexecutor.Options{
+		Metadata:    map[string]any{cliproxyexecutor.AntigravityStartupModelHintMetadataKey: "gemini-4-neon"},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{API: antigravityrelay.APICloudCode, Call: antigravityrelay.MethodLoadCodeAssist},
+	}
+	gotGemini := selectPassthroughControlPlaneAuths(context.Background(), []*Auth{authClaude, authGemini}, geminiOpts, now)
+	if len(gotGemini) != 1 || gotGemini[0].ID != "ag-gemini-only" {
+		t.Fatalf("gemini hint selected %v, want [ag-gemini-only]", gotGemini)
+	}
+
+	// When every account is exhausted for the hinted model, fall back to the
+	// generic control-plane preference so startup still succeeds.
+	authBothExhausted := &Auth{
+		ID:       "ag-both-exhausted",
+		Provider: "antigravity",
+		ModelStates: map[string]*ModelState{
+			"claude-opus-5-5-high": {Quota: QuotaState{Exceeded: true, NextRecoverAt: now.Add(time.Hour)}},
+			"gemini-4-neon-xhigh":  {Quota: QuotaState{Exceeded: true, NextRecoverAt: now.Add(time.Hour)}},
+		},
+	}
+	if !antigravityrelay.CaptureQuota("ag-both-exhausted", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(`{
+		"groups": [
+			{"displayName": "Gemini", "buckets": [{"bucketId": "gemini-weekly", "remainingFraction": 0, "resetTime": "2026-12-15T12:00:00Z"}]},
+			{"displayName": "Claude", "buckets": [{"bucketId": "3p-weekly", "remainingFraction": 0, "resetTime": "2026-12-15T12:00:00Z"}]}
+		]
+	}`)) {
+		t.Fatal("failed to capture ag-both-exhausted quota")
+	}
+	gotFallback := selectPassthroughControlPlaneAuths(context.Background(), []*Auth{authBothExhausted, authGemini}, claudeOpts, now)
+	if len(gotFallback) != 1 || gotFallback[0].ID != "ag-gemini-only" {
+		t.Fatalf("all-exhausted claude hint fallback = %v, want [ag-gemini-only]", gotFallback)
 	}
 }

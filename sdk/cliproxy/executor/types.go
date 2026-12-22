@@ -111,6 +111,10 @@ const (
 	// CrossAccountFailoverMetadataKey indicates that the current execution attempt failed over
 	// to a different credential than the session's previously bound or attempted auth.
 	CrossAccountFailoverMetadataKey = "cross_account_failover"
+	// AntigravityStartupModelHintMetadataKey carries the target model encoded in an
+	// Antigravity relay URL (/agy/<instance>/model/<model>/...) so model-less startup
+	// control-plane calls select a credential able to serve that model from the start.
+	AntigravityStartupModelHintMetadataKey = "antigravity_startup_model_hint"
 )
 
 // Request encapsulates the translated payload that will be sent to a provider executor.

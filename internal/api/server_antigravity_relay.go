@@ -32,7 +32,8 @@ import (
 // The Antigravity relay lets the official Antigravity CLI (agy) run in
 // Google-account mode against this proxy:
 //
-//	CLOUD_CODE_URL=http://<proxy>/agy/<instance>  USER_INFO_OVERRIDE_URL=http://<proxy>/agy/<instance>/oauth2/v2/userinfo
+//	CLOUD_CODE_URL=http://<proxy>/agy/<instance>[/model/<model>]
+//	USER_INFO_OVERRIDE_URL=http://<proxy>/agy/<instance>[/model/<model>]/oauth2/v2/userinfo
 //
 // agy authenticates with a relay token (relay.client-tokens) or, when none is
 // configured, one of the proxy's client API keys. Each call becomes a
@@ -60,6 +61,10 @@ func (s *Server) registerAntigravityRelayRoutes() {
 	s.engine.POST("/agy/:instance/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
 	s.engine.GET("/agy/:instance/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
 	s.engine.GET("/agy/:instance/oauth2/v2/userinfo", s.handleAntigravityRelay(antigravityrelay.APIUserinfo))
+	s.engine.POST("/agy/:instance/model/:model/v1internal:method", s.handleAntigravityRelay(antigravityrelay.APICloudCode))
+	s.engine.POST("/agy/:instance/model/:model/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
+	s.engine.GET("/agy/:instance/model/:model/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
+	s.engine.GET("/agy/:instance/model/:model/oauth2/v2/userinfo", s.handleAntigravityRelay(antigravityrelay.APIUserinfo))
 }
 
 // isAntigravityRelayPath reports whether path is one of the relay routes.
@@ -108,6 +113,7 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 		}
 		relayCfg := cfg.Antigravity.Relay
 		instance := c.Param("instance")
+		hintModel := strings.TrimSpace(c.Param("model"))
 		call := ""
 		if api != antigravityrelay.APIUserinfo {
 			var ok bool
@@ -118,7 +124,7 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 				return
 			}
 		}
-		if !validAntigravityRelayInstance(instance) {
+		if !validAntigravityRelayInstance(instance) || (hintModel != "" && !validAntigravityRelayInstance(hintModel)) {
 			closeUnconsumedRequestOnAbort(c)
 			c.AbortWithStatus(http.StatusNotFound)
 			return
@@ -199,6 +205,9 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 		}
 
 		model := antigravityrelay.ExtractRequestModel(api, body)
+		if model == "" && hintModel != "" {
+			metadata[cliproxyexecutor.AntigravityStartupModelHintMetadataKey] = hintModel
+		}
 		if private {
 			if configured, ok := metadata[cliproxyexecutor.PinnedAuthMetadataKey]; ok && configured != pin.id {
 				c.AbortWithStatus(http.StatusForbidden)
