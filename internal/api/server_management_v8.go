@@ -42,6 +42,7 @@ func (s *Server) registerManagementV8Routes() {
 		}
 		mgmtV8 = managementv8.NewHandler(authMgr)
 	}
+	v8.GET("/routing/session-affinity", mgmtV8.GetSessionAffinity)
 	v8.DELETE("/routing/session-affinity", mgmtV8.DeleteSessionAffinity)
 	v8.GET("/routing/recovery/:id", s.mgmt.GetRecovery)
 	v8.GET("/routing/outage-backoff", s.mgmt.GetOutageBackoffs)

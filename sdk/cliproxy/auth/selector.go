@@ -1046,6 +1046,15 @@ func (s *RoundRobinSelector) Pick(ctx context.Context, provider, model string, o
 	if err != nil {
 		return nil, err
 	}
+	if preferredID := preferredAuthIDFromMetadata(opts.Metadata); preferredID != "" {
+		allAvailable, errAll := getSelectorAvailableAuthsAcrossPriorities(ctx, auths, provider, model, now)
+		if errAll == nil {
+			if preferred := findHealthyPreferredAuth(ctx, allAvailable, preferredID, model, opts, now); preferred != nil {
+				return preferred, nil
+			}
+		}
+		available = highestPriorityAuths(available)
+	}
 	available = preferCodexWebsocketAuths(ctx, provider, available)
 	key := provider + ":" + canonicalModelLookupKey(model)
 	s.mu.Lock()
@@ -1203,6 +1212,15 @@ func (s *FillFirstSelector) Pick(ctx context.Context, provider, model string, op
 	available, err := getSelectorAvailableAuths(ctx, auths, provider, model, now)
 	if err != nil {
 		return nil, err
+	}
+	if preferredID := preferredAuthIDFromMetadata(opts.Metadata); preferredID != "" {
+		allAvailable, errAll := getSelectorAvailableAuthsAcrossPriorities(ctx, auths, provider, model, now)
+		if errAll == nil {
+			if preferred := findHealthyPreferredAuth(ctx, allAvailable, preferredID, model, opts, now); preferred != nil {
+				return preferred, nil
+			}
+		}
+		available = highestPriorityAuths(available)
 	}
 	available = preferCodexWebsocketAuths(ctx, provider, available)
 	return available[0], nil
@@ -1916,6 +1934,13 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		if _, weighted := s.fallback.(*WeightedRoundRobinSelector); weighted {
 			availabilityCandidates = positiveWeightAuths(auths)
 		}
+		if preferredID := preferredAuthIDFromMetadata(opts.Metadata); preferredID != "" {
+			if allAvailable, errAll := getSelectorAvailableAuthsAcrossPriorities(ctx, availabilityCandidates, provider, model, now); errAll == nil {
+				if preferred := findHealthyPreferredAuth(ctx, allAvailable, preferredID, model, opts, now); preferred != nil {
+					return s.pickWithAffinityReservation(ctx, provider, model, opts, allAvailable, preferred, &reservation)
+				}
+			}
+		}
 		fallbackAuths, errAvailable := getSelectorAvailableAuths(ctx, availabilityCandidates, provider, model, now)
 		if errAvailable != nil {
 			return nil, errAvailable
@@ -1990,6 +2015,13 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		if isKeepalive {
 			entry.Debugf("session-affinity: keepalive has no session ID, refusing unbound routing | provider=%s model=%s", provider, model)
 			return nil, unboundKeepaliveError()
+		}
+		if preferredID := preferredAuthIDFromMetadata(opts.Metadata); preferredID != "" {
+			if allAvailable, errAll := getSelectorAvailableAuthsAcrossPriorities(ctx, availabilityCandidates, provider, model, now); errAll == nil {
+				if preferred := findHealthyPreferredAuth(ctx, allAvailable, preferredID, model, opts, now); preferred != nil {
+					return s.pickWithAffinityReservation(ctx, provider, model, opts, allAvailable, preferred, &reservation)
+				}
+			}
 		}
 		fallbackAuths, errAvailable := getSelectorAvailableAuths(ctx, availabilityCandidates, provider, model, now)
 		if errAvailable != nil {
@@ -2131,6 +2163,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		return s.pickAntigravityKeepaliveReadOnly(ctx, provider, model, opts, availabilityCandidates, available, err, primaryID, fallbackID, aliasIDs, cacheKey, fallbackKey, aliasKeys, isSubagent, now, entry)
 	}
 
+	preferredAuthID := preferredAuthIDFromMetadata(opts.Metadata)
 	agProviders, isAG := antigravityAffinityProviders(provider, availabilityCandidates)
 	preferExactModel := s.hasPerModelRebindNever()
 	matchedSessionID, matchedAliases, cachedAuthID, cachedProvider, cachedCrossAccount, cacheHit := s.explicitAffinityBinding(primaryID, cacheKey, callerScope, agProviders, true, preferExactModel)
@@ -2167,8 +2200,11 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		// Before a passthrough session has sent its first generate turn (only
 		// model-less startup control-plane calls have run so far), allow
 		// weekly-reset-first routing to place Turn 1 onto the soonest-resetting
-		// account for the requested model's bucket (e.g. 3p-weekly vs gemini-weekly).
-		if opts.Passthrough != nil && model != "" &&
+		// account for the requested model's bucket (e.g. 3p-weekly vs gemini-weekly),
+		// unless the session is already bound to a healthy caller-preferred account.
+		keepPreferredOnFirstTurn := preferredAuthID != "" && cachedAuthID == preferredAuthID && findHealthyPreferredAuth(ctx, available, preferredAuthID, model, opts, now) != nil
+		skipBlockedPreGenHit := false
+		if !keepPreferredOnFirstTurn && opts.Passthrough != nil && model != "" &&
 			opts.Passthrough.API != antigravityrelay.APIUserinfo &&
 			antigravityrelay.GenerateMethod(opts.Passthrough.Call) &&
 			!antigravityrelay.HasAnyGenerateBinding(primaryID, opts.Passthrough.Body) {
@@ -2182,15 +2218,23 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 					return s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, preferred, &reservation)
 				}
 			}
-		}
-		for _, auth := range available {
-			if auth.ID == cachedAuthID {
-				if cachedCrossAccount && opts.Metadata != nil {
-					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+			for _, auth := range available {
+				if auth != nil && auth.ID == cachedAuthID && isAuthBlockedForPassthroughStartupModelHint(ctx, auth, model, now) {
+					skipBlockedPreGenHit = true
+					break
 				}
-				bind(auth.ID, true, cachedCrossAccount)
-				entry.Infof("session-affinity: cache hit | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)
-				return s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
+			}
+		}
+		if !skipBlockedPreGenHit {
+			for _, auth := range available {
+				if auth.ID == cachedAuthID {
+					if cachedCrossAccount && opts.Metadata != nil {
+						opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+					}
+					bind(auth.ID, true, cachedCrossAccount)
+					entry.Infof("session-affinity: cache hit | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)
+					return s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
+				}
 			}
 		}
 		if s.rebindNeverForModel(model) || (isAG && cachedCrossAccount && !aliasAffinityOnly && isAntigravityBindingProvider(cachedProvider) && opts.Passthrough == nil) {
@@ -2257,6 +2301,18 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			return baseCrossAccount
 		}
 		return prevXA || (prevAuthID != "" && selectedAuth.ID != prevAuthID)
+	}
+
+	if preferredAuthID != "" {
+		if preferred := findHealthyPreferredAuth(ctx, available, preferredAuthID, model, opts, now); preferred != nil {
+			crossAccount := mergeReleasedCrossAccount(preferred, false)
+			if crossAccount && opts.Metadata != nil {
+				opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+			}
+			bind(preferred.ID, true, crossAccount)
+			entry.Infof("session-affinity: preferred auth | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), preferred.ID, provider, model)
+			return s.pickWithAffinityReservation(ctx, provider, model, opts, available, preferred, &reservation)
+		}
 	}
 
 	var failedOverFromAuthID string
@@ -2822,10 +2878,12 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 		entry.Infof("session-affinity: keepalive LCP bound auth unavailable, refusing failover | session=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(keepaliveSessionID), boundAuthID, errBound.Code, provider, model)
 		return nil, true, errBound
 	}
+	preferredAuthID := preferredAuthIDFromMetadata(opts.Metadata)
 	if ok {
 		matchedCrossAccount = match.CrossAccount
+		preferOverrideFork := match.IsFork && preferredAuthID != "" && preferredAuthID != match.AuthID && findHealthyPreferredAuth(ctx, available, preferredAuthID, model, opts, now) != nil
 		for _, auth := range available {
-			if auth == nil || auth.ID != match.AuthID {
+			if preferOverrideFork || auth == nil || auth.ID != match.AuthID {
 				continue
 			}
 			if match.SessionID != "" {
@@ -2927,8 +2985,16 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 	if errAvailable != nil {
 		return nil, true, errAvailable
 	}
-	fallbackAuths := highestPriorityAuths(available)
-	auth, errPick := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, reservation)
+	var (
+		auth    *Auth
+		errPick error
+	)
+	if preferred := findHealthyPreferredAuth(ctx, available, preferredAuthID, model, opts, now); preferred != nil {
+		auth, errPick = s.pickWithAffinityReservation(ctx, provider, model, opts, available, preferred, reservation)
+	} else {
+		fallbackAuths := highestPriorityAuths(available)
+		auth, errPick = s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, reservation)
+	}
 	if errPick != nil {
 		return nil, true, errPick
 	}

@@ -129,12 +129,14 @@ func (h *BaseAPIHandler) ResolveExecutionPoolTarget(ctx context.Context, handler
 		originalRequest = ctxOriginal
 	}
 	responseProtocol := modelExecutionResponseProtocol(handlerType, handlerType)
+	headers := modelExecutionHeaders(ctx, nil)
+	h.resolveClientPreferredForExecution(ctx, providers, reqMeta, headers)
 	opts := coreexecutor.Options{
 		Stream:          true,
 		OriginalRequest: originalRequest,
 		SourceFormat:    sdktranslator.FromString(handlerType),
 		ResponseFormat:  sdktranslator.FromString(responseProtocol),
-		Headers:         modelExecutionHeaders(ctx, nil),
+		Headers:         headers,
 		Query:           modelExecutionQuery(ctx, nil),
 		Metadata:        reqMeta,
 	}
@@ -583,6 +585,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		}
 	}
 	opts.Metadata = reqMeta
+	h.resolveClientPreferredForExecution(ctx, providers, opts.Metadata, opts.Headers)
 	ctx = enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata)
 	var interceptErr *interfaces.ErrorMessage
 	req, opts, interceptErr = h.applyRequestInterceptorsBeforeAuth(ctx, entryProtocol, originalRequestedModel, lifecycle.requestID(), req, opts, execOptions.SkipInterceptorPluginID)

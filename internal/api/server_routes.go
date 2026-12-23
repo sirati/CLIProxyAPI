@@ -427,6 +427,9 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 	upstreamRequestBody := sanitizeCodexAlphaSearchBody(body)
 
 	selectionHeaders := c.Request.Header.Clone()
+	preferredAccount := handlers.AccountPreferenceHeaderFromHeaders(selectionHeaders)
+	parentSessionID := handlers.ParentSessionIDHeaderFromHeaders(selectionHeaders)
+	handlers.StripAccountPreferenceHeaders(selectionHeaders)
 	if sessionID := strings.TrimSpace(routing.ID); sessionID != "" {
 		selectionHeaders.Set("X-Session-ID", sessionID)
 	}
@@ -438,7 +441,24 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 		c.JSON(clienterror.HTTPStatusFromErrorOr(errRoute, http.StatusServiceUnavailable), gin.H{"error": errRoute.Error()})
 		return
 	}
-	selectionOpts := coreexecutor.Options{Headers: selectionHeaders, OriginalRequest: body}
+	selectionMeta := map[string]any{}
+	existingPin := handlers.PinnedAuthIDFromContext(c.Request.Context())
+	if existingPin != "" {
+		selectionMeta[coreexecutor.PinnedAuthMetadataKey] = existingPin
+	} else {
+		if preferredAccount != "" {
+			if resolved, okPref := s.handlers.AuthManager.ResolvePreferredAuthID(c.Request.Context(), preferredAccount, "codex"); okPref && resolved != "" {
+				selectionMeta[coreexecutor.PreferredAuthMetadataKey] = resolved
+			}
+		}
+		if _, hasPref := selectionMeta[coreexecutor.PreferredAuthMetadataKey]; !hasPref && parentSessionID != "" {
+			callerScope := handlers.RequestCallerScopeFromGin(c)
+			if _, resolvedAuth, okParent := s.handlers.AuthManager.LookupSessionAffinityByRawID(c.Request.Context(), parentSessionID, callerScope, true, "codex"); okParent && resolvedAuth != nil && strings.TrimSpace(resolvedAuth.ID) != "" {
+				selectionMeta[coreexecutor.PreferredAuthMetadataKey] = strings.TrimSpace(resolvedAuth.ID)
+			}
+		}
+	}
+	selectionOpts := coreexecutor.Options{Headers: selectionHeaders, OriginalRequest: body, Metadata: selectionMeta}
 	var selection *auth.HomeDispatchSelection
 	var selected *auth.Auth
 	if s.handlers.AuthManager.HomeEnabled() {
@@ -490,6 +510,7 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 		defer releaseAttempt()
 	}
 	logging.SetGinCPATraceID(c, selected.EnsureIndex())
+	logging.SetGinSelectedAuthID(c, selected.ID)
 
 	baseHeaders := make(http.Header)
 	baseHeaders.Set("Content-Type", "application/json")

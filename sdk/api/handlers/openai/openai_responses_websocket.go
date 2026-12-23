@@ -558,9 +558,37 @@ func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurn(c *gin.Co
 // response events back as JSON websocket text messages. `response.interrupt`
 // is forwarded to the current Codex upstream socket without starting a new turn.
 func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+	upgradeAuthID := handlers.PinnedAuthIDFromContext(c.Request.Context())
+	if upgradeAuthID == "" && h != nil && h.BaseAPIHandler != nil && h.AuthManager != nil {
+		if preferredHeader := handlers.AccountPreferenceHeaderFromHeaders(c.Request.Header); preferredHeader != "" {
+			resolved, ok := h.AuthManager.ResolvePreferredAuthID(c.Request.Context(), preferredHeader, "codex")
+			if !ok || resolved == "" {
+				resolved, ok = h.AuthManager.ResolvePreferredAuthID(c.Request.Context(), preferredHeader)
+			}
+			if ok && resolved != "" && h.AuthManager.IsAuthHealthyHint(c.Request.Context(), resolved) {
+				upgradeAuthID = resolved
+			}
+		}
+		if upgradeAuthID == "" {
+			if parentHeader := handlers.ParentSessionIDHeaderFromHeaders(c.Request.Header); parentHeader != "" {
+				callerScope := handlers.RequestCallerScopeFromGin(c)
+				_, resolvedAuth, ok := h.AuthManager.LookupSessionAffinityByRawID(c.Request.Context(), parentHeader, callerScope, true, "codex")
+				if !ok || resolvedAuth == nil {
+					_, resolvedAuth, ok = h.AuthManager.LookupSessionAffinityByRawID(c.Request.Context(), parentHeader, callerScope, true)
+				}
+				if ok && resolvedAuth != nil && h.AuthManager.IsAuthHealthyHint(c.Request.Context(), resolvedAuth.ID) {
+					upgradeAuthID = strings.TrimSpace(resolvedAuth.ID)
+				}
+			}
+		}
+	}
+	upgradeHeaders := websocketUpgradeHeaders(c.Request)
+	if upgradeAuthID != "" {
+		upgradeHeaders.Set(handlers.AuthIDResponseHeader, upgradeAuthID)
+	}
 	upgrader := responsesWebsocketUpgrader
 	upgrader.EnableCompression = responsesWebsocketCompressionEnabled.Load()
-	conn, err := upgrader.Upgrade(c.Writer, c.Request, websocketUpgradeHeaders(c.Request))
+	conn, err := upgrader.Upgrade(c.Writer, c.Request, upgradeHeaders)
 	if err != nil {
 		return
 	}

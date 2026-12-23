@@ -535,14 +535,15 @@ func TestAntigravityRelayKeepsEachInstanceOnOneAccount(t *testing.T) {
 	emails := map[string]string{"token-1": "one@example.com", "token-2": "two@example.com"}
 	for i, instance := range []string{"one", "two"} {
 		session := view.Sessions[i]
-		if len(session) != 6 || session["instance"] != instance || session["auth_index"] == "" {
+		if len(session) != 7 || session["instance"] != instance || session["auth_index"] == "" || session["auth_id"] == "" {
 			t.Fatalf("session %d = %v", i, session)
 		}
 		var token string
 		for tok := range used[instance] {
 			token = tok
 		}
-		if session["email"] != emails[token] || session["auth_name"] != map[string]string{"token-1": "ag-1.json", "token-2": "ag-2.json"}[token] {
+		wantAuthID := map[string]string{"token-1": "ag-1", "token-2": "ag-2"}[token]
+		if session["auth_id"] != wantAuthID || session["email"] != emails[token] || session["auth_name"] != wantAuthID+".json" {
 			t.Fatalf("session %s = %v, want the account of %s", instance, session, token)
 		}
 		lastUsed, errLast := time.Parse(time.RFC3339, fmt.Sprint(session["last_used_at"]))
@@ -2154,5 +2155,334 @@ func TestAntigravityRelay_StartupModelHintURLRoutesStartupToTargetBucket(t *test
 	geminiCalls := upstream.snapshot()[beforeGemini:]
 	if len(geminiCalls) != 1 || geminiCalls[0].Token != "token-late" {
 		t.Fatalf("gemini startup userinfo = %+v, want token-late", geminiCalls)
+	}
+}
+
+func TestAntigravityRelay_SoftAccountAffinityURLAndOrderInsensitiveModelAndDiscovery(t *testing.T) {
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		switch {
+		case strings.HasSuffix(call.Path, ":fetchConfig"):
+			w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+			_, _ = io.WriteString(w, `{"configVersion":"1","owner":"`+call.Token+`"}`)
+		case strings.HasSuffix(call.Path, "/userinfo"):
+			w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+			email := map[string]string{"token-1": "one@example.com", "token-2": "two+tag@example.com"}[call.Token]
+			_, _ = io.WriteString(w, `{"email":"`+email+`"}`)
+		default:
+			answerOK(w, call)
+		}
+	})
+	disabledCred := relayCredential("ag-disabled", "disabled@example.com", "token-disabled")
+	disabledCred.Disabled = true
+	disabledCred.Status = auth.StatusDisabled
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{
+		credentials: []*auth.Auth{
+			withPriority(relayCredential("ag-1", "one@example.com", "token-1"), "10"),
+			relayCredential("ag-2", "two+tag@example.com", "token-2"),
+			disabledCred,
+		},
+	})
+
+	// 1. Unpreferred parent session binds to highest-priority ag-1 and exposes X-CLIProxy-Auth-ID on every call.
+	respParent, bodyParent := rt.agy(t, relayRequest{
+		path: "/agy/parent-inst/v1internal:generateContent",
+		body: `{"model":"` + relayModel + `","request":{"labels":{"cascade_id":"77777777-7777-4777-8777-777777777771"}}}`,
+	})
+	if respParent.StatusCode != http.StatusOK || !strings.Contains(bodyParent, "ok from token-1") {
+		t.Fatalf("parent generate = %d %s, want 200 from token-1", respParent.StatusCode, bodyParent)
+	}
+	if got := respParent.Header.Get("X-CLIProxy-Auth-ID"); got != "ag-1" {
+		t.Fatalf("parent X-CLIProxy-Auth-ID = %q, want ag-1", got)
+	}
+
+	// 2. Discovery via GET /agy/<instance>/status makes zero upstream calls and returns bound auth metadata.
+	beforeStatus := len(upstream.snapshot())
+	respStatus, bodyStatus := rt.agy(t, relayRequest{
+		method:    http.MethodGet,
+		path:      "/agy/parent-inst/status",
+		userAgent: "t3-code/1.0",
+	})
+	if respStatus.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d %s, want 200", respStatus.StatusCode, bodyStatus)
+	}
+	if got := respStatus.Header.Get("X-CLIProxy-Auth-ID"); got != "ag-1" {
+		t.Fatalf("status X-CLIProxy-Auth-ID = %q, want ag-1", got)
+	}
+	if len(upstream.snapshot()) != beforeStatus {
+		t.Fatalf("status endpoint made %d upstream calls, want 0", len(upstream.snapshot())-beforeStatus)
+	}
+	var statusPayload struct {
+		Instance   string `json:"instance"`
+		Bound      bool   `json:"bound"`
+		AuthID     string `json:"auth_id"`
+		AuthIndex  string `json:"auth_index"`
+		AuthName   string `json:"auth_name"`
+		Email      string `json:"email"`
+		LastUsedAt string `json:"last_used_at"`
+		ExpiresAt  string `json:"expires_at"`
+	}
+	if err := json.Unmarshal([]byte(bodyStatus), &statusPayload); err != nil {
+		t.Fatalf("decode status JSON %q: %v", bodyStatus, err)
+	}
+	if !statusPayload.Bound || statusPayload.Instance != "parent-inst" || statusPayload.AuthID != "ag-1" || statusPayload.Email != "one@example.com" || statusPayload.AuthIndex == "" {
+		t.Fatalf("status payload = %+v, want bound ag-1", statusPayload)
+	}
+
+	// 2b. Discovery via ?cascade_id= works even when caller doesn't know the parent instance UUID.
+	respCascade, bodyCascade := rt.agy(t, relayRequest{
+		method:    http.MethodGet,
+		path:      "/agy/_/status?cascade_id=77777777-7777-4777-8777-777777777771",
+		userAgent: "t3-code/1.0",
+	})
+	if respCascade.StatusCode != http.StatusOK || !strings.Contains(bodyCascade, `"auth_id":"ag-1"`) || respCascade.Header.Get("X-CLIProxy-Auth-ID") != "ag-1" {
+		t.Fatalf("cascade status = %d header=%q body=%s, want bound ag-1", respCascade.StatusCode, respCascade.Header.Get("X-CLIProxy-Auth-ID"), bodyCascade)
+	}
+
+	// 2c. Unbound instance (even with /account/<acct> in URL) returns bound=false with zero upstream calls.
+	respUnbound, bodyUnbound := rt.agy(t, relayRequest{
+		method:    http.MethodGet,
+		path:      "/agy/never-seen/account/ag-2/status",
+		userAgent: "t3-code/1.0",
+	})
+	if respUnbound.StatusCode != http.StatusOK || !strings.Contains(bodyUnbound, `"bound":false`) || respUnbound.Header.Get("X-CLIProxy-Auth-ID") != "" {
+		t.Fatalf("unbound status = %d header=%q body=%s, want bound=false", respUnbound.StatusCode, respUnbound.Header.Get("X-CLIProxy-Auth-ID"), bodyUnbound)
+	}
+	if len(upstream.snapshot()) != beforeStatus {
+		t.Fatalf("status checks made upstream calls: %d", len(upstream.snapshot())-beforeStatus)
+	}
+
+	// 3. URL soft account affinity works by auth ID, raw email, percent-encoded email, and order-insensitive with /model/<model>.
+	preferredCases := []struct {
+		name     string
+		req      relayRequest
+		wantAuth string
+		wantTok  string
+	}{
+		{
+			name:     "account by auth ID",
+			req:      relayRequest{path: "/agy/fork-1/account/ag-2/v1internal:generateContent", body: `{"model":"` + relayModel + `"}`},
+			wantAuth: "ag-2",
+			wantTok:  "token-2",
+		},
+		{
+			name:     "account by raw email case-insensitive",
+			req:      relayRequest{path: "/agy/fork-2/account/TWO+TAG@EXAMPLE.COM/v1internal:generateContent", body: `{"model":"` + relayModel + `"}`},
+			wantAuth: "ag-2",
+			wantTok:  "token-2",
+		},
+		{
+			name:     "account by percent-encoded email",
+			req:      relayRequest{path: "/agy/fork-3/account/two%2Btag%40example.com/v1internal:streamGenerateContent?alt=sse", body: `{"model":"` + relayModel + `"}`},
+			wantAuth: "ag-2",
+			wantTok:  "token-2",
+		},
+		{
+			name:     "account then model order",
+			req:      relayRequest{method: http.MethodGet, path: "/agy/fork-4/account/ag-2/model/claude-opus-5-5/oauth2/v2/userinfo", userAgent: "Go-http-client/1.1"},
+			wantAuth: "ag-2",
+			wantTok:  "token-2",
+		},
+		{
+			name:     "model then account order",
+			req:      relayRequest{method: http.MethodGet, path: "/agy/fork-5/model/claude-opus-5-5/account/two%2Btag%40example.com/v1alpha:fetchConfig"},
+			wantAuth: "ag-2",
+			wantTok:  "token-2",
+		},
+		{
+			name:     "cached fetchConfig still emits X-CLIProxy-Auth-ID",
+			req:      relayRequest{method: http.MethodGet, path: "/agy/fork-6/account/ag-2/v1alpha:fetchConfig"},
+			wantAuth: "ag-2",
+			wantTok:  "", // served from per-account control cache
+		},
+	}
+	for _, tc := range preferredCases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(upstream.snapshot())
+			resp, body := rt.agy(t, tc.req)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s: status = %d body=%s, want 200", tc.name, resp.StatusCode, body)
+			}
+			if got := resp.Header.Get("X-CLIProxy-Auth-ID"); got != tc.wantAuth {
+				t.Fatalf("%s: X-CLIProxy-Auth-ID = %q, want %q", tc.name, got, tc.wantAuth)
+			}
+			if tc.req.method == http.MethodGet && strings.HasSuffix(tc.req.path, "/userinfo") {
+				if body != `{"email":"two+tag@example.com"}` {
+					t.Fatalf("userinfo body modified = %q, want upstream body unchanged", body)
+				}
+			}
+			newCalls := upstream.snapshot()[before:]
+			if tc.wantTok == "" {
+				if len(newCalls) != 0 {
+					t.Fatalf("%s: expected cache hit (0 upstream calls), got %d", tc.name, len(newCalls))
+				}
+				return
+			}
+			if len(newCalls) != 1 || newCalls[0].Token != tc.wantTok {
+				t.Fatalf("%s: upstream calls = %+v, want single call on %s", tc.name, newCalls, tc.wantTok)
+			}
+		})
+	}
+
+	// 4. Both X-CLIProxy-Preferred-Account and X-CLIProxy-Pin-Account headers work on relay and never leak upstream.
+	for _, hdrName := range []string{"X-CLIProxy-Preferred-Account", "X-CLIProxy-Pin-Account"} {
+		beforeHdr := len(upstream.snapshot())
+		respHdr, _ := rt.agy(t, relayRequest{
+			path:   "/agy/fork-hdr-" + strings.ToLower(hdrName) + "/v1internal:generateContent",
+			body:   `{"model":"` + relayModel + `"}`,
+			header: http.Header{hdrName: {"ag-2"}},
+		})
+		if respHdr.StatusCode != http.StatusOK || respHdr.Header.Get("X-CLIProxy-Auth-ID") != "ag-2" {
+			t.Fatalf("%s = %d auth=%q, want 200 ag-2", hdrName, respHdr.StatusCode, respHdr.Header.Get("X-CLIProxy-Auth-ID"))
+		}
+		hdrCalls := upstream.snapshot()[beforeHdr:]
+		if len(hdrCalls) != 1 || hdrCalls[0].Token != "token-2" {
+			t.Fatalf("%s upstream calls = %+v, want token-2", hdrName, hdrCalls)
+		}
+		if leaked := hdrCalls[0].Header.Get(hdrName); leaked != "" {
+			t.Fatalf("%s leaked upstream: %q", hdrName, leaked)
+		}
+	}
+
+	// 5. Soft fallback cases: unknown account and disabled account fall back cleanly to healthy ag-1 (200, NOT 403/404!).
+	// Malformed URL syntax still returns 404 without calling upstream.
+	beforeSyntax := len(upstream.snapshot())
+	if resp, _ := rt.agy(t, relayRequest{path: "/agy/bad-1/account/bad$acct/v1internal:loadCodeAssist", body: `{}`}); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("invalid account syntax = %d, want 404", resp.StatusCode)
+	}
+	if len(upstream.snapshot()) != beforeSyntax {
+		t.Fatalf("invalid syntax reached upstream")
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "unknown account falls back", path: "/agy/soft-unknown/account/nobody@example.com/v1internal:generateContent"},
+		{name: "disabled account falls back", path: "/agy/soft-disabled/account/ag-disabled/v1internal:generateContent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, body := rt.agy(t, relayRequest{path: tc.path, body: `{"model":"` + relayModel + `"}`})
+			if resp.StatusCode != http.StatusOK || !strings.Contains(body, "ok from token-1") {
+				t.Fatalf("%s = %d %s, want 200 fallback on token-1", tc.name, resp.StatusCode, body)
+			}
+			if got := resp.Header.Get("X-CLIProxy-Auth-ID"); got != "ag-1" {
+				t.Fatalf("%s X-CLIProxy-Auth-ID = %q, want ag-1", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestAntigravityRelay_SoftAccountAffinitySwitchesOverOn429CooldownAndReportsActualAccount(t *testing.T) {
+	const shortQuota429 = `{"error":{"code":429,"message":"You have exhausted your capacity on this model. Your quota will reset after 30s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","domain":"cloudcode-pa.googleapis.com","metadata":{"model":"gemini-3-flash","quotaResetDelay":"30s"}},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"30s"}]}}`
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		if strings.HasSuffix(call.Path, ":generateContent") || strings.HasSuffix(call.Path, ":streamGenerateContent") {
+			if call.Token == "token-1" {
+				answer429For(relayQuota429, "token-1")(w, call)
+				return
+			}
+		}
+		answerOK(w, call)
+	})
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{
+		credentials: []*auth.Auth{
+			relayCredential("ag-1", "one@example.com", "token-1"),
+			relayCredential("ag-2", "two@example.com", "token-2"),
+		},
+		configure: func(cfg *proxyconfig.Config) {
+			cfg.Routing.RecoveryNotifications = true
+		},
+	})
+
+	// 1. Soft-preferred request to ag-1 hits live upstream 429 (3h reset); relay MUST switch over to healthy ag-2,
+	// return 200, report actual serving account ag-2 in X-CLIProxy-Auth-ID, and report ag-2 in /status.
+	forkReq := relayRequest{
+		path: "/agy/fork-soft/account/ag-1/v1internal:generateContent",
+		body: `{"model":"` + relayModel + `","request":{}}`,
+	}
+	resp1, body1 := rt.agy(t, forkReq)
+	if resp1.StatusCode != http.StatusOK || !strings.Contains(body1, "ok from token-2") {
+		t.Fatalf("first soft-affinity 429 switchover = %d %s, want 200 on token-2", resp1.StatusCode, body1)
+	}
+	if got := resp1.Header.Get("X-CLIProxy-Auth-ID"); got != "ag-2" {
+		t.Fatalf("switchover X-CLIProxy-Auth-ID = %q, want ag-2", got)
+	}
+	if got := upstream.tokens(); strings.Join(got, ",") != "token-1,token-2" {
+		t.Fatalf("upstream tokens = %v, want [token-1 token-2]", got)
+	}
+
+	// Status check on the fork URL reports the ACTUAL switched-over account (ag-2), not the URL hint (ag-1).
+	respStatus, bodyStatus := rt.agy(t, relayRequest{
+		method:    http.MethodGet,
+		path:      "/agy/fork-soft/account/ag-1/status",
+		userAgent: "t3-code/1.0",
+	})
+	if respStatus.StatusCode != http.StatusOK || !strings.Contains(bodyStatus, `"auth_id":"ag-2"`) || respStatus.Header.Get("X-CLIProxy-Auth-ID") != "ag-2" {
+		t.Fatalf("post-switchover status = %d header=%q body=%s, want bound ag-2", respStatus.StatusCode, respStatus.Header.Get("X-CLIProxy-Auth-ID"), bodyStatus)
+	}
+
+	// 2. A fresh fork preferring cooling ag-1 skips ag-1 immediately (zero upstream calls to token-1) and serves on ag-2.
+	beforeSecond := len(upstream.snapshot())
+	resp2, body2 := rt.agy(t, relayRequest{
+		path: "/agy/fork-soft-2/account/one@example.com/model/gemini-3-flash/v1internal:streamGenerateContent?alt=sse",
+		body: `{"model":"` + relayModel + `","request":{}}`,
+	})
+	if resp2.StatusCode != http.StatusOK || !strings.Contains(body2, `"text":"ok"`) {
+		t.Fatalf("cooling preferred second fork = %d %s, want 200 SSE", resp2.StatusCode, body2)
+	}
+	if got := resp2.Header.Get("X-CLIProxy-Auth-ID"); got != "ag-2" {
+		t.Fatalf("cooling preferred second fork X-CLIProxy-Auth-ID = %q, want ag-2", got)
+	}
+	secondCalls := upstream.snapshot()[beforeSecond:]
+	if len(secondCalls) != 1 || secondCalls[0].Token != "token-2" {
+		t.Fatalf("cooling preferred second fork upstream calls = %+v, want only token-2", secondCalls)
+	}
+
+	// 3. Even after ag-1 recovers, fork-soft (already bound to ag-2) stays on ag-2 (no mid-session flapping),
+	// whereas a brand-new fork-soft-3 preferring ag-1 routes to recovered ag-1.
+	if _, _, err := rt.manager.ResetQuota(context.Background(), "ag-1"); err != nil {
+		t.Fatal(err)
+	}
+	upstream.mu.Lock()
+	upstream.answer = answerOK
+	upstream.mu.Unlock()
+
+	respStable, bodyStable := rt.agy(t, forkReq)
+	if respStable.StatusCode != http.StatusOK || !strings.Contains(bodyStable, "ok from token-2") || respStable.Header.Get("X-CLIProxy-Auth-ID") != "ag-2" {
+		t.Fatalf("fork-soft post-recovery stability = %d auth=%q body=%s, want ag-2", respStable.StatusCode, respStable.Header.Get("X-CLIProxy-Auth-ID"), bodyStable)
+	}
+	respFresh, bodyFresh := rt.agy(t, relayRequest{
+		path: "/agy/fork-soft-3/account/ag-1/v1internal:generateContent",
+		body: `{"model":"` + relayModel + `","request":{}}`,
+	})
+	if respFresh.StatusCode != http.StatusOK || !strings.Contains(bodyFresh, "ok from token-1") || respFresh.Header.Get("X-CLIProxy-Auth-ID") != "ag-1" {
+		t.Fatalf("fresh fork after ag-1 recovery = %d auth=%q body=%s, want ag-1", respFresh.StatusCode, respFresh.Header.Get("X-CLIProxy-Auth-ID"), bodyFresh)
+	}
+
+	// 4. When EVERY credential is exhausted (ag-1 3h, ag-2 30s), normal pool-wide 429 + earliest reset + recovery ticket apply.
+	upstream.mu.Lock()
+	upstream.answer = func(w http.ResponseWriter, call upstreamCall) {
+		if strings.HasSuffix(call.Path, ":generateContent") {
+			if call.Token == "token-2" {
+				answer429For(shortQuota429, "token-2")(w, call)
+				return
+			}
+			if call.Token == "token-1" {
+				answer429For(relayQuota429, "token-1")(w, call)
+				return
+			}
+		}
+		answerOK(w, call)
+	}
+	upstream.mu.Unlock()
+
+	respExhausted, bodyExhausted := rt.agy(t, relayRequest{
+		path: "/agy/fork-all-cool/account/ag-1/v1internal:generateContent",
+		body: `{"model":"` + relayModel + `","request":{}}`,
+	})
+	if respExhausted.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("all-exhausted soft-affinity = %d %s, want 429", respExhausted.StatusCode, bodyExhausted)
+	}
+	if !strings.Contains(bodyExhausted, "[cliproxy-recovery:") {
+		t.Fatalf("all-exhausted soft-affinity missing recovery marker: %s", bodyExhausted)
 	}
 }

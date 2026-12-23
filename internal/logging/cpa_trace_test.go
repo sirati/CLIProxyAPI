@@ -3,6 +3,7 @@ package logging
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -112,4 +113,66 @@ func TestCPATraceIDConcurrentSelectionAndResponseCommit(t *testing.T) {
 			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusOK)
 		}
 	}
+}
+
+func TestCLIProxyAuthIDHeaderMiddleware(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.Use(CPATraceIDMiddleware())
+	engine.GET("/selected", func(c *gin.Context) {
+		SetGinRequestID(c, "1234abcd")
+		SetGinCPATraceID(c, "auth-index")
+		SetGinSelectedAuthID(c, "ag-auth-1")
+		c.Status(http.StatusOK)
+	})
+	engine.GET("/auth-only", func(c *gin.Context) {
+		SetGinSelectedAuthID(c, "claude-auth-2")
+		c.Status(http.StatusOK)
+	})
+	engine.GET("/unselected", func(c *gin.Context) {
+		SetGinSelectedAuthID(c, "")
+		c.Status(http.StatusOK)
+	})
+	engine.GET("/committed", func(c *gin.Context) {
+		c.Writer.WriteHeaderNow()
+		SetGinSelectedAuthID(c, "late-auth")
+	})
+
+	t.Run("writes both trace and auth ID headers", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/selected", nil))
+		if got := recorder.Header().Get(CLIProxyAuthIDHeader); got != "ag-auth-1" {
+			t.Fatalf("%s = %q, want ag-auth-1", CLIProxyAuthIDHeader, got)
+		}
+		if got := recorder.Header().Get(CPATraceIDHeader); !strings.HasSuffix(got, "-auth-index-1234abcd") {
+			t.Fatalf("%s = %q, want suffix -auth-index-1234abcd", CPATraceIDHeader, got)
+		}
+	})
+
+	t.Run("writes auth ID without request ID", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/auth-only", nil))
+		if got := recorder.Header().Get(CLIProxyAuthIDHeader); got != "claude-auth-2" {
+			t.Fatalf("%s = %q, want claude-auth-2", CLIProxyAuthIDHeader, got)
+		}
+		if got := recorder.Header().Get(CPATraceIDHeader); got != "" {
+			t.Fatalf("%s = %q, want empty", CPATraceIDHeader, got)
+		}
+	})
+
+	t.Run("skips empty auth ID", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/unselected", nil))
+		if got := recorder.Header().Get(CLIProxyAuthIDHeader); got != "" {
+			t.Fatalf("%s = %q, want empty", CLIProxyAuthIDHeader, got)
+		}
+	})
+
+	t.Run("skips committed response", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/committed", nil))
+		if got := recorder.Header().Get(CLIProxyAuthIDHeader); got != "" {
+			t.Fatalf("%s = %q, want empty", CLIProxyAuthIDHeader, got)
+		}
+	})
 }
