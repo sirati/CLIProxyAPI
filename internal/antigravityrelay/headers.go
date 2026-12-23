@@ -37,6 +37,7 @@ var relayRequestOnlyDropped = map[string]bool{
 	// Client-to-proxy account preference headers; never forward to Google.
 	"X-Cliproxy-Pin-Account":       true,
 	"X-Cliproxy-Preferred-Account": true,
+	"X-Cliproxy-Parent-Session-Id": true,
 }
 
 // credentialQueryParams are query parameters that may carry a client key

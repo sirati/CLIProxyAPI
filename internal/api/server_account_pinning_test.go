@@ -32,6 +32,9 @@ func TestNonAGYSoftAccountAffinityAndDiscovery_ClaudeAndCodex(t *testing.T) {
 		if v := hdrs.Get(handlers.PinAccountHeader); v != "" {
 			seenPrefHeaders = append(seenPrefHeaders, handlers.PinAccountHeader+"="+v)
 		}
+		if v := hdrs.Get(handlers.ParentSessionIDHeader); v != "" {
+			seenPrefHeaders = append(seenPrefHeaders, handlers.ParentSessionIDHeader+"="+v)
+		}
 	}
 	claudeExec := &fakeProviderExecutor{
 		id: "claude",
@@ -95,7 +98,7 @@ func TestNonAGYSoftAccountAffinityAndDiscovery_ClaudeAndCodex(t *testing.T) {
 	}
 
 	cfg := &config.Config{
-		SDKConfig: config.SDKConfig{APIKeys: []string{"test-key"}},
+		SDKConfig: config.SDKConfig{APIKeys: []string{"test-key", "other-tenant-key"}},
 		ServerID:  "soft-affinity-test-server",
 	}
 	cfg.Routing.SessionAffinity = true
@@ -103,6 +106,12 @@ func TestNonAGYSoftAccountAffinityAndDiscovery_ClaudeAndCodex(t *testing.T) {
 
 	node := newTestPeerNode(t, cfg, func(am *coreauth.Manager, reg *registry.ModelRegistry) {
 		am.SetConfig(cfg)
+		sel := coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{
+			Fallback: &coreauth.FillFirstSelector{},
+			TTL:      time.Hour,
+		})
+		t.Cleanup(sel.Stop)
+		am.SetSelector(sel)
 		am.RegisterExecutor(claudeExec)
 		am.RegisterExecutor(codexExec)
 
@@ -192,6 +201,42 @@ func TestNonAGYSoftAccountAffinityAndDiscovery_ClaudeAndCodex(t *testing.T) {
 		}
 	}
 
+	// 3b. X-CLIProxy-Parent-Session-ID inherits the parent session's bound credential
+	// for both Claude (metadata.user_id session UUID) and Codex (Session-Id header),
+	// scoped to the same API key (cross-tenant API key cannot resolve another caller's session).
+	parentClaudeUUID := "11111111-2222-3333-4444-555555555555"
+	resp, body = doJSON(t, "/v1/messages", `{"model":"claude-pin-model","max_tokens":16,"metadata":{"user_id":"user_1_session_`+parentClaudeUUID+`"},"messages":[{"role":"user","content":"parent claude on claude-2"}]}`, handlers.PreferredAccountHeader, "claude-2", "")
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "served-by:claude-2") {
+		t.Fatalf("seed parent claude = %d body=%s", resp.StatusCode, body)
+	}
+	resp, body = doJSON(t, "/v1/messages", `{"model":"claude-pin-model","max_tokens":16,"metadata":{"user_id":"user_1_session_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"},"messages":[{"role":"user","content":"child claude via parent session id"}]}`, handlers.ParentSessionIDHeader, parentClaudeUUID, "")
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "served-by:claude-2") || resp.Header.Get(handlers.AuthIDResponseHeader) != "claude-2" {
+		t.Fatalf("claude parent-session-id affinity = %d header=%q body=%s, want claude-2", resp.StatusCode, resp.Header.Get(handlers.AuthIDResponseHeader), body)
+	}
+	// Cross-tenant API key MUST NOT resolve test-key's parent session binding -> falls back to priority claude-1.
+	crossReq, errCross := http.NewRequest(http.MethodPost, node.httpSrv.URL+"/v1/messages", bytes.NewBufferString(`{"model":"claude-pin-model","max_tokens":16,"metadata":{"user_id":"user_2_session_ffffffff-1111-2222-3333-444444444444"},"messages":[{"role":"user","content":"cross tenant"}]}`))
+	if errCross != nil {
+		t.Fatal(errCross)
+	}
+	crossReq.Header.Set("Authorization", "Bearer other-tenant-key")
+	crossReq.Header.Set("Content-Type", "application/json")
+	crossReq.Header.Set(handlers.ParentSessionIDHeader, parentClaudeUUID)
+	crossResp, errCrossDo := http.DefaultClient.Do(crossReq)
+	if errCrossDo != nil {
+		t.Fatal(errCrossDo)
+	}
+	crossBody, _ := io.ReadAll(crossResp.Body)
+	_ = crossResp.Body.Close()
+	if crossResp.StatusCode != http.StatusOK || !strings.Contains(string(crossBody), "served-by:claude-1") {
+		t.Fatalf("cross-tenant parent-session-id = %d body=%s, want claude-1 (isolated)", crossResp.StatusCode, string(crossBody))
+	}
+
+	// Codex fork via X-CLIProxy-Parent-Session-ID inherits parent codex-2.
+	resp, body = doJSON(t, "/v1/responses", `{"model":"gpt-5-pin-model","input":"codex child via parent session"}`, handlers.ParentSessionIDHeader, "codex-fork-/v1/responses", "codex-child-via-parent")
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "served-by:codex-2") || resp.Header.Get(handlers.AuthIDResponseHeader) != "codex-2" {
+		t.Fatalf("codex parent-session-id affinity = %d header=%q body=%s, want codex-2", resp.StatusCode, resp.Header.Get(handlers.AuthIDResponseHeader), body)
+	}
+
 	// 4. Unknown and disabled preferred accounts fall back normally to healthy claude-1 (200, NOT 404/403!).
 	for _, want := range []string{"nonexistent-account", "claude-disabled"} {
 		resp, body = doJSON(t, "/v1/messages", `{"model":"claude-pin-model","max_tokens":16,"messages":[{"role":"user","content":"fallback `+want+`"}]}`, handlers.PreferredAccountHeader, want, "claude-fallback-"+want)
@@ -239,6 +284,7 @@ func TestNonAGYSoftAccountAffinityAndDiscovery_ClaudeAndCodex(t *testing.T) {
 		{name: "unknown preferred ws falls back", hdrName: handlers.PreferredAccountHeader, hdrVal: "unknown-ws-account", wantUpgradeHdr: "", wantServed: "stream:codex-2"},
 		{name: "cooling preferred ws falls back", hdrName: handlers.PinAccountHeader, hdrVal: "codex-1", wantUpgradeHdr: "", wantServed: "stream:codex-2"},
 		{name: "healthy preferred ws routes directly", hdrName: handlers.PreferredAccountHeader, hdrVal: "codex-2", wantUpgradeHdr: "codex-2", wantServed: "stream:codex-2"},
+		{name: "parent session id ws routes directly", hdrName: handlers.ParentSessionIDHeader, hdrVal: "codex-fork-/v1/responses", wantUpgradeHdr: "codex-2", wantServed: "stream:codex-2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hdrs := http.Header{

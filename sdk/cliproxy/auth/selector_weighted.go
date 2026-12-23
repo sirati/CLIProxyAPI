@@ -90,7 +90,7 @@ func (s *WeightedRoundRobinSelector) reserveForRequest(ctx context.Context, prov
 		if preferredID := preferredAuthIDFromMetadata(opts.Metadata); preferredID != "" {
 			now := time.Now()
 			if allAvailable, errAll := getSelectorAvailableAuthsAcrossPriorities(ctx, positiveWeightAuths(auths), provider, model, now); errAll == nil {
-				if preferred := findHealthyPreferredAuth(allAvailable, preferredID, model, opts, now); preferred != nil {
+				if preferred := findHealthyPreferredAuth(ctx, allAvailable, preferredID, model, opts, now); preferred != nil {
 					bound = preferred
 					auths = allAvailable
 				}
