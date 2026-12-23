@@ -595,6 +595,7 @@ func (m *Manager) mutateAuthAvailability(ctx context.Context, authID string, mut
 		m.persistCooldownStates(context.Background())
 	}
 	m.republishAuthModels(snapshot, now)
+	m.NotifyAvailabilityChanged()
 	return errPersist
 }
 

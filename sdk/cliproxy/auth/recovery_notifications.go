@@ -4,10 +4,12 @@ import (
 	"crypto/rand"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
@@ -213,10 +215,20 @@ func (m *Manager) routeRecovery(ticket recoveryTicket, now time.Time) (bool, tim
 		anyReady    bool
 		sourceReady bool
 	)
+	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
+	cfg, _ := m.runtimeConfig.Load().(*config.Config)
+	reg := registry.GetGlobalRegistry()
 	for _, auth := range m.List() {
+		if isAuthDisabled(auth) {
+			continue
+		}
+		if excludeZeroWeight && authWeight(auth) <= 0 {
+			continue
+		}
 		match := false
+		normAuthProv := canonicalSchedulingProvider(executorKeyFromAuth(auth))
 		for _, provider := range ticket.providers {
-			if auth.Provider == provider {
+			if auth.Provider == provider || (normAuthProv != "" && normAuthProv == canonicalSchedulingProvider(provider)) {
 				match = true
 				break
 			}
@@ -224,14 +236,38 @@ func (m *Manager) routeRecovery(ticket recoveryTicket, now time.Time) (bool, tim
 		if !match {
 			continue
 		}
-		if !ticket.passthrough && !m.authSupportsRouteModel(registry.GetGlobalRegistry(), auth, ticket.model) {
+		isAntigravity := normAuthProv == antigravityRelayProvider
+		if ticket.passthrough {
+			if isAntigravity && strings.TrimSpace(ticket.model) != "" {
+				if supported, known := antigravityrelay.SupportsModel(auth.ID, ticket.model); known && !supported {
+					continue
+				}
+			}
+		} else if !m.authSupportsRouteModel(reg, auth, ticket.model) {
 			continue
+		}
+		if isAntigravity {
+			if qUntil, quarantined := antigravityAuthQuarantineUntil(auth, cfg, now); quarantined {
+				if qUntil.After(now) && (earliest.IsZero() || qUntil.Before(earliest)) {
+					earliest = qUntil
+				}
+				if ticket.fromAuthID != "" && auth.ID == ticket.fromAuthID {
+					sourceRetry = qUntil
+				}
+				continue
+			}
 		}
 		selectionModel := ticket.model
 		if !ticket.passthrough {
 			selectionModel = m.selectionModelForAuth(auth, ticket.model)
 		}
 		blocked, _, retry := isAuthBlockedForModel(auth, selectionModel, now)
+		if !blocked && isAntigravity && strings.TrimSpace(selectionModel) != "" {
+			if until, exhausted := antigravityrelay.ModelQuotaExhaustedUntil(auth.ID, selectionModel, now); exhausted {
+				blocked = true
+				retry = until
+			}
+		}
 		if !blocked {
 			anyReady = true
 			if ticket.fromAuthID != "" && auth.ID == ticket.fromAuthID {

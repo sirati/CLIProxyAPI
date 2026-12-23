@@ -129,12 +129,13 @@ type quotaEntry struct {
 }
 
 var (
-	quotaMu               sync.Mutex
-	quotaEntries          = map[string]*quotaEntry{}
-	exhaustedEntries      = map[string]*exhaustedEntry{}
-	quotaRecoveryCallback func(authID string, models []string)
-	summaryCallback       func(string)
-	quotaNow              = time.Now
+	quotaMu                    sync.Mutex
+	quotaEntries               = map[string]*quotaEntry{}
+	exhaustedEntries           = map[string]*exhaustedEntry{}
+	quotaRecoveryCallback      func(authID string, models []string)
+	summaryCallback            func(string)
+	availabilityChangeCallback func()
+	quotaNow                   = time.Now
 )
 
 const (
@@ -209,6 +210,24 @@ func SetSummaryCallback(cb func(string)) {
 	quotaMu.Lock()
 	defer quotaMu.Unlock()
 	summaryCallback = cb
+}
+
+// SetAvailabilityChangeCallback registers a non-blocking callback invoked when
+// Antigravity quota or exhaustion state changes so SSE availability watchers
+// wake immediately instead of waiting for a poll tick.
+func SetAvailabilityChangeCallback(cb func()) {
+	quotaMu.Lock()
+	defer quotaMu.Unlock()
+	availabilityChangeCallback = cb
+}
+
+func notifyAvailabilityChange() {
+	quotaMu.Lock()
+	cb := availabilityChangeCallback
+	quotaMu.Unlock()
+	if cb != nil {
+		cb()
+	}
 }
 
 func quotaKVKey(authID string) string { return quotaKVPrefix + kvstore.HashKeyPart(authID) }
@@ -300,15 +319,27 @@ func CaptureQuota(authID, method string, body []byte) bool {
 	var cb func(authID string, models []string)
 	if method == MethodFetchAvailableModels || method == MethodRetrieveUserQuotaSummary || method == MethodFetchQuotaStatus {
 		recovered = reconcileExhaustedQuotaLocked(authID, method, entry.snapshot, now)
+		if extra := freshHealthyRecoveryTokensLocked(method, entry.snapshot, now); len(extra) > 0 {
+			for _, tok := range extra {
+				if !slices.Contains(recovered, tok) {
+					recovered = append(recovered, tok)
+				}
+			}
+			slices.Sort(recovered)
+		}
 		cb = quotaRecoveryCallback
 	}
 	notify := summaryCallback
+	availNotify := availabilityChangeCallback
 	quotaMu.Unlock()
 	if len(recovered) > 0 && cb != nil {
 		cb(authID, recovered)
 	}
 	if freshSummary && notify != nil {
 		notify(authID)
+	}
+	if availNotify != nil {
+		availNotify()
 	}
 	return true
 }
@@ -321,6 +352,7 @@ func ResetQuotaForTest() {
 	projectEntries = map[string]*projectEntry{}
 	quotaRecoveryCallback = nil
 	summaryCallback = nil
+	availabilityChangeCallback = nil
 	quotaMu.Unlock()
 	ResetIsolationForTest()
 }
@@ -798,6 +830,15 @@ func RecordQuotaExhausted(authID, model string, resetAt time.Time) {
 	resetAt = CeilTimeToSecond(resetAt)
 
 	bucketID, bucketFrac := matchingSummaryBucket(snap.Summary, resetAt, failedItem)
+	if bucketID == "" {
+		if weeklyID, fiveHourID := WeeklyBucketIDForModel(modelKey); weeklyID != "" {
+			if resetAt.Sub(now) <= 6*time.Hour && fiveHourID != "" {
+				bucketID = fiveHourID
+			} else {
+				bucketID = weeklyID
+			}
+		}
+	}
 	var observedFrac *float64
 	if failedItem != nil && failedItem.RemainingFraction != nil {
 		observedFrac = cloneFloatPtr(failedItem.RemainingFraction)
@@ -842,6 +883,10 @@ func RecordQuotaExhausted(authID, model string, resetAt time.Time) {
 		ex.models[mk] = rec
 	}
 	kvstore.KVSetJSONBestEffort(context.Background(), exhaustedKVKey(authID), persistedExhaustedQuota{Models: ex.models}, 0)
+	availNotify := availabilityChangeCallback
+	if availNotify != nil {
+		go availNotify()
+	}
 }
 
 func shouldClearExhausted(rec ExhaustedModelRecord, newFrac float64, newReset time.Time, hasNewReset bool) (clear bool, backfill bool) {
@@ -911,6 +956,16 @@ func reconcileExhaustedQuotaLocked(authID, method string, snap QuotaSnapshot, no
 				rec.BucketID = matchedID
 				ex.models[mk] = rec
 				changed = true
+			} else if weeklyID, fiveHourID := WeeklyBucketIDForModel(mk); weeklyID != "" {
+				inferred := weeklyID
+				if !rec.RecordedAt.IsZero() && rec.ExhaustedUntil.Sub(rec.RecordedAt) <= 6*time.Hour && fiveHourID != "" {
+					inferred = fiveHourID
+				}
+				if _, exists := bucketMap[inferred]; exists {
+					rec.BucketID = inferred
+					ex.models[mk] = rec
+					changed = true
+				}
 			}
 		}
 		if !checked && rec.BucketID != "" {
@@ -954,6 +1009,10 @@ func ClearModelQuotaExhausted(authID, model string) {
 	}
 	delete(ex.models, modelKey)
 	kvstore.KVSetJSONBestEffort(context.Background(), exhaustedKVKey(authID), persistedExhaustedQuota{Models: ex.models}, 0)
+	availNotify := availabilityChangeCallback
+	if availNotify != nil {
+		go availNotify()
+	}
 }
 
 // ClearAuthQuotaExhausted drops all durable exhaustion records for authID,
@@ -966,12 +1025,136 @@ func ClearAuthQuotaExhausted(authID string) {
 	quotaMu.Lock()
 	ex := exhaustedEntryLocked(authID)
 	if len(ex.models) == 0 {
+		availNotify := availabilityChangeCallback
 		quotaMu.Unlock()
+		if availNotify != nil {
+			availNotify()
+		}
 		return
 	}
 	ex.models = map[string]ExhaustedModelRecord{}
+	availNotify := availabilityChangeCallback
 	quotaMu.Unlock()
 	kvstore.KVDelBestEffort(context.Background(), exhaustedKVKey(authID))
+	if availNotify != nil {
+		availNotify()
+	}
+}
+
+// freshHealthyRecoveryTokensLocked inspects a fresh passive snapshot and
+// returns model names (and "__family:gemini" / "__family:3p" family markers)
+// whose quota is confirmed healthy so model-state quota cooldowns without an
+// ex.models entry also clear early.
+func freshHealthyRecoveryTokensLocked(method string, snap QuotaSnapshot, now time.Time) []string {
+	var out []string
+	if method == MethodFetchAvailableModels || method == MethodFetchQuotaStatus {
+		for _, item := range snap.Models.Items {
+			mk := strings.ToLower(strings.TrimSpace(item.Model))
+			if mk == "" || item.RemainingFraction == nil {
+				continue
+			}
+			if *item.RemainingFraction > exhaustedClearMinFraction {
+				out = append(out, mk)
+			}
+		}
+	}
+	if method == MethodRetrieveUserQuotaSummary || method == MethodFetchQuotaStatus {
+		checkFamily := func(weeklyID, fiveHourID, familyToken string) {
+			seen := false
+			healthy := true
+			for _, group := range snap.Summary.Groups {
+				for _, bucket := range group.Buckets {
+					id := strings.TrimSpace(bucket.BucketID)
+					if id != weeklyID && id != fiveHourID {
+						continue
+					}
+					if bucket.Disabled {
+						continue
+					}
+					if bucket.RemainingFraction == nil {
+						continue
+					}
+					seen = true
+					if *bucket.RemainingFraction <= exhaustedClearMinFraction {
+						if rt, ok := parseRFC3339Ptr(bucket.ResetTime); !ok || rt.After(now) {
+							healthy = false
+						}
+					}
+				}
+			}
+			if seen && healthy {
+				out = append(out, familyToken)
+				for _, item := range snap.Models.Items {
+					mk := strings.ToLower(strings.TrimSpace(item.Model))
+					if mk == "" {
+						continue
+					}
+					if w, _ := WeeklyBucketIDForModel(mk); w == weeklyID {
+						out = append(out, mk)
+					}
+				}
+			}
+		}
+		checkFamily("gemini-weekly", "gemini-5h", "__family:gemini")
+		checkFamily("3p-weekly", "3p-5h", "__family:3p")
+	}
+	return out
+}
+
+func summaryOverridesStaleModelItem(snap QuotaSnapshot, modelKey string, now time.Time) bool {
+	summaryAt, hasSummary := parseRFC3339Ptr(snap.Summary.QueriedAt)
+	if !hasSummary {
+		return false
+	}
+	modelsAt, hasModels := parseRFC3339Ptr(snap.Models.QueriedAt)
+	if hasModels && !summaryAt.After(modelsAt) {
+		return false
+	}
+	weeklyID, fiveHourID := WeeklyBucketIDForModel(modelKey)
+	if weeklyID == "" {
+		return false
+	}
+	seen := false
+	for _, group := range snap.Summary.Groups {
+		for _, bucket := range group.Buckets {
+			id := strings.TrimSpace(bucket.BucketID)
+			if id != weeklyID && id != fiveHourID {
+				continue
+			}
+			if bucket.Disabled || bucket.RemainingFraction == nil {
+				continue
+			}
+			seen = true
+			if *bucket.RemainingFraction <= exhaustedClearMinFraction {
+				if rt, ok := parseRFC3339Ptr(bucket.ResetTime); !ok || rt.After(now) {
+					return false
+				}
+			}
+		}
+	}
+	return seen
+}
+
+func modelsOverrideStaleSummaryBucket(snap QuotaSnapshot, modelKey string, now time.Time) bool {
+	modelsAt, hasModels := parseRFC3339Ptr(snap.Models.QueriedAt)
+	if !hasModels {
+		return false
+	}
+	summaryAt, hasSummary := parseRFC3339Ptr(snap.Summary.QueriedAt)
+	if hasSummary && !modelsAt.After(summaryAt) {
+		return false
+	}
+	siblings := EffortSiblingModels(modelKey)
+	for _, item := range snap.Models.Items {
+		itemKey := strings.ToLower(strings.TrimSpace(item.Model))
+		if itemKey != modelKey && !slices.Contains(siblings, itemKey) {
+			continue
+		}
+		if item.RemainingFraction != nil && *item.RemainingFraction > exhaustedClearMinFraction {
+			return true
+		}
+	}
+	return false
 }
 
 // ModelQuotaExhaustedUntil reports whether (authID, model) is currently marked
@@ -1004,34 +1187,84 @@ func ModelQuotaExhaustedUntil(authID, model string, now time.Time) (time.Time, b
 		}
 	}
 	snap := entryLocked(authID).snapshot
-	matchedExact := false
-	for _, item := range snap.Models.Items {
-		if !strings.EqualFold(strings.TrimSpace(item.Model), modelKey) {
-			continue
-		}
-		matchedExact = true
-		if item.RemainingFraction != nil && *item.RemainingFraction <= 0 {
-			if resetAt, ok := parseRFC3339Ptr(item.ResetTime); ok && resetAt.After(now) {
-				return resetAt, true
-			}
-		}
-		break
-	}
-	if !matchedExact {
+	if !summaryOverridesStaleModelItem(snap, modelKey, now) {
+		matchedExact := false
 		for _, item := range snap.Models.Items {
-			itemKey := strings.ToLower(strings.TrimSpace(item.Model))
-			if !slices.Contains(siblings, itemKey) {
+			if !strings.EqualFold(strings.TrimSpace(item.Model), modelKey) {
 				continue
 			}
+			matchedExact = true
 			if item.RemainingFraction != nil && *item.RemainingFraction <= 0 {
 				if resetAt, ok := parseRFC3339Ptr(item.ResetTime); ok && resetAt.After(now) {
 					return resetAt, true
 				}
 			}
+			break
+		}
+		if !matchedExact {
+			for _, item := range snap.Models.Items {
+				itemKey := strings.ToLower(strings.TrimSpace(item.Model))
+				if !slices.Contains(siblings, itemKey) {
+					continue
+				}
+				if item.RemainingFraction != nil && *item.RemainingFraction <= 0 {
+					if resetAt, ok := parseRFC3339Ptr(item.ResetTime); ok && resetAt.After(now) {
+						return resetAt, true
+					}
+				}
+			}
 		}
 	}
-	if weeklyID, fiveHourID := WeeklyBucketIDForModel(modelKey); weeklyID != "" {
-		var latest time.Time
+	if !modelsOverrideStaleSummaryBucket(snap, modelKey, now) {
+		if weeklyID, fiveHourID := WeeklyBucketIDForModel(modelKey); weeklyID != "" {
+			var latest time.Time
+			for _, group := range snap.Summary.Groups {
+				for _, bucket := range group.Buckets {
+					id := strings.TrimSpace(bucket.BucketID)
+					if id != weeklyID && id != fiveHourID {
+						continue
+					}
+					if bucket.Disabled || bucket.RemainingFraction == nil || *bucket.RemainingFraction > 0 {
+						continue
+					}
+					if resetAt, ok := parseRFC3339Ptr(bucket.ResetTime); ok && resetAt.After(now) {
+						if resetAt.After(latest) {
+							latest = resetAt
+						}
+					}
+				}
+			}
+			if !latest.IsZero() {
+				return latest, true
+			}
+		}
+	}
+	return time.Time{}, false
+}
+
+// ExhaustedBucketForModel returns the specific Antigravity quota bucket ID
+// (e.g. "gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly") currently
+// exhausting model for authID, falling back to WeeklyBucketIDForModel.
+func ExhaustedBucketForModel(authID, model string, now time.Time) string {
+	authID = strings.TrimSpace(authID)
+	modelKey := strings.ToLower(strings.TrimSpace(model))
+	weeklyID, fiveHourID := WeeklyBucketIDForModel(modelKey)
+	if authID == "" || modelKey == "" {
+		return weeklyID
+	}
+	if now.IsZero() {
+		now = quotaNow().UTC()
+	}
+	quotaMu.Lock()
+	defer quotaMu.Unlock()
+	ex := exhaustedEntryLocked(authID)
+	for _, key := range append([]string{modelKey}, EffortSiblingModels(modelKey)...) {
+		if rec, ok := ex.models[key]; ok && rec.ExhaustedUntil.After(now) && strings.TrimSpace(rec.BucketID) != "" {
+			return strings.TrimSpace(rec.BucketID)
+		}
+	}
+	snap := entryLocked(authID).snapshot
+	if weeklyID != "" {
 		for _, group := range snap.Summary.Groups {
 			for _, bucket := range group.Buckets {
 				id := strings.TrimSpace(bucket.BucketID)
@@ -1042,17 +1275,86 @@ func ModelQuotaExhaustedUntil(authID, model string, now time.Time) (time.Time, b
 					continue
 				}
 				if resetAt, ok := parseRFC3339Ptr(bucket.ResetTime); ok && resetAt.After(now) {
-					if resetAt.After(latest) {
-						latest = resetAt
-					}
+					return id
 				}
 			}
 		}
-		if !latest.IsZero() {
-			return latest, true
+	}
+	return weeklyID
+}
+
+// SupportsModel reports whether authID's observed fetchAvailableModels catalog
+// includes model. known is false when no non-empty model catalog has been
+// observed yet for authID (callers treat unknown accounts as eligible so fresh
+// credentials can complete their initial calls).
+func SupportsModel(authID, model string) (supported bool, known bool) {
+	authID = strings.TrimSpace(authID)
+	modelKey := strings.ToLower(strings.TrimSpace(model))
+	if authID == "" || modelKey == "" {
+		return true, false
+	}
+	quotaMu.Lock()
+	snap := entryLocked(authID).snapshot
+	items := slices.Clone(snap.Models.Items)
+	quotaMu.Unlock()
+	if len(items) == 0 {
+		return true, false
+	}
+	hasExplicitEffort := false
+	stem := modelKey
+	for _, suffix := range effortTierSuffixes {
+		if cut, ok := strings.CutSuffix(modelKey, suffix); ok && cut != "" {
+			hasExplicitEffort = true
+			stem = cut
+			break
 		}
 	}
-	return time.Time{}, false
+	siblings := EffortSiblingModels(modelKey)
+	for _, item := range items {
+		itemKey := strings.ToLower(strings.TrimSpace(item.Model))
+		if itemKey == "" {
+			continue
+		}
+		if itemKey == modelKey {
+			return true, true
+		}
+		if hasExplicitEffort {
+			if itemKey == stem {
+				return true, true
+			}
+			continue
+		}
+		if slices.Contains(siblings, itemKey) {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+// Tier returns the last observed subscription tier string for authID (such as
+// "g1-pro-tier", "g1-ultra-tier", or "free-tier"), or "" if unknown.
+func Tier(authID string) string {
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return ""
+	}
+	quotaMu.Lock()
+	tier := entryLocked(authID).snapshot.Credits.Tier
+	quotaMu.Unlock()
+	if tier == nil {
+		return ""
+	}
+	return strings.TrimSpace(*tier)
+}
+
+// IsFreeTier reports whether authID's observed tier is a free tier.
+// known is false when no tier has been observed yet.
+func IsFreeTier(authID string) (isFree bool, known bool) {
+	tier := strings.ToLower(Tier(authID))
+	if tier == "" {
+		return false, false
+	}
+	return strings.Contains(tier, "free"), true
 }
 
 // WeeklyBucketIDForModel maps an Antigravity model ID to its summary weekly
@@ -1090,28 +1392,30 @@ func WeeklyBucketReset(authID, model string, now time.Time) (resetAt time.Time, 
 	}
 	snap := EffectiveQuota(authID, now)
 	siblings := EffortSiblingModels(modelKey)
-	matchedExact := false
-	for _, item := range snap.Models.Items {
-		if !strings.EqualFold(strings.TrimSpace(item.Model), modelKey) {
-			continue
-		}
-		matchedExact = true
-		if item.RemainingFraction != nil && *item.RemainingFraction <= 0 {
-			if rt, ok := parseRFC3339Ptr(item.ResetTime); ok && rt.After(now) {
-				return time.Time{}, true, false
-			}
-		}
-		break
-	}
-	if !matchedExact {
+	if !summaryOverridesStaleModelItem(snap, modelKey, now) {
+		matchedExact := false
 		for _, item := range snap.Models.Items {
-			itemKey := strings.ToLower(strings.TrimSpace(item.Model))
-			if !slices.Contains(siblings, itemKey) {
+			if !strings.EqualFold(strings.TrimSpace(item.Model), modelKey) {
 				continue
 			}
+			matchedExact = true
 			if item.RemainingFraction != nil && *item.RemainingFraction <= 0 {
 				if rt, ok := parseRFC3339Ptr(item.ResetTime); ok && rt.After(now) {
 					return time.Time{}, true, false
+				}
+			}
+			break
+		}
+		if !matchedExact {
+			for _, item := range snap.Models.Items {
+				itemKey := strings.ToLower(strings.TrimSpace(item.Model))
+				if !slices.Contains(siblings, itemKey) {
+					continue
+				}
+				if item.RemainingFraction != nil && *item.RemainingFraction <= 0 {
+					if rt, ok := parseRFC3339Ptr(item.ResetTime); ok && rt.After(now) {
+						return time.Time{}, true, false
+					}
 				}
 			}
 		}
@@ -1189,7 +1493,9 @@ func HasActiveQuotaExhaustion(authID string, now time.Time) bool {
 	for _, item := range snap.Models.Items {
 		if item.RemainingFraction != nil && *item.RemainingFraction <= 0 {
 			if resetAt, ok := parseRFC3339Ptr(item.ResetTime); ok && resetAt.After(now) {
-				return true
+				if !summaryOverridesStaleModelItem(snap, strings.ToLower(strings.TrimSpace(item.Model)), now) {
+					return true
+				}
 			}
 		}
 	}

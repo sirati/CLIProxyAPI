@@ -105,6 +105,7 @@ func (s *WeightedRoundRobinSelector) reserveForRequest(ctx context.Context, prov
 		}
 		available = highestPriorityAuths(available)
 		available = preferCodexWebsocketAuths(ctx, transportProvider, available)
+		available = preferFreeTierAntigravityCandidates(available, model, time.Now())
 		if cliproxyexecutor.DownstreamWebsocket(ctx) && transportProvider == "codex" && len(available) > 0 {
 			if AuthWebsocketsEnabled(available[0]) {
 				transportClass = "ws"

@@ -270,6 +270,24 @@ func (s *outageGates) closedAuthIDs(model string, now time.Time) map[string]stru
 	return closed
 }
 
+// nextRetryAt reports whether (authID, model) currently has an active outage
+// backoff preventing dispatch at now, along with its next probe timestamp.
+func (s *outageGates) nextRetryAt(authID, model string, now time.Time) (time.Time, bool) {
+	if s == nil || authID == "" || model == "" {
+		return time.Time{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g := s.gates[authID+"\x00"+model]
+	if g == nil || g.interval == 0 {
+		return time.Time{}, false
+	}
+	if !g.probing && len(g.waiting) == 0 && !now.Before(g.nextAt) {
+		return time.Time{}, false
+	}
+	return g.nextAt, true
+}
+
 // ResetOutageBackoffs clears active outage gates matching authID and model
 // (empty matches all) and wakes any waiting requests.
 func (m *Manager) ResetOutageBackoffs(authID, model string) int {
@@ -278,7 +296,7 @@ func (m *Manager) ResetOutageBackoffs(authID, model string) int {
 	}
 	authID = strings.TrimSpace(authID)
 	model = strings.TrimSpace(model)
-	return m.outageGates().clearMatching(func(gateAuthID, gateModel string) bool {
+	cleared := m.outageGates().clearMatching(func(gateAuthID, gateModel string) bool {
 		if authID != "" && gateAuthID != authID {
 			return false
 		}
@@ -287,6 +305,10 @@ func (m *Manager) ResetOutageBackoffs(authID, model string) int {
 		}
 		return true
 	}, true)
+	if cleared > 0 {
+		m.NotifyAvailabilityChanged()
+	}
+	return cleared
 }
 
 func (m *Manager) resetOutageGatesForAuth(authID string, wakeOthers bool) int {

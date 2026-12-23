@@ -1056,6 +1056,7 @@ func (s *RoundRobinSelector) Pick(ctx context.Context, provider, model string, o
 		available = highestPriorityAuths(available)
 	}
 	available = preferCodexWebsocketAuths(ctx, provider, available)
+	available = preferFreeTierAntigravityCandidates(available, model, now)
 	key := provider + ":" + canonicalModelLookupKey(model)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1223,6 +1224,7 @@ func (s *FillFirstSelector) Pick(ctx context.Context, provider, model string, op
 		available = highestPriorityAuths(available)
 	}
 	available = preferCodexWebsocketAuths(ctx, provider, available)
+	available = preferFreeTierAntigravityCandidates(available, model, now)
 	return available[0], nil
 }
 
@@ -2209,13 +2211,29 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			antigravityrelay.GenerateMethod(opts.Passthrough.Call) &&
 			!antigravityrelay.HasAnyGenerateBinding(primaryID, opts.Passthrough.Body) {
 			if cw, okCW := s.fallback.(*ClaudeWeeklyResetFirstSelector); okCW && cw != nil {
-				if preferred, hasPreferred := cw.preferredWeeklyAuth(fallbackAuths, model, now); hasPreferred && preferred != nil && preferred.ID != cachedAuthID {
+				preferredCandidates := preferFreeTierAntigravityCandidates(fallbackAuths, model, now)
+				if preferred, hasPreferred := cw.preferredWeeklyAuth(preferredCandidates, model, now); hasPreferred && preferred != nil && preferred.ID != cachedAuthID {
 					if opts.Metadata != nil {
 						opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 					}
 					bind(preferred.ID, true, true)
 					entry.Infof("session-affinity: pre-generation weekly-reset rebind | session=%s from=%s to=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, preferred.ID, provider, model)
 					return s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, preferred, &reservation)
+				}
+			}
+			// If startup bound to a paid account on model == "" and Turn 1 asks
+			// for a free-supported model where a healthy free-tier account exists,
+			// rebind Turn 1 onto the free-tier pool to preserve paid quota.
+			if freePreferred := preferFreeTierAntigravityCandidates(fallbackAuths, model, now); len(freePreferred) < len(fallbackAuths) {
+				cachedInFree := false
+				for _, fa := range freePreferred {
+					if fa != nil && fa.ID == cachedAuthID {
+						cachedInFree = true
+						break
+					}
+				}
+				if !cachedInFree {
+					skipBlockedPreGenHit = true
 				}
 			}
 			for _, auth := range available {
