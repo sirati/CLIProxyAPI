@@ -27,6 +27,7 @@ func (s *Service) applyAntigravityRelayConfig(cfg *config.Config) {
 		SwitchoverCooldown:      relay.EffectiveSwitchoverCooldown(),
 	})
 	if s != nil && s.coreManager != nil {
+		antigravityrelay.SetAvailabilityChangeCallback(s.coreManager.NotifyAvailabilityChanged)
 		if relay.Enabled {
 			antigravityrelay.SetQuotaRecoveryCallback(s.coreManager.ClearAntigravityModelQuotaCooldowns)
 			antigravityrelay.SetSummaryCallback(s.coreManager.ObserveGeminiSummary)

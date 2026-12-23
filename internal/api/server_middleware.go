@@ -61,6 +61,7 @@ var corsAllowedRequestHeaders = []string{
 	handlers.PreferredAccountHeader,
 	handlers.PinAccountHeader,
 	handlers.ParentSessionIDHeader,
+	handlers.ProviderHeader,
 }
 
 const (

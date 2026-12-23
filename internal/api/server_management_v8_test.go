@@ -97,6 +97,8 @@ func TestManagementV8IndependentContract(t *testing.T) {
 		"POST /v8/management/routing/cooldown/reset",
 		"GET /v8/management/routing/session-affinity",
 		"DELETE /v8/management/routing/session-affinity",
+		"GET /v8/management/routing/availability",
+		"GET /v8/management/routing/providers/:provider/models",
 		"POST /v8/management/credentials/use-once",
 		"GET /v8/management/routing/recovery/:id",
 		"GET /v8/management/routing/outage-backoff",

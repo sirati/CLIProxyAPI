@@ -26,6 +26,11 @@ const (
 	// preferred account header was resolved. Always stripped before upstream forwarding.
 	ParentSessionIDHeader = "X-CLIProxy-Parent-Session-ID"
 
+	// ProviderHeader strictly restricts a request to one provider family (for
+	// example "claude" or "codex") so the proxy never cross-routes across
+	// provider families. Always stripped before upstream forwarding.
+	ProviderHeader = "X-CLIProxy-Provider"
+
 	// AuthIDResponseHeader identifies the upstream credential auth ID that served
 	// a proxy request.
 	AuthIDResponseHeader = logging.CLIProxyAuthIDHeader
@@ -50,10 +55,12 @@ func StripAccountPreferenceHeaders(headers http.Header) {
 	headers.Del(PreferredAccountHeader)
 	headers.Del(PinAccountHeader)
 	headers.Del(ParentSessionIDHeader)
+	headers.Del(ProviderHeader)
 	for key := range headers {
 		if strings.EqualFold(key, PreferredAccountHeader) ||
 			strings.EqualFold(key, PinAccountHeader) ||
-			strings.EqualFold(key, ParentSessionIDHeader) {
+			strings.EqualFold(key, ParentSessionIDHeader) ||
+			strings.EqualFold(key, ProviderHeader) {
 			delete(headers, key)
 		}
 	}
@@ -89,6 +96,26 @@ func AccountPreferenceHeaderFromHeaders(headers http.Header) string {
 // from headers, or "".
 func ParentSessionIDHeaderFromHeaders(headers http.Header) string {
 	return headerValueCaseInsensitive(headers, ParentSessionIDHeader)
+}
+
+// ProviderHeaderFromHeaders returns the client's strict provider isolation
+// header value (lowercased), or "".
+func ProviderHeaderFromHeaders(headers http.Header) string {
+	return strings.ToLower(headerValueCaseInsensitive(headers, ProviderHeader))
+}
+
+// ProviderHeaderFromContext returns the client's strict provider isolation
+// header from headers or the gin request on ctx, or "".
+func ProviderHeaderFromContext(ctx context.Context, headers http.Header) string {
+	if v := ProviderHeaderFromHeaders(headers); v != "" {
+		return v
+	}
+	if ctx != nil {
+		if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
+			return ProviderHeaderFromHeaders(ginCtx.Request.Header)
+		}
+	}
+	return ""
 }
 
 func accountPreferenceHeaderFromContext(ctx context.Context, headers http.Header) string {
