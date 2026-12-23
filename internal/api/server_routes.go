@@ -432,24 +432,32 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 	upstreamRequestBody := sanitizeCodexAlphaSearchBody(body)
 
 	selectionHeaders := c.Request.Header.Clone()
+	preferredAccount := handlers.AccountPreferenceHeaderFromHeaders(selectionHeaders)
+	handlers.StripAccountPreferenceHeaders(selectionHeaders)
 	if sessionID := strings.TrimSpace(routing.ID); sessionID != "" {
 		selectionHeaders.Set("X-Session-ID", sessionID)
 	}
-	var selectionMetadata map[string]any
+	selectionMeta := map[string]any{}
 	if callerScope := handlers.RequestCallerScope(c); callerScope != "" {
-		selectionMetadata = map[string]any{
-			coreexecutor.CallerScopeMetadataKey: callerScope,
+		selectionMeta[coreexecutor.CallerScopeMetadataKey] = callerScope
+	}
+	existingPin := handlers.PinnedAuthIDFromContext(c.Request.Context())
+	if existingPin != "" {
+		selectionMeta[coreexecutor.PinnedAuthMetadataKey] = existingPin
+	} else if preferredAccount != "" {
+		if resolved, okPref := s.handlers.AuthManager.ResolvePreferredAuthID(c.Request.Context(), preferredAccount, "codex"); okPref && resolved != "" {
+			selectionMeta[coreexecutor.PreferredAuthMetadataKey] = resolved
 		}
 	}
 	ctx := context.WithValue(c.Request.Context(), "gin", c)
-	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionHeaders, body, selectionMetadata)
+	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionHeaders, body, selectionMeta)
 	selectionModel, errRoute := s.codexAlphaSearchSelectionModel(ctx, c, body, strings.TrimSpace(routing.Model))
 	if errRoute != nil {
 		log.WithError(errRoute).Warn("codex alpha search: model router returned an unsupported target")
 		c.JSON(clienterror.HTTPStatusFromErrorOr(errRoute, http.StatusServiceUnavailable), gin.H{"error": errRoute.Error()})
 		return
 	}
-	selectionOpts := coreexecutor.Options{Headers: selectionHeaders, OriginalRequest: body, Metadata: selectionMetadata}
+	selectionOpts := coreexecutor.Options{Headers: selectionHeaders, OriginalRequest: body, Metadata: selectionMeta}
 	var selection *auth.HomeDispatchSelection
 	var selected *auth.Auth
 	if s.handlers.AuthManager.HomeEnabled() {
@@ -501,6 +509,7 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 		defer releaseAttempt()
 	}
 	logging.SetGinCPATraceID(c, selected.EnsureIndex())
+	logging.SetGinSelectedAuthID(c, selected.ID)
 
 	baseHeaders := make(http.Header)
 	baseHeaders.Set("Content-Type", "application/json")

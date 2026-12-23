@@ -643,6 +643,19 @@ func (m *Manager) SessionAffinityBindings(prefix string) []SessionAffinityBindin
 	return affinity.cache.liveBindings(prefix)
 }
 
+// LookupSessionAffinityBinding returns the newest live binding for sessionID
+// without refreshing or creating a binding.
+func (m *Manager) LookupSessionAffinityBinding(sessionID string) (SessionAffinityBinding, bool) {
+	if m == nil || strings.TrimSpace(sessionID) == "" {
+		return SessionAffinityBinding{}, false
+	}
+	affinity, ok := m.Selector().(*SessionAffinitySelector)
+	if !ok || affinity == nil || affinity.cache == nil {
+		return SessionAffinityBinding{}, false
+	}
+	return affinity.cache.liveBindingForSession(cliproxysession.BoundSessionIdentity(strings.TrimSpace(sessionID)))
+}
+
 func antigravityModelQuotaExhaustedUntil(auth *Auth, model string, now time.Time) (time.Time, bool) {
 	if auth == nil || strings.TrimSpace(model) == "" || !strings.EqualFold(strings.TrimSpace(auth.Provider), antigravityRelayProvider) {
 		return time.Time{}, false

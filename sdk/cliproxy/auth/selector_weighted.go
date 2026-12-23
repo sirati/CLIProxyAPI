@@ -87,11 +87,23 @@ func (s *WeightedRoundRobinSelector) reserveForRequest(ctx context.Context, prov
 	authID := ""
 	transportClass := ""
 	if bound == nil {
+		if preferredID := preferredAuthIDFromMetadata(opts.Metadata); preferredID != "" {
+			now := time.Now()
+			if allAvailable, errAll := getSelectorAvailableAuthsAcrossPriorities(ctx, positiveWeightAuths(auths), provider, model, now); errAll == nil {
+				if preferred := findHealthyPreferredAuth(allAvailable, preferredID, model, opts, now); preferred != nil {
+					bound = preferred
+					auths = allAvailable
+				}
+			}
+		}
+	}
+	if bound == nil {
 		var errAvailable error
 		available, errAvailable = getSelectorAvailableAuths(ctx, positiveWeightAuths(auths), provider, model, time.Now())
 		if errAvailable != nil {
 			return nil, nil, errAvailable
 		}
+		available = highestPriorityAuths(available)
 		available = preferCodexWebsocketAuths(ctx, transportProvider, available)
 		if cliproxyexecutor.DownstreamWebsocket(ctx) && transportProvider == "codex" && len(available) > 0 {
 			if AuthWebsocketsEnabled(available[0]) {

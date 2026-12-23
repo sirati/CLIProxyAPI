@@ -601,7 +601,21 @@ func LookupConversationBinding(body []byte) string {
 		return ""
 	}
 	cascadeID, rootCascadeID, sessionID := ExtractConversationIDs(body)
-	for _, key := range conversationBindingKeys(cascadeID, rootCascadeID, sessionID) {
+	return lookupConversationBindingKeys(conversationBindingKeys(cascadeID, rootCascadeID, sessionID))
+}
+
+// LookupConversationBindingByID returns the persisted active credential for a
+// cascade, root cascade, or session ID, or "".
+func LookupConversationBindingByID(conversationID string) string {
+	id := strings.TrimSpace(conversationID)
+	if id == "" {
+		return ""
+	}
+	return lookupConversationBindingKeys([]string{"cascade:" + id, "root:" + id, "session:" + id})
+}
+
+func lookupConversationBindingKeys(keys []string) string {
+	for _, key := range keys {
 		isolationMu.Lock()
 		if authID, ok := convBindings.Get(key); ok && authID != "" {
 			isolationMu.Unlock()
