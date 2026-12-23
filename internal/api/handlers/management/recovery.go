@@ -1,11 +1,11 @@
 package management
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 )
 
@@ -49,25 +49,55 @@ func (h *Handler) GetRecovery(c *gin.Context) {
 	if !send(status.State, status) || status.State == "available" {
 		return
 	}
+	changes, unwatch := h.authManager.WatchAvailabilityChanges()
+	defer unwatch()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	heartbeat := 0
+	var lastRetryAt time.Time
+	if status.RetryAt != nil {
+		lastRetryAt = status.RetryAt.UTC()
+	}
+	recheck := func(now time.Time, fromTick bool) (done bool) {
+		status, ok = h.authManager.Recovery(c.Param("id"), now)
+		if !ok {
+			send("expired", gin.H{"id": c.Param("id")})
+			return true
+		}
+		if status.State == "available" {
+			send("available", status)
+			return true
+		}
+		var nextRetryAt time.Time
+		if status.RetryAt != nil {
+			nextRetryAt = status.RetryAt.UTC()
+		}
+		if !nextRetryAt.Equal(lastRetryAt) {
+			lastRetryAt = nextRetryAt
+			heartbeat = 0
+			return !send("waiting", status)
+		}
+		if fromTick {
+			heartbeat++
+			if heartbeat%15 == 0 && !send("waiting", status) {
+				return true
+			}
+		}
+		return false
+	}
 	for {
 		select {
 		case <-c.Request.Context().Done():
 			return
+		case _, open := <-changes:
+			if !open {
+				return
+			}
+			if recheck(time.Now(), false) {
+				return
+			}
 		case now := <-ticker.C:
-			status, ok = h.authManager.Recovery(c.Param("id"), now)
-			if !ok {
-				send("expired", gin.H{"id": c.Param("id")})
-				return
-			}
-			if status.State == "available" {
-				send("available", status)
-				return
-			}
-			heartbeat++
-			if heartbeat%15 == 0 && !send("waiting", status) {
+			if recheck(now, true) {
 				return
 			}
 		}

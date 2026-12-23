@@ -10,6 +10,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -63,10 +64,63 @@ func adjustExecutionProvidersForEntryProtocol(entryProtocol string, providers []
 	if entryProtocol == Interactions {
 		return preferExecutionProvider(providers, GeminiInteractions)
 	}
-	if supportsNativeInteractionsEntryProtocol(entryProtocol) {
+	if !supportsNativeInteractionsEntryProtocol(entryProtocol) {
+		providers = excludeExecutionProvider(providers, GeminiInteractions)
+	}
+	return isolateCrossFamilyProviders(entryProtocol, providers)
+}
+
+// isolateCrossFamilyProviders prevents silent cross-provider failover across
+// distinct provider families (Claude Code vs Codex/OpenAI vs Google/Antigravity)
+// when multiple providers register the same model ID (for example,
+// claude-sonnet-4-6 registered under both claude and antigravity).
+func isolateCrossFamilyProviders(entryProtocol string, providers []string) []string {
+	if len(providers) <= 1 {
 		return providers
 	}
-	return excludeExecutionProvider(providers, GeminiInteractions)
+	has := func(target string) bool {
+		for _, p := range providers {
+			if strings.EqualFold(strings.TrimSpace(p), target) {
+				return true
+			}
+		}
+		return false
+	}
+	switch entryProtocol {
+	case Claude:
+		if has("claude") {
+			return []string{"claude"}
+		}
+	case OpenaiResponse:
+		if has("codex") {
+			return []string{"codex"}
+		}
+	case Gemini:
+		hasGoogleFamily := has("gemini") || has("gemini-cli") || has("vertex") || has("aistudio") || has("google-ultra") || has("antigravity") || has(GeminiInteractions)
+		if hasGoogleFamily {
+			filtered := make([]string, 0, len(providers))
+			for _, p := range providers {
+				switch strings.ToLower(strings.TrimSpace(p)) {
+				case "claude", "codex", "devin", "copilot":
+					continue
+				default:
+					filtered = append(filtered, p)
+				}
+			}
+			if len(filtered) > 0 {
+				return filtered
+			}
+		}
+	}
+	// Never mix Antigravity with non-Google providers (Claude/Codex/Devin/Copilot)
+	// on any non-relay endpoint, even when the Antigravity relay is disabled.
+	if has("antigravity") && (has("claude") || has("codex") || has("devin") || has("copilot")) {
+		nonAG := excludeExecutionProvider(providers, "antigravity")
+		if len(nonAG) > 0 {
+			providers = nonAG
+		}
+	}
+	return providers
 }
 
 func supportsNativeInteractionsEntryProtocol(entryProtocol string) bool {
@@ -123,7 +177,11 @@ func (h *BaseAPIHandler) levelVariantModel(modelName, entryProtocol string, rawJ
 	variant := ""
 	for _, level := range levelVariantOrder {
 		candidate := base + "-" + string(level)
-		if len(util.GetProviderName(candidate)) == 0 {
+		candidateProviders := util.GetProviderName(candidate)
+		if len(candidateProviders) == 0 {
+			continue
+		}
+		if antigravityrelay.BlocksOtherClients() && len(candidateProviders) == 1 && strings.EqualFold(strings.TrimSpace(candidateProviders[0]), "antigravity") {
 			continue
 		}
 		variant = candidate
@@ -251,9 +309,44 @@ func (h *BaseAPIHandler) providersForExecution(modelName, originalRequestedModel
 	providers, model, errMsg := h.getRequestDetailsWithOptions(modelName, allowImageModel, execOptions.AllowSpeechModel)
 	if len(requestContexts) > 0 && h != nil && h.AuthManager != nil && errMsg != nil && errMsg.StatusCode == http.StatusBadRequest && len(RegisteredModelProviders(modelName, thinking.ParseSuffix(modelName).ModelName)) == 0 {
 		h.AuthManager.EnsureLazyAntigravityCatalog(requestContexts[0], modelName)
-		return h.getRequestDetailsWithOptions(modelName, allowImageModel, execOptions.AllowSpeechModel)
+		providers, model, errMsg = h.getRequestDetailsWithOptions(modelName, allowImageModel, execOptions.AllowSpeechModel)
 	}
-	return providers, model, errMsg
+	if errMsg != nil {
+		return providers, model, errMsg
+	}
+	var reqCtx context.Context
+	if len(requestContexts) > 0 {
+		reqCtx = requestContexts[0]
+	}
+	if headerProvider := ProviderHeaderFromContext(reqCtx, execOptions.Headers); headerProvider != "" {
+		return enforceStrictHeaderProvider(providers, model, headerProvider)
+	}
+	return providers, model, nil
+}
+
+func enforceStrictHeaderProvider(providers []string, model, requiredProvider string) ([]string, string, *interfaces.ErrorMessage) {
+	requiredProvider = strings.ToLower(strings.TrimSpace(requiredProvider))
+	if requiredProvider == "" {
+		return providers, model, nil
+	}
+	matched := make([]string, 0, len(providers))
+	for _, p := range providers {
+		if strings.EqualFold(strings.TrimSpace(p), requiredProvider) {
+			matched = append(matched, p)
+		}
+	}
+	if len(matched) > 0 {
+		return matched, model, nil
+	}
+	body := `{"error":{"message":"","type":"invalid_request_error","code":"provider_mismatch","param":"model"}}`
+	body, errSet := ojson.Set(body, "error.message", fmt.Sprintf("model %s is not served by provider %s", model, requiredProvider))
+	if errSet != nil {
+		body = `{"error":{"message":"model is not served by requested provider","type":"invalid_request_error","code":"provider_mismatch","param":"model"}}`
+	}
+	return nil, "", &interfaces.ErrorMessage{
+		StatusCode: http.StatusBadRequest,
+		Error:      errors.New(body),
+	}
 }
 
 // ResolveRequestedModelName resolves the special "auto" model name while respecting

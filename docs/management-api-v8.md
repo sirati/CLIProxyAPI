@@ -171,7 +171,10 @@ retain the corresponding business operation's fields.
 | `/server/latest-version` | GET | Get latest release information. |
 | `/requests/api-call` | POST | Make an authenticated upstream call. |
 | `/routing/cooldown/reset` | POST | Clear credential cooldown and outage backoff. |
-| `/routing/session-affinity` | DELETE | Release session-affinity bindings for one `session_id` or one credential (`auth_index` / `name`). |
+| `/routing/session-affinity` | GET, DELETE | Look up (`GET`, `session_id`, optional `provider`) or release (`DELETE`, `session_id` or `auth_index` / `name`) session-affinity bindings. |
+| `/routing/availability` | GET | Evaluate local route availability and next `retry_at` ETA for `(provider, model)` with optional `session_id`, `preferred_account`, and `?watch=true` SSE push. |
+| `/routing/providers/<provider>/models` | GET | Return the aggregated union of models across all enabled credentials of one provider, with tier breakdown, free-tier support, and live availability. |
+| `/routing/recovery/<id>` | GET | Poll or subscribe (`?watch=true`) to recovery of an opaque recovery ticket ID. |
 | `/routing/outage-backoff` | GET, DELETE | List (`GET`) or clear (`DELETE`, optional `auth_index` and/or `model` query or JSON filters) active outage backoffs: `{observed_at, backoffs: [{auth_index, model, interval_ms, next_retry_in_ms, waiting, probing}]}`. |
 | `/routing/network-quarantine` | GET, DELETE | List (`GET`) or clear (`DELETE`, optional `network_hash` query or JSON filter; omitting clears all) active Antigravity risk-guard network quarantines: `{observed_at, quarantines: [{network_hash, until, remaining_ms, reason, trigger_credential_hash}]}`. |
 | `/routing/model-definitions/<channel>` | GET | Get model definitions. |
@@ -519,7 +522,7 @@ extensions retain their declared `/v0/management` routes.
 
 ## Credential routing stops and recovery notifications
 
-See [Provider recovery notifications](recovery-notifications.md) for opt-in CLI error IDs and `GET /v8/management/routing/recovery/:id`, including its `?watch=true` event subscription.
+See [Provider recovery notifications](recovery-notifications.md) for opt-in CLI error IDs, `GET /v8/management/routing/recovery/:id`, direct route availability (`GET /v8/management/routing/availability`), and aggregated per-provider model catalogs (`GET /v8/management/routing/providers/:provider/models`).
 
 Use Once keeps a credential enabled for refresh and usage observation after it stops request routing. The v8 credential listing exposes `use_once`, `min_remaining`, `use_once_target`, and `routing_stopped`. The persistent `use_once_retired` metadata marker blocks model selection across process restarts; resetting quota or reaching a new quota window does not remove it.
 

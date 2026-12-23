@@ -675,7 +675,7 @@ func appendAntigravityRelayRecoveryMarker(header http.Header, body []byte, marke
 		return body, false
 	}
 	doc := ojson.NewDoc(decoded)
-	for _, path := range []string{"error.message", "message"} {
+	for _, path := range []string{"error.message", "message", "0.error.message", "0.message"} {
 		if value := doc.Get(path); value.Type == ojson.String {
 			if errSet := doc.Set(path, value.String()+marker); errSet == nil {
 				return doc.Bytes(), true
@@ -779,7 +779,11 @@ func writeAntigravityRelayFailure(c *gin.Context, manager *coreauth.Manager, err
 		writeAntigravityRelayError(c, http.StatusNotFound, "NOT_FOUND", err.Error())
 	case status >= http.StatusBadRequest && status < http.StatusInternalServerError:
 		// 401 included: the proxy's credentials are refused, never agy's login.
-		writeAntigravityRelayError(c, http.StatusForbidden, "PERMISSION_DENIED", antigravityRelayRefusal(err))
+		message := antigravityRelayRefusal(err)
+		if marker := coreauth.RecoveryMarker(err); marker != "" && !strings.Contains(message, marker) {
+			message += marker
+		}
+		writeAntigravityRelayError(c, http.StatusForbidden, "PERMISSION_DENIED", message)
 	case status >= http.StatusInternalServerError:
 		message := "Cloud Code is unavailable."
 		if marker := coreauth.RecoveryMarker(err); marker != "" {

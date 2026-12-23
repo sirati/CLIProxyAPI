@@ -43,4 +43,52 @@ func (m *Manager) notifyAuthChangeLocked(authID string) {
 		default:
 		}
 	}
+	m.notifyAvailabilityChangeLocked()
+}
+
+// WatchAvailabilityChanges observes any route-availability state change across
+// credentials, cooldowns, quotas, outage backoffs, and Antigravity relay state.
+// Notifications are coalesced; consumers must re-evaluate current state.
+func (m *Manager) WatchAvailabilityChanges() (<-chan struct{}, func()) {
+	changes := make(chan struct{}, 1)
+	if m == nil {
+		close(changes)
+		return changes, func() {}
+	}
+	m.mu.Lock()
+	if m.availabilityWatchers == nil {
+		m.availabilityWatchers = make(map[chan struct{}]struct{})
+	}
+	m.availabilityWatchers[changes] = struct{}{}
+	m.mu.Unlock()
+	return changes, func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if _, exists := m.availabilityWatchers[changes]; !exists {
+			return
+		}
+		delete(m.availabilityWatchers, changes)
+		close(changes)
+	}
+}
+
+// NotifyAvailabilityChanged wakes all active WatchAvailabilityChanges
+// subscribers without blocking.
+func (m *Manager) NotifyAvailabilityChanged() {
+	if m == nil {
+		return
+	}
+	m.mu.RLock()
+	m.notifyAvailabilityChangeLocked()
+	m.mu.RUnlock()
+}
+
+// Caller holds m.mu (read or write). Never blocks.
+func (m *Manager) notifyAvailabilityChangeLocked() {
+	for changes := range m.availabilityWatchers {
+		select {
+		case changes <- struct{}{}:
+		default:
+		}
+	}
 }

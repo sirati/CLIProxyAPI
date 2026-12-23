@@ -1859,6 +1859,8 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	m.resetOutageGatesForAuth(authID, true)
 	m.codexThrottle().clearAuth(authID)
 	clearAntigravityAuthQuotaExhausted(authID)
+	antigravityrelay.ClearSwitchoverGatesForAuth(authID)
+	m.NotifyAvailabilityChanged()
 	if errPersist != nil {
 		return nil, nil, errPersist
 	}
