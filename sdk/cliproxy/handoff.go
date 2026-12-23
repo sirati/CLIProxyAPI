@@ -493,8 +493,14 @@ func (s *Service) stopBackgroundForHandoff() {
 		s.authQueueStop()
 		s.authQueueStop = nil
 	}
+	if s.peerManager != nil {
+		s.peerManager.Stop()
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if s.server != nil {
+		s.server.StopPeerListeners(shutdownCtx)
+	}
 	_ = s.shutdownPprof(shutdownCtx)
 	_ = s.shutdownDiscovery()
 }
