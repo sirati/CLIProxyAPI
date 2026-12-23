@@ -210,3 +210,102 @@ func TestSoftAccountAffinity_SelectorsPreferHealthyAndFallbackOnCooldownQuotaOrU
 		})
 	}
 }
+
+func TestSoftAccountAffinity_AntigravityPartialExhaustionAndEffortSiblingFallback(t *testing.T) {
+	antigravityrelay.ResetQuotaForTest()
+	antigravityrelay.ResetIsolationForTest()
+	t.Cleanup(func() {
+		antigravityrelay.ResetQuotaForTest()
+		antigravityrelay.ResetIsolationForTest()
+	})
+
+	now := time.Now().UTC()
+	agClean := &Auth{ID: "ag-clean", Provider: "antigravity", Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+	agPartial := &Auth{ID: "ag-partial", Provider: "antigravity", Status: StatusActive, Attributes: map[string]string{"priority": "0"}}
+
+	// ag-clean has full quota on both buckets; ag-partial has 0% gemini-weekly but 90% 3p-weekly (Claude).
+	antigravityrelay.CaptureQuota(agClean.ID, "retrieveUserQuotaSummary", []byte(`{"groups":[{"buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.8,"resetTime":"`+now.Add(24*time.Hour).Format(time.RFC3339)+`"},{"bucketId":"3p-weekly","remainingFraction":0.8,"resetTime":"`+now.Add(24*time.Hour).Format(time.RFC3339)+`"}]}]}`))
+	antigravityrelay.CaptureQuota(agPartial.ID, "retrieveUserQuotaSummary", []byte(`{"groups":[{"buckets":[{"bucketId":"gemini-weekly","remainingFraction":0,"resetTime":"`+now.Add(72*time.Hour).Format(time.RFC3339)+`"},{"bucketId":"3p-weekly","remainingFraction":0.9,"resetTime":"`+now.Add(72*time.Hour).Format(time.RFC3339)+`"}]}]}`))
+
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: NewClaudeWeeklyResetFirstSelector(&RoundRobinSelector{}),
+		TTL:      time.Hour,
+	})
+	defer selector.Stop()
+
+	// 1. Model-less startup without hintModel MUST still honor preferred ag-partial
+	// (partially exhausted on Gemini, healthy on Claude) rather than dropping it in favor of ag-clean.
+	claudeForkHeaders := http.Header{"X-Session-Id": []string{"agy-relay:s:partial-claude-fork"}}
+	startupOpts := cliproxyexecutor.Options{
+		Headers:     claudeForkHeaders,
+		Metadata:    map[string]any{cliproxyexecutor.PreferredAuthMetadataKey: agPartial.ID},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{API: antigravityrelay.APICloudCode, Call: "loadCodeAssist"},
+	}
+	gotStartup, err := selector.Pick(context.Background(), "antigravity", "", startupOpts, []*Auth{agClean, agPartial})
+	if err != nil || gotStartup == nil || gotStartup.ID != agPartial.ID {
+		t.Fatalf("model-less startup with partially exhausted preferred = (%v, %v), want %s", gotStartup, err, agPartial.ID)
+	}
+	// Turn 1 for Claude Opus keeps ag-partial (90% 3p-weekly).
+	claudeTurn1Opts := cliproxyexecutor.Options{
+		Headers:     claudeForkHeaders,
+		Metadata:    map[string]any{cliproxyexecutor.PreferredAuthMetadataKey: agPartial.ID},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{API: antigravityrelay.APICloudCode, Call: "streamGenerateContent"},
+	}
+	gotTurn1, err := selector.Pick(context.Background(), "antigravity", "claude-opus-5-5-high", claudeTurn1Opts, []*Auth{agClean, agPartial})
+	if err != nil || gotTurn1 == nil || gotTurn1.ID != agPartial.ID {
+		t.Fatalf("turn 1 Claude on partially exhausted preferred = (%v, %v), want %s", gotTurn1, err, agPartial.ID)
+	}
+
+	// 2. If startup bound to ag-partial without a model hint, and Turn 1 actually requests Gemini
+	// (whose bucket is exhausted on ag-partial), Turn 1 MUST rebind cleanly to ag-clean,
+	// even when the fallback selector is RoundRobinSelector.
+	for _, tc := range []struct {
+		name     string
+		fallback Selector
+	}{
+		{name: "claude-weekly-fallback", fallback: NewClaudeWeeklyResetFirstSelector(&RoundRobinSelector{})},
+		{name: "round-robin-fallback", fallback: &RoundRobinSelector{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sel := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: tc.fallback, TTL: time.Hour})
+			defer sel.Stop()
+			hdrs := http.Header{"X-Session-Id": []string{"agy-relay:s:rebind-" + tc.name}}
+			start := cliproxyexecutor.Options{
+				Headers:     hdrs,
+				Metadata:    map[string]any{cliproxyexecutor.PreferredAuthMetadataKey: agPartial.ID},
+				Passthrough: &cliproxyexecutor.PassthroughRequest{API: antigravityrelay.APICloudCode, Call: "loadCodeAssist"},
+			}
+			got, err := sel.Pick(context.Background(), "antigravity", "", start, []*Auth{agClean, agPartial})
+			if err != nil || got == nil || got.ID != agPartial.ID {
+				t.Fatalf("startup = (%v, %v), want %s", got, err, agPartial.ID)
+			}
+			turn1 := cliproxyexecutor.Options{
+				Headers:     hdrs,
+				Metadata:    map[string]any{cliproxyexecutor.PreferredAuthMetadataKey: agPartial.ID},
+				Passthrough: &cliproxyexecutor.PassthroughRequest{API: antigravityrelay.APICloudCode, Call: "streamGenerateContent"},
+			}
+			got, err = sel.Pick(context.Background(), "antigravity", "gemini-4-neon-xhigh", turn1, []*Auth{agClean, agPartial})
+			if err != nil || got == nil || got.ID != agClean.ID {
+				t.Fatalf("turn 1 Gemini rebind = (%v, %v), want %s", got, err, agClean.ID)
+			}
+		})
+	}
+
+	// 3. Effort-sibling 5h/per-model quota exhaustion on preferred ag-partial causes startup
+	// with hintModel="gemini-4-neon" to fall back immediately to ag-clean.
+	antigravityrelay.ResetQuotaForTest()
+	antigravityrelay.CaptureQuota(agClean.ID, "fetchAvailableModels", []byte(`{"models":{"gemini-4-neon-xhigh":{"quotaInfo":{"remainingFraction":0.8,"resetTime":"`+now.Add(5*time.Hour).Format(time.RFC3339)+`"}}}}`))
+	antigravityrelay.CaptureQuota(agPartial.ID, "fetchAvailableModels", []byte(`{"models":{"gemini-4-neon-xhigh":{"quotaInfo":{"remainingFraction":0,"resetTime":"`+now.Add(5*time.Hour).Format(time.RFC3339)+`"}}}}`))
+	siblingOpts := cliproxyexecutor.Options{
+		Headers: http.Header{"X-Session-Id": []string{"agy-relay:s:sibling-exhausted"}},
+		Metadata: map[string]any{
+			cliproxyexecutor.PreferredAuthMetadataKey:               agPartial.ID,
+			cliproxyexecutor.AntigravityStartupModelHintMetadataKey: "gemini-4-neon",
+		},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{API: antigravityrelay.APICloudCode, Call: "loadCodeAssist"},
+	}
+	gotSibling, err := selector.Pick(context.Background(), "antigravity", "", siblingOpts, []*Auth{agClean, agPartial})
+	if err != nil || gotSibling == nil || gotSibling.ID != agClean.ID {
+		t.Fatalf("effort-sibling 5h exhausted startup = (%v, %v), want %s", gotSibling, err, agClean.ID)
+	}
+}

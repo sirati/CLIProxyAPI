@@ -2123,6 +2123,15 @@ func (c *SessionCache) liveBindingForSession(targetSessionID string) (SessionAff
 	if c == nil || strings.TrimSpace(targetSessionID) == "" {
 		return SessionAffinityBinding{}, false
 	}
+	return c.liveBindingMatching(func(group sessionEntry) bool {
+		return group.binding.sessionID == targetSessionID
+	})
+}
+
+func (c *SessionCache) liveBindingMatching(match func(sessionEntry) bool) (SessionAffinityBinding, bool) {
+	if c == nil || match == nil {
+		return SessionAffinityBinding{}, false
+	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	now := c.now()
@@ -2131,7 +2140,7 @@ func (c *SessionCache) liveBindingForSession(targetSessionID string) (SessionAff
 		best  sessionEntry
 	)
 	for _, group := range c.groups {
-		if group.binding.sessionID != targetSessionID || !now.Before(group.expiresAt) {
+		if !now.Before(group.expiresAt) || !match(group) {
 			continue
 		}
 		if !found || group.binding.sequence > best.binding.sequence {

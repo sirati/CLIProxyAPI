@@ -21,6 +21,11 @@ const (
 	// PinAccountHeader is a soft account-affinity alias for PreferredAccountHeader.
 	PinAccountHeader = "X-CLIProxy-Pin-Account"
 
+	// ParentSessionIDHeader hints the parent harness session ID (such as a Claude
+	// session UUID or Codex thread ID) for soft account affinity when no explicit
+	// preferred account header was resolved. Always stripped before upstream forwarding.
+	ParentSessionIDHeader = "X-CLIProxy-Parent-Session-ID"
+
 	// AuthIDResponseHeader identifies the upstream credential auth ID that served
 	// a proxy request.
 	AuthIDResponseHeader = logging.CLIProxyAuthIDHeader
@@ -31,6 +36,11 @@ func PinnedAuthIDFromContext(ctx context.Context) string {
 	return pinnedAuthIDFromContext(ctx)
 }
 
+// RequestCallerScopeFromGin returns the normalized caller scope for ginCtx, or "".
+func RequestCallerScopeFromGin(ginCtx *gin.Context) string {
+	return requestCallerScope(ginCtx)
+}
+
 // StripAccountPreferenceHeaders removes client-to-proxy account preference
 // headers so they are never forwarded upstream.
 func StripAccountPreferenceHeaders(headers http.Header) {
@@ -39,8 +49,11 @@ func StripAccountPreferenceHeaders(headers http.Header) {
 	}
 	headers.Del(PreferredAccountHeader)
 	headers.Del(PinAccountHeader)
+	headers.Del(ParentSessionIDHeader)
 	for key := range headers {
-		if strings.EqualFold(key, PreferredAccountHeader) || strings.EqualFold(key, PinAccountHeader) {
+		if strings.EqualFold(key, PreferredAccountHeader) ||
+			strings.EqualFold(key, PinAccountHeader) ||
+			strings.EqualFold(key, ParentSessionIDHeader) {
 			delete(headers, key)
 		}
 	}
@@ -72,6 +85,12 @@ func AccountPreferenceHeaderFromHeaders(headers http.Header) string {
 	return headerValueCaseInsensitive(headers, PinAccountHeader)
 }
 
+// ParentSessionIDHeaderFromHeaders returns the client's parent session ID hint
+// from headers, or "".
+func ParentSessionIDHeaderFromHeaders(headers http.Header) string {
+	return headerValueCaseInsensitive(headers, ParentSessionIDHeader)
+}
+
 func accountPreferenceHeaderFromContext(ctx context.Context, headers http.Header) string {
 	if v := AccountPreferenceHeaderFromHeaders(headers); v != "" {
 		return v
@@ -79,6 +98,18 @@ func accountPreferenceHeaderFromContext(ctx context.Context, headers http.Header
 	if ctx != nil {
 		if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
 			return AccountPreferenceHeaderFromHeaders(ginCtx.Request.Header)
+		}
+	}
+	return ""
+}
+
+func parentSessionIDHeaderFromContext(ctx context.Context, headers http.Header) string {
+	if v := ParentSessionIDHeaderFromHeaders(headers); v != "" {
+		return v
+	}
+	if ctx != nil {
+		if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
+			return ParentSessionIDHeaderFromHeaders(ginCtx.Request.Header)
 		}
 	}
 	return ""
@@ -115,19 +146,31 @@ func pinnedAuthIDFromMeta(meta map[string]any) string {
 
 // resolveClientPreferredForExecution strips account-preference headers from
 // optsHeaders and, when no strict PinnedAuthMetadataKey is already active,
-// resolves any X-CLIProxy-Preferred-Account / X-CLIProxy-Pin-Account hint
-// within providers and sets PreferredAuthMetadataKey for soft account affinity.
+// resolves any X-CLIProxy-Preferred-Account / X-CLIProxy-Pin-Account hint (or,
+// failing that, X-CLIProxy-Parent-Session-ID scoped to the same caller) within
+// providers and sets PreferredAuthMetadataKey for soft account affinity.
 // Unknown or disabled accounts are ignored so normal routing proceeds.
 func (h *BaseAPIHandler) resolveClientPreferredForExecution(ctx context.Context, providers []string, meta map[string]any, optsHeaders http.Header) {
 	want := accountPreferenceHeaderFromContext(ctx, optsHeaders)
+	parentSessionID := parentSessionIDHeaderFromContext(ctx, optsHeaders)
 	StripAccountPreferenceHeaders(optsHeaders)
-	if want == "" || h == nil || h.AuthManager == nil || meta == nil {
+	if (want == "" && parentSessionID == "") || h == nil || h.AuthManager == nil || meta == nil {
 		return
 	}
 	if pinnedAuthIDFromMeta(meta) != "" {
 		return
 	}
-	if resolved, ok := h.AuthManager.ResolvePreferredAuthID(peerScopeAwareContext(ctx), want, providers...); ok && resolved != "" {
-		meta[coreexecutor.PreferredAuthMetadataKey] = resolved
+	scopedCtx := peerScopeAwareContext(ctx)
+	if want != "" {
+		if resolved, ok := h.AuthManager.ResolvePreferredAuthID(scopedCtx, want, providers...); ok && resolved != "" {
+			meta[coreexecutor.PreferredAuthMetadataKey] = resolved
+			return
+		}
+	}
+	if parentSessionID != "" {
+		callerScope := callerScopeFromMetadata(meta)
+		if _, auth, ok := h.AuthManager.LookupSessionAffinityByRawID(scopedCtx, parentSessionID, callerScope, true, providers...); ok && auth != nil && strings.TrimSpace(auth.ID) != "" {
+			meta[coreexecutor.PreferredAuthMetadataKey] = strings.TrimSpace(auth.ID)
+		}
 	}
 }

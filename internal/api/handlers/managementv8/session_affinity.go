@@ -5,6 +5,7 @@ package managementv8
 import (
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -50,6 +51,73 @@ func (h *Handler) lookupAuth(name, authIndex string) (*coreauth.Auth, bool) {
 		}
 	}
 	return nil, false
+}
+
+func sessionAffinityAuthEmail(auth *coreauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if auth.Metadata != nil {
+		if email, ok := auth.Metadata["email"].(string); ok && strings.TrimSpace(email) != "" {
+			return strings.TrimSpace(email)
+		}
+	}
+	if auth.Attributes != nil {
+		if email := strings.TrimSpace(auth.Attributes["email"]); email != "" {
+			return email
+		}
+		if email := strings.TrimSpace(auth.Attributes["account_email"]); email != "" {
+			return email
+		}
+	}
+	return ""
+}
+
+// GetSessionAffinity looks up the live session-affinity binding for a harness
+// session identifier (Claude session UUID, Codex thread/session ID, Antigravity
+// relay instance or cascade ID, or an already-prefixed session key) without
+// making any upstream provider call.
+func (h *Handler) GetSessionAffinity(c *gin.Context) {
+	if h == nil || h.authManager == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "core auth manager unavailable"})
+		return
+	}
+	rawSessionID := strings.TrimSpace(c.Query("session_id"))
+	if rawSessionID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "session_id is required"})
+		return
+	}
+	var providers []string
+	if p := strings.TrimSpace(c.Query("provider")); p != "" {
+		providers = []string{p}
+	}
+	binding, auth, found := h.authManager.LookupSessionAffinityByRawID(c.Request.Context(), rawSessionID, "", false, providers...)
+	if !found || auth == nil {
+		c.JSON(http.StatusOK, gin.H{"bound": false})
+		return
+	}
+	authName := strings.TrimSpace(auth.FileName)
+	if authName == "" {
+		authName = auth.ID
+	}
+	resp := gin.H{
+		"bound":      true,
+		"session_id": binding.SessionID,
+		"auth_id":    auth.ID,
+		"auth_index": auth.EnsureIndex(),
+		"auth_name":  authName,
+		"provider":   strings.TrimSpace(auth.Provider),
+	}
+	if email := sessionAffinityAuthEmail(auth); email != "" {
+		resp["email"] = email
+	}
+	if !binding.LastUsedAt.IsZero() {
+		resp["last_used_at"] = binding.LastUsedAt.UTC().Format(time.RFC3339)
+	}
+	if !binding.ExpiresAt.IsZero() {
+		resp["expires_at"] = binding.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // DeleteSessionAffinity releases session affinity bindings for either a single

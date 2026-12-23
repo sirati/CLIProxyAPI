@@ -8,6 +8,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
 
 func preferredAuthIDFromMetadata(meta map[string]any) string {
@@ -58,7 +59,7 @@ func preferredAuthCheckModel(model string, opts cliproxyexecutor.Options) string
 // window for model. When preferredAuthID is empty, missing from available
 // (disabled, cooling down, out of quota, already tried, or unknown), or has an
 // exhausted quota window, it returns nil so selection falls back normally.
-func findHealthyPreferredAuth(available []*Auth, preferredAuthID, model string, opts cliproxyexecutor.Options, now time.Time) *Auth {
+func findHealthyPreferredAuth(ctx context.Context, available []*Auth, preferredAuthID, model string, opts cliproxyexecutor.Options, now time.Time) *Auth {
 	preferredAuthID = strings.TrimSpace(preferredAuthID)
 	if preferredAuthID == "" || len(available) == 0 {
 		return nil
@@ -76,7 +77,14 @@ func findHealthyPreferredAuth(available []*Auth, preferredAuthID, model string, 
 	checkModel := preferredAuthCheckModel(model, opts)
 	if strings.EqualFold(strings.TrimSpace(match.Provider), antigravityRelayProvider) {
 		if checkModel != "" {
-			if _, exhausted, _ := antigravityrelay.WeeklyBucketReset(match.ID, checkModel, now); exhausted {
+			if isAuthBlockedForPassthroughStartupModelHint(ctx, match, checkModel, now) {
+				return nil
+			}
+		} else if opts.Passthrough != nil {
+			if match.Quota.Exceeded && (match.Quota.NextRecoverAt.IsZero() || match.Quota.NextRecoverAt.After(now)) {
+				return nil
+			}
+			if usable, _, known := antigravityrelay.QuotaBucketHealth(match.ID, now); known && usable == 0 {
 				return nil
 			}
 		}
@@ -275,4 +283,130 @@ func (m *Manager) IsAuthHealthyHint(ctx context.Context, authID string) bool {
 		return false
 	}
 	return true
+}
+
+// LookupSessionAffinityByRawID resolves a raw harness session identifier (for
+// example a Claude session UUID, Codex thread/session ID, Antigravity relay
+// instance, Antigravity cascade/conversation ID, or an already-prefixed
+// canonical session key) to its newest live session-affinity binding and Auth.
+// When callerScope is non-empty, only bindings belonging to that caller scope
+// are matched (tenant isolation for data-plane lookups). When providers is
+// non-empty, only credentials matching one of those providers are considered.
+func (m *Manager) LookupSessionAffinityByRawID(ctx context.Context, rawSessionID, callerScope string, skipDisabled bool, providers ...string) (SessionAffinityBinding, *Auth, bool) {
+	if m == nil {
+		return SessionAffinityBinding{}, nil, false
+	}
+	rawSessionID = strings.TrimSpace(rawSessionID)
+	if rawSessionID == "" {
+		return SessionAffinityBinding{}, nil, false
+	}
+	callerScope = strings.TrimSpace(callerScope)
+
+	var providerSet map[string]struct{}
+	if len(providers) > 0 {
+		providerSet = make(map[string]struct{}, len(providers))
+		for _, p := range providers {
+			if norm := canonicalSchedulingProvider(p); norm != "" && norm != "mixed" {
+				providerSet[norm] = struct{}{}
+			}
+		}
+		if len(providerSet) == 0 {
+			return SessionAffinityBinding{}, nil, false
+		}
+	}
+	peerScope := PeerScopeFromContext(ctx)
+	authAllowed := func(authID string) (*Auth, bool) {
+		authID = strings.TrimSpace(authID)
+		if authID == "" {
+			return nil, false
+		}
+		auth, found := m.GetByID(authID)
+		if !found || auth == nil {
+			return nil, false
+		}
+		if skipDisabled && isAuthDisabled(auth) {
+			return nil, false
+		}
+		if peerScope != nil && !peerScope.AllowsAuth(auth) {
+			return nil, false
+		}
+		if len(providerSet) > 0 {
+			pKey := canonicalSchedulingProvider(executorKeyFromAuth(auth))
+			if pKey == "" {
+				pKey = canonicalSchedulingProvider(auth.Provider)
+			}
+			if _, ok := providerSet[pKey]; !ok {
+				return nil, false
+			}
+		}
+		return auth, true
+	}
+
+	candidates := make(map[string]struct{}, 8)
+	addCandidate := func(id string) {
+		if bounded := cliproxysession.BoundSessionIdentity(strings.TrimSpace(id)); bounded != "" {
+			candidates[bounded] = struct{}{}
+		}
+	}
+	addCandidate(rawSessionID)
+	if normalized := cliproxysession.NormalizeExplicitID(rawSessionID); normalized != "" {
+		addCandidate(normalized)
+		for _, prefix := range []string{"claude:", "header:", "session:", "pck:", "conv:", "codex:"} {
+			addCandidate(prefix + normalized)
+		}
+	}
+
+	allowAntigravity := len(providerSet) == 0
+	if !allowAntigravity {
+		_, allowAntigravity = providerSet[antigravityRelayProvider]
+	}
+
+	if affinity, ok := m.Selector().(*SessionAffinitySelector); ok && affinity != nil && affinity.cache != nil {
+		binding, found := affinity.cache.liveBindingMatching(func(group sessionEntry) bool {
+			if callerScope != "" && group.binding.callerScope != callerScope {
+				return false
+			}
+			matched := false
+			if _, okID := candidates[group.binding.sessionID]; okID {
+				matched = true
+			}
+			if !matched {
+				for _, alias := range group.binding.aliasSessionIDs {
+					if _, okAlias := candidates[alias]; okAlias {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched && allowAntigravity && strings.HasPrefix(group.binding.sessionID, antigravityrelay.SessionCachePrefix) {
+				if inst, okInst := antigravityrelay.SessionInstance(group.binding.sessionID); okInst && inst == rawSessionID {
+					matched = true
+				}
+			}
+			if !matched {
+				return false
+			}
+			_, okAuth := authAllowed(group.authID)
+			return okAuth
+		})
+		if found {
+			if auth, okAuth := authAllowed(binding.AuthID); okAuth {
+				return binding, auth, true
+			}
+		}
+	}
+
+	// Persisted Antigravity conversation bindings are not keyed by callerScope,
+	// so only consult them on management/unscoped lookups (callerScope == "").
+	if callerScope == "" && allowAntigravity {
+		if authID := strings.TrimSpace(antigravityrelay.LookupConversationBindingByID(rawSessionID)); authID != "" {
+			if auth, okAuth := authAllowed(authID); okAuth {
+				return SessionAffinityBinding{
+					SessionID: "cascade:" + rawSessionID,
+					AuthID:    auth.ID,
+				}, auth, true
+			}
+		}
+	}
+	return SessionAffinityBinding{}, nil, false
 }

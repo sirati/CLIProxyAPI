@@ -569,6 +569,18 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				upgradeAuthID = resolved
 			}
 		}
+		if upgradeAuthID == "" {
+			if parentHeader := handlers.ParentSessionIDHeaderFromHeaders(c.Request.Header); parentHeader != "" {
+				callerScope := handlers.RequestCallerScopeFromGin(c)
+				_, resolvedAuth, ok := h.AuthManager.LookupSessionAffinityByRawID(c.Request.Context(), parentHeader, callerScope, true, "codex")
+				if !ok || resolvedAuth == nil {
+					_, resolvedAuth, ok = h.AuthManager.LookupSessionAffinityByRawID(c.Request.Context(), parentHeader, callerScope, true)
+				}
+				if ok && resolvedAuth != nil && h.AuthManager.IsAuthHealthyHint(c.Request.Context(), resolvedAuth.ID) {
+					upgradeAuthID = strings.TrimSpace(resolvedAuth.ID)
+				}
+			}
+		}
 	}
 	upgradeHeaders := websocketUpgradeHeaders(c.Request)
 	if upgradeAuthID != "" {

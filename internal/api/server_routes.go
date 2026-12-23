@@ -428,6 +428,7 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 
 	selectionHeaders := c.Request.Header.Clone()
 	preferredAccount := handlers.AccountPreferenceHeaderFromHeaders(selectionHeaders)
+	parentSessionID := handlers.ParentSessionIDHeaderFromHeaders(selectionHeaders)
 	handlers.StripAccountPreferenceHeaders(selectionHeaders)
 	if sessionID := strings.TrimSpace(routing.ID); sessionID != "" {
 		selectionHeaders.Set("X-Session-ID", sessionID)
@@ -444,9 +445,17 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 	existingPin := handlers.PinnedAuthIDFromContext(c.Request.Context())
 	if existingPin != "" {
 		selectionMeta[coreexecutor.PinnedAuthMetadataKey] = existingPin
-	} else if preferredAccount != "" {
-		if resolved, okPref := s.handlers.AuthManager.ResolvePreferredAuthID(c.Request.Context(), preferredAccount, "codex"); okPref && resolved != "" {
-			selectionMeta[coreexecutor.PreferredAuthMetadataKey] = resolved
+	} else {
+		if preferredAccount != "" {
+			if resolved, okPref := s.handlers.AuthManager.ResolvePreferredAuthID(c.Request.Context(), preferredAccount, "codex"); okPref && resolved != "" {
+				selectionMeta[coreexecutor.PreferredAuthMetadataKey] = resolved
+			}
+		}
+		if _, hasPref := selectionMeta[coreexecutor.PreferredAuthMetadataKey]; !hasPref && parentSessionID != "" {
+			callerScope := handlers.RequestCallerScopeFromGin(c)
+			if _, resolvedAuth, okParent := s.handlers.AuthManager.LookupSessionAffinityByRawID(c.Request.Context(), parentSessionID, callerScope, true, "codex"); okParent && resolvedAuth != nil && strings.TrimSpace(resolvedAuth.ID) != "" {
+				selectionMeta[coreexecutor.PreferredAuthMetadataKey] = strings.TrimSpace(resolvedAuth.ID)
+			}
 		}
 	}
 	selectionOpts := coreexecutor.Options{Headers: selectionHeaders, OriginalRequest: body, Metadata: selectionMeta}

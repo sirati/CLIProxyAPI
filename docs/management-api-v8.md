@@ -240,7 +240,11 @@ actual serving credential's auth ID, and `GET /agy/<instance>/status`
 the bound account without making any upstream call. Non-AGY proxy routes
 (`/v1/*`, `/backend-api/codex/*`, `/v1beta/*`) also emit `X-CLIProxy-Auth-ID`
 and accept `X-CLIProxy-Preferred-Account: <account>` (or alias
-`X-CLIProxy-Pin-Account: <account>`) for soft account affinity. While the relay is enabled,
+`X-CLIProxy-Pin-Account: <account>`) or `X-CLIProxy-Parent-Session-ID: <parent_session_id>`
+for soft account affinity. `GET /v8/management/routing/session-affinity?session_id=<id>`
+(optional `&provider=<claude|codex|antigravity>`) looks up the live bound
+credential for a Claude session UUID, Codex thread/session ID, or Antigravity
+instance/cascade ID without making any upstream call. While the relay is enabled,
 `/requests/api-call` refuses Antigravity credentials with 403, since only the
 official CLI may call Google with them.
 

@@ -60,6 +60,7 @@ var corsAllowedRequestHeaders = []string{
 	"Anthropic-Beta",
 	handlers.PreferredAccountHeader,
 	handlers.PinAccountHeader,
+	handlers.ParentSessionIDHeader,
 }
 
 const (
