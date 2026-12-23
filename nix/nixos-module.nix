@@ -27,6 +27,25 @@ let
   bridgeSocketHost = "${bridgeHostDir}/api.sock";
   bridgeContainerDir = "/run/cliproxyapi-bridge";
   bridgeSocketContainer = "${bridgeContainerDir}/api.sock";
+  handoffSocket = "/run/cliproxyapi/handoff.sock";
+  cliArgs = lib.escapeShellArgs (
+    [
+      "-config"
+      "/var/lib/cliproxyapi/config.yaml"
+    ]
+    ++ cfg.extraArgs
+  );
+  # ExecReload inside the container. Exit code 3 means nothing was listening on
+  # handoff.sock (for example, the first switch from a pre-handoff container
+  # build); fall back to restarting cliproxyapi.service in place.
+  reloadScript = pkgs.writeShellScript "cliproxyapi-container-reload" ''
+    ${lib.getExe cfg.package} ${cliArgs} -upgrade
+    rc=$?
+    if [ "$rc" -eq 3 ]; then
+      exec ${pkgs.systemd}/bin/systemctl restart --no-block cliproxyapi.service
+    fi
+    exit "$rc"
+  '';
   harnessPackages =
     lib.optional cfg.harnesses.codex.enable cfg.harnesses.codex.package
     ++ lib.optional cfg.harnesses.claude.enable cfg.harnesses.claude.package;
@@ -233,6 +252,28 @@ in
       description = "Extra top-level YAML appended when initializing config.yaml on first boot.";
     };
 
+    seamlessUpgrade = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Reload the container and hand the running CLIProxyAPI process to the
+        new build on switch instead of restarting the container or service, so
+        active connections and streams are not interrupted.
+      '';
+    };
+
+    extraArgs = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Extra command-line arguments passed to cliproxyapi inside the container.";
+    };
+
+    environment = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      description = "Extra environment variables for cliproxyapi.service inside the container.";
+    };
+
     # External CLIs that CLIProxyAPI features run inside the container
     # (routing.codex-weekly-starter, routing.gemini-weekly-starter,
     # routing.agy-3p-weekly-starter, routing.agy-usage-polling). None is
@@ -317,9 +358,18 @@ in
       };
     };
 
+    # With seamlessUpgrade, switch-to-configuration reloads the container
+    # (running switch-to-configuration test inside it) instead of stopping and
+    # restarting it, keeping the host/container socket bridge and active
+    # connections alive while cliproxyapi hands over via handoff.sock.
+    systemd.services."container@${cfg.containerName}" = lib.mkIf cfg.seamlessUpgrade {
+      reloadIfChanged = true;
+    };
+
     # Isolated systemd-nspawn container with its own Tailscale instance and CLIProxyAPI.
     containers.${cfg.containerName} = {
       autoStart = true;
+      timeoutStartSec = lib.mkDefault (if cfg.seamlessUpgrade then "4min" else "1min");
       privateNetwork = true;
       hostAddress = cfg.hostAddress;
       localAddress = cfg.localAddress;
@@ -397,18 +447,35 @@ in
               "tailscaled.service"
             ];
             wantedBy = [ "multi-user.target" ];
+            reloadIfChanged = cfg.seamlessUpgrade;
             # Service PATH does not include system packages; codex and claude
             # are looked up here, agy-namespace in /run/wrappers/bin.
             path = harnessPackages;
-            environment = lib.optionalAttrs (cfg.managementPanel != null) {
-              MANAGEMENT_STATIC_PATH = "${cfg.managementPanel}";
-            };
+            environment =
+              lib.optionalAttrs cfg.seamlessUpgrade {
+                CLIPROXY_HANDOFF_SOCKET = handoffSocket;
+              }
+              // cfg.environment
+              // lib.optionalAttrs (cfg.managementPanel != null) {
+                MANAGEMENT_STATIC_PATH = "${cfg.managementPanel}";
+              };
             serviceConfig = {
               ExecStartPre = "${initScript}";
-              ExecStart = "${lib.getExe cfg.package} -config /var/lib/cliproxyapi/config.yaml";
+              ExecStart = "${lib.getExe cfg.package} ${cliArgs}";
               WorkingDirectory = "/var/lib/cliproxyapi";
               Restart = "on-failure";
               RestartSec = 5;
+            }
+            // lib.optionalAttrs cfg.seamlessUpgrade {
+              # READY=1 once serving; the new process sends MAINPID= when it takes
+              # over, which systemd accepts from any process of the unit.
+              Type = "notify";
+              NotifyAccess = "all";
+              # The control socket (/run/cliproxyapi/handoff.sock).
+              RuntimeDirectory = "cliproxyapi";
+              ExecReload = "${reloadScript}";
+              # The takeover waits for the new process to be ready.
+              TimeoutSec = 180;
             };
           };
 
