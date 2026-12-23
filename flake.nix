@@ -85,9 +85,15 @@
         agy = import ./nix/agy-module.nix;
       };
 
-      checks.x86_64-linux.seamless-upgrade = import ./nix/seamless-upgrade-test.nix {
-        pkgs = nixpkgs.legacyPackages.x86_64-linux;
-        inherit self home-manager;
+      checks.x86_64-linux = {
+        seamless-upgrade = import ./nix/seamless-upgrade-test.nix {
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          inherit self home-manager;
+        };
+        container-seamless-upgrade = import ./nix/container-seamless-upgrade-test.nix {
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          inherit self;
+        };
       };
     };
 }
