@@ -47,6 +47,7 @@ func (h *Handler) GetAntigravityQuota(c *gin.Context) {
 // antigravityRelaySession is one agy instance bound to a credential.
 type antigravityRelaySession struct {
 	Instance   string `json:"instance"`
+	AuthID     string `json:"auth_id"`
 	AuthIndex  string `json:"auth_index"`
 	AuthName   string `json:"auth_name"`
 	Email      string `json:"email"`
@@ -63,14 +64,19 @@ func (h *Handler) GetAntigravityRelaySessions(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "core auth manager unavailable"})
 		return
 	}
+	filterInstance := strings.TrimSpace(c.Query("instance"))
 	sessions := make([]antigravityRelaySession, 0)
 	for _, binding := range h.authManager.SessionAffinityBindings(antigravityrelay.SessionCachePrefix) {
 		instance, ok := antigravityrelay.SessionInstance(binding.SessionID)
 		if !ok {
 			continue
 		}
+		if filterInstance != "" && instance != filterInstance {
+			continue
+		}
 		session := antigravityRelaySession{
 			Instance:   instance,
+			AuthID:     binding.AuthID,
 			LastUsedAt: binding.LastUsedAt.UTC().Format(time.RFC3339),
 			ExpiresAt:  binding.ExpiresAt.UTC().Format(time.RFC3339),
 		}

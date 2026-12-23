@@ -1166,14 +1166,19 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 // unless session affinity or an across-priorities scheduler is active, in which case the selector
 // or scheduler additionally receives lower priority tiers.
 func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Selector, auths []*Auth, provider, routeModel string, now time.Time, schedulerAcross bool, clientHeaders ...http.Header) (priorityAuths, selectorAuths []*Auth, err error) {
+	return m.availableAuthsForSelectorWithPreferred(ctx, selector, auths, provider, routeModel, now, schedulerAcross, false, clientHeaders...)
+}
+
+func (m *Manager) availableAuthsForSelectorWithPreferred(ctx context.Context, selector Selector, auths []*Auth, provider, routeModel string, now time.Time, schedulerAcross, includeAllPrioritiesForSelector bool, clientHeaders ...http.Header) (priorityAuths, selectorAuths []*Auth, err error) {
 	_, sessionAffinity := selector.(*SessionAffinitySelector)
 	if UnwrapWeightedRoundRobinSelector(selector) != nil {
 		// Exclude zero-weight credentials before priority selection, just as the
 		// scheduler predicate does, including when only a lower tier has weight.
 		auths = positiveWeightAuths(auths)
 	}
+	selectorNeedsAllPriorities := sessionAffinity || (includeAllPrioritiesForSelector && selectorSupportsPreferredAuth(selector))
 
-	if !sessionAffinity && !schedulerAcross {
+	if !selectorNeedsAllPriorities && !schedulerAcross {
 		priorityAuths, err = m.availableAuthsForRouteModelForRequest(ctx, auths, provider, routeModel, now, false, clientHeaders...)
 		if err != nil {
 			return nil, nil, err
@@ -1196,7 +1201,7 @@ func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Select
 		priorityAuths = highestPriorityAuths(allAuths)
 	}
 
-	if sessionAffinity {
+	if selectorNeedsAllPriorities {
 		selectorAuths = allAuths
 	} else {
 		selectorAuths = highestPriorityAuths(allAuths)
@@ -2779,8 +2784,9 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		selectorAuths []*Auth
 		errAvailable  error
 	)
+	hasPreferred := pinnedAuthID == "" && preferredAuthIDFromMetadata(opts.Metadata) != ""
 	if len(candidates) > 0 {
-		available, selectorAuths, errAvailable = m.availableAuthsForSelector(ctx, selector, candidates, provider, model, now, schedulerAcross, opts.Headers)
+		available, selectorAuths, errAvailable = m.availableAuthsForSelectorWithPreferred(ctx, selector, candidates, provider, model, now, schedulerAcross, hasPreferred, opts.Headers)
 		if errAvailable != nil && !canInspectUnavailableAffinity {
 			m.mu.RUnlock()
 			m.warnLogAuthUnavailable(ctx, []string{provider}, model, opts, tried, errAvailable)
@@ -2823,7 +2829,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 			}
 			now = time.Now()
 			m.mu.RLock()
-			_, selectorAuths, errAvailable = m.availableAuthsForSelector(ctx, selector, candidates, provider, model, now, schedulerAcross, opts.Headers)
+			_, selectorAuths, errAvailable = m.availableAuthsForSelectorWithPreferred(ctx, selector, candidates, provider, model, now, schedulerAcross, hasPreferred, opts.Headers)
 			if errAvailable != nil {
 				m.mu.RUnlock()
 				m.warnLogAuthUnavailable(ctx, []string{provider}, model, opts, effectiveTried, errAvailable)
@@ -3093,7 +3099,7 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
 	setAntigravityKeepaliveMetadata(&opts, !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider([]string{provider}))
 
-	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() || isPassthroughRequest(ctx) || hasPeerScope(ctx) {
+	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() || isPassthroughRequest(ctx) || hasPeerScope(ctx) || preferredAuthIDFromMetadata(opts.Metadata) != "" {
 		return m.pickNextLegacy(ctx, provider, model, opts, tried)
 	}
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
@@ -3336,8 +3342,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		selectorAuths []*Auth
 		errAvailable  error
 	)
+	hasPreferred := pinnedAuthID == "" && preferredAuthIDFromMetadata(opts.Metadata) != ""
 	if len(candidates) > 0 {
-		available, selectorAuths, errAvailable = m.availableAuthsForSelector(ctx, selector, candidates, "mixed", model, now, schedulerAcross, opts.Headers)
+		available, selectorAuths, errAvailable = m.availableAuthsForSelectorWithPreferred(ctx, selector, candidates, "mixed", model, now, schedulerAcross, hasPreferred, opts.Headers)
 		if errAvailable != nil && !canInspectUnavailableAffinity {
 			m.mu.RUnlock()
 			m.warnLogAuthUnavailable(ctx, providers, model, opts, tried, errAvailable)
@@ -3380,7 +3387,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 			}
 			now = time.Now()
 			m.mu.RLock()
-			_, selectorAuths, errAvailable = m.availableAuthsForSelector(ctx, selector, candidates, "mixed", model, now, schedulerAcross, opts.Headers)
+			_, selectorAuths, errAvailable = m.availableAuthsForSelectorWithPreferred(ctx, selector, candidates, "mixed", model, now, schedulerAcross, hasPreferred, opts.Headers)
 			if errAvailable != nil {
 				m.mu.RUnlock()
 				m.warnLogAuthUnavailable(ctx, providers, model, opts, effectiveTried, errAvailable)
@@ -3487,7 +3494,7 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
 	setAntigravityKeepaliveMetadata(&opts, !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider(providers))
 
-	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() || isPassthroughRequest(ctx) || hasPeerScope(ctx) {
+	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() || isPassthroughRequest(ctx) || hasPeerScope(ctx) || preferredAuthIDFromMetadata(opts.Metadata) != "" {
 		return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
 	}
 

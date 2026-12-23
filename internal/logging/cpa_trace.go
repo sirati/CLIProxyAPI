@@ -13,6 +13,9 @@ import (
 // CPATraceIDHeader is the downstream response header used to correlate requests with selected credentials.
 const CPATraceIDHeader = "X-CPA-TRACE-ID"
 
+// CLIProxyAuthIDHeader is the downstream response header identifying the upstream auth ID that served the request.
+const CLIProxyAuthIDHeader = "X-CLIProxy-Auth-ID"
+
 const ginCPATraceStateKey = "__cpa_trace_state__"
 
 // FormatCPATraceID builds a CPA trace ID from the selection time, auth index, and request ID.
@@ -28,6 +31,7 @@ func FormatCPATraceID(selectedAt time.Time, authIndex, requestID string) string 
 type cpaTraceState struct {
 	mu      sync.RWMutex
 	traceID string
+	authID  string
 }
 
 func (s *cpaTraceState) set(traceID string) {
@@ -47,6 +51,36 @@ func (s *cpaTraceState) get() string {
 	traceID := s.traceID
 	s.mu.RUnlock()
 	return traceID
+}
+
+func (s *cpaTraceState) setAuthID(authID string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.authID = strings.TrimSpace(authID)
+	s.mu.Unlock()
+}
+
+func (s *cpaTraceState) getAuthID() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	authID := s.authID
+	s.mu.RUnlock()
+	return authID
+}
+
+func (s *cpaTraceState) getHeaders() (string, string) {
+	if s == nil {
+		return "", ""
+	}
+	s.mu.RLock()
+	traceID := s.traceID
+	authID := s.authID
+	s.mu.RUnlock()
+	return traceID, authID
 }
 
 func ginCPATraceState(c *gin.Context) *cpaTraceState {
@@ -104,6 +138,40 @@ func GetGinCPATraceID(c *gin.Context) string {
 	return state.get()
 }
 
+// GinSelectedAuthIDCallback returns a callback that stores the selected upstream auth ID
+// until downstream response headers are committed.
+func GinSelectedAuthIDCallback(c *gin.Context) func(string) {
+	state := ginCPATraceState(c)
+	if state == nil {
+		return nil
+	}
+	return func(authID string) {
+		if trimmed := strings.TrimSpace(authID); trimmed != "" {
+			state.setAuthID(trimmed)
+		}
+	}
+}
+
+// SetGinSelectedAuthID stores the selected upstream auth ID until downstream response headers are committed.
+func SetGinSelectedAuthID(c *gin.Context, authID string) {
+	if callback := GinSelectedAuthIDCallback(c); callback != nil {
+		callback(authID)
+	}
+}
+
+// GetGinSelectedAuthID returns the selected upstream auth ID stored for the current request.
+func GetGinSelectedAuthID(c *gin.Context) string {
+	if c == nil {
+		return ""
+	}
+	value, exists := c.Get(ginCPATraceStateKey)
+	if !exists {
+		return ""
+	}
+	state, _ := value.(*cpaTraceState)
+	return state.getAuthID()
+}
+
 // CPATraceIDMiddleware injects a stored trace ID immediately before response headers are committed.
 func CPATraceIDMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -159,7 +227,11 @@ func (w *cpaTraceResponseWriter) applyTraceHeader() {
 	if w == nil || w.ResponseWriter == nil || w.ResponseWriter.Written() {
 		return
 	}
-	if traceID := w.state.get(); traceID != "" {
+	traceID, authID := w.state.getHeaders()
+	if traceID != "" {
 		w.ResponseWriter.Header().Set(CPATraceIDHeader, traceID)
+	}
+	if authID != "" {
+		w.ResponseWriter.Header().Set(CLIProxyAuthIDHeader, authID)
 	}
 }

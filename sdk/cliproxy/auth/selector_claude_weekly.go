@@ -60,6 +60,19 @@ func (s *ClaudeWeeklyResetFirstSelector) Pick(ctx context.Context, provider, mod
 		available = selectPassthroughControlPlaneAuths(ctx, available, opts, now)
 		rankModel = passthroughStartupModelHint(opts)
 	}
+	if preferredID := preferredAuthIDFromMetadata(opts.Metadata); preferredID != "" {
+		allAvailable, errAll := getSelectorAvailableAuthsAcrossPriorities(ctx, candidates, provider, model, now)
+		if errAll == nil {
+			preferredCandidates := allAvailable
+			if opts.Passthrough != nil && strings.TrimSpace(model) == "" {
+				preferredCandidates = selectPassthroughControlPlaneAuths(ctx, preferredCandidates, opts, now)
+			}
+			if preferred := findHealthyPreferredAuth(preferredCandidates, preferredID, rankModel, opts, now); preferred != nil {
+				return preferred, nil
+			}
+		}
+		available = highestPriorityAuths(available)
+	}
 
 	picked, open, resetAt := s.rankWeeklyCandidates(available, rankModel, now)
 	if picked != nil {

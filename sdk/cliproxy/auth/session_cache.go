@@ -2118,3 +2118,34 @@ func (c *SessionCache) liveBindings(prefix string) []SessionAffinityBinding {
 	}
 	return out
 }
+
+func (c *SessionCache) liveBindingForSession(targetSessionID string) (SessionAffinityBinding, bool) {
+	if c == nil || strings.TrimSpace(targetSessionID) == "" {
+		return SessionAffinityBinding{}, false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	now := c.now()
+	var (
+		found bool
+		best  sessionEntry
+	)
+	for _, group := range c.groups {
+		if group.binding.sessionID != targetSessionID || !now.Before(group.expiresAt) {
+			continue
+		}
+		if !found || group.binding.sequence > best.binding.sequence {
+			best = group
+			found = true
+		}
+	}
+	if !found {
+		return SessionAffinityBinding{}, false
+	}
+	return SessionAffinityBinding{
+		SessionID:  best.binding.sessionID,
+		AuthID:     best.authID,
+		LastUsedAt: best.expiresAt.Add(-c.ttl),
+		ExpiresAt:  best.expiresAt,
+	}, true
+}

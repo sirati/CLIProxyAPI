@@ -220,12 +220,27 @@ The Antigravity relay (`oauth.providers.antigravity.relay`, documented in
 `config.example.yaml`) lets the official Antigravity CLI (agy) run in
 Google-account mode against the proxy. Each relayed call runs through the
 normal credential pipeline. Pooling several credentials needs
-`routing.session-affinity: true`: each agy instance (`/agy/<instance>/...` or
-`/agy/<instance>/model/<model>/...`) is then one session bound to one account.
+`routing.session-affinity: true`: each agy instance (`/agy/<instance>/...`,
+`/agy/<instance>/model/<model>/...`, `/agy/<instance>/account/<account>/...`,
+`/agy/<instance>/account/<account>/model/<model>/...`, or
+`/agy/<instance>/model/<model>/account/<account>/...`) is then one session bound
+to one account.
+When `/account/<account>` is present (matched by auth ID, file name, auth index,
+case-insensitive email, or `account_id`), the relay applies **soft account
+affinity**: when that credential is healthy and has quota, it routes the
+instance to that account (preserving prompt-cache locality for forked sessions);
+when that account is cooling down, out of quota, disabled, or unknown, routing
+falls back normally and switches over to another healthy credential.
 When `/model/<model>` is present, model-less startup control-plane calls
 (`userinfo`, `loadCodeAssist`, `fetchConfig`, `fetchAvailableModels`) select an
 account that can serve `<model>` immediately instead of waiting for the first
-generation request. While the relay is enabled,
+generation request. Every relayed response sets `X-CLIProxy-Auth-ID` to the
+actual serving credential's auth ID, and `GET /agy/<instance>/status`
+(authenticated with the relay token, with optional `?cascade_id=<id>`) reports
+the bound account without making any upstream call. Non-AGY proxy routes
+(`/v1/*`, `/backend-api/codex/*`, `/v1beta/*`) also emit `X-CLIProxy-Auth-ID`
+and accept `X-CLIProxy-Preferred-Account: <account>` (or alias
+`X-CLIProxy-Pin-Account: <account>`) for soft account affinity. While the relay is enabled,
 `/requests/api-call` refuses Antigravity credentials with 403, since only the
 official CLI may call Google with them.
 
@@ -299,6 +314,7 @@ session lapses. The list is empty while session affinity is off.
   "sessions": [
     {
       "instance": "work",
+      "auth_id": "antigravity-user@example.com.json",
       "auth_index": "3",
       "auth_name": "antigravity-user@example.com.json",
       "email": "user@example.com",

@@ -409,16 +409,29 @@ func requestExecutionMetadata(ctx context.Context) map[string]any {
 	if excludedAuthIDs := excludedAuthIDsFromContext(ctx); len(excludedAuthIDs) > 0 {
 		meta[coreexecutor.ExcludedAuthIDsMetadataKey] = excludedAuthIDs
 	}
+	var selectedCallbacks []func(string)
 	if selectedCallback := selectedAuthIDCallbackFromContext(ctx); selectedCallback != nil {
-		meta[coreexecutor.SelectedAuthCallbackMetadataKey] = selectedCallback
-	}
-	if finalizedFormatCallback := finalizedResponseFormatCallbackFromContext(ctx); finalizedFormatCallback != nil {
-		meta[coreexecutor.FinalizedResponseFormatCallbackMetadataKey] = finalizedFormatCallback
+		selectedCallbacks = append(selectedCallbacks, selectedCallback)
 	}
 	if ginCtx != nil && !websocket.IsWebSocketUpgrade(ginCtx.Request) {
+		if authIDCallback := logging.GinSelectedAuthIDCallback(ginCtx); authIDCallback != nil {
+			selectedCallbacks = append(selectedCallbacks, authIDCallback)
+		}
 		if traceCallback := logging.GinCPATraceIDCallback(ginCtx); traceCallback != nil {
 			meta[coreexecutor.SelectedAuthIndexCallbackMetadataKey] = traceCallback
 		}
+	}
+	if len(selectedCallbacks) == 1 {
+		meta[coreexecutor.SelectedAuthCallbackMetadataKey] = selectedCallbacks[0]
+	} else if len(selectedCallbacks) > 1 {
+		meta[coreexecutor.SelectedAuthCallbackMetadataKey] = func(authID string) {
+			for _, cb := range selectedCallbacks {
+				cb(authID)
+			}
+		}
+	}
+	if finalizedFormatCallback := finalizedResponseFormatCallbackFromContext(ctx); finalizedFormatCallback != nil {
+		meta[coreexecutor.FinalizedResponseFormatCallbackMetadataKey] = finalizedFormatCallback
 	}
 	if executionSessionID := executionSessionIDFromContext(ctx); executionSessionID != "" {
 		meta[coreexecutor.ExecutionSessionMetadataKey] = executionSessionID

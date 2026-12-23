@@ -82,7 +82,9 @@ let
       relay=${lib.escapeShellArg cfg.relayUrl}
       token_file="${cfg.tokenFile}"
       target_model="''${AGY_RELAY_TARGET_MODEL-}"
-      unset AGY_RELAY_TARGET_MODEL
+      target_account="''${AGY_RELAY_PREFERRED_ACCOUNT:-''${AGY_RELAY_ACCOUNT:-''${AGY_RELAY_PIN_ACCOUNT-}}}"
+      target_instance="''${AGY_RELAY_INSTANCE-}"
+      unset AGY_RELAY_TARGET_MODEL AGY_RELAY_PREFERRED_ACCOUNT AGY_RELAY_ACCOUNT AGY_RELAY_PIN_ACCOUNT AGY_RELAY_INSTANCE
 
       # The data folder this agy will use: --gemini-dir (or GEMINI_HOME,
       # default ~/.gemini) joined with --app-data-dir (default antigravity-cli).
@@ -122,8 +124,15 @@ let
       placeholder='"refresh_token":"placeholder-local-session"'
       legacy_placeholder='"refresh_token":"managed-by-cliproxyapi"'
       if [ "$api_key_mode" = 0 ]; then
-        instance=$(cat /proc/sys/kernel/random/uuid)
+        if [ -n "$target_instance" ] && [ "''${#target_instance}" -le 128 ] && [[ $target_instance =~ ^[A-Za-z0-9._-]+$ ]]; then
+          instance=$target_instance
+        else
+          instance=$(cat /proc/sys/kernel/random/uuid)
+        fi
         relay_instance="$relay/agy/$instance"
+        if [ -n "$target_account" ] && [ "''${#target_account}" -le 256 ] && [[ $target_account != *".."* ]] && [[ $target_account =~ ^[A-Za-z0-9._@+:-]+$ ]]; then
+          relay_instance="$relay_instance/account/$target_account"
+        fi
         if [ -n "$target_model" ] && [ "''${#target_model}" -le 128 ] && [[ $target_model =~ ^[A-Za-z0-9._-]+$ ]]; then
           relay_instance="$relay_instance/model/$target_model"
         fi

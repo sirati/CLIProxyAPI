@@ -26,6 +26,7 @@ import (
 
 var corsExposedResponseHeaders = []string{
 	logging.CPATraceIDHeader,
+	logging.CLIProxyAuthIDHeader,
 	"X-CPA-VERSION",
 	"X-CPA-COMMIT",
 	"X-CPA-BUILD-DATE",
@@ -57,6 +58,8 @@ var corsAllowedRequestHeaders = []string{
 	"X-Goog-Api-Key",
 	"Anthropic-Version",
 	"Anthropic-Beta",
+	handlers.PreferredAccountHeader,
+	handlers.PinAccountHeader,
 }
 
 const (
