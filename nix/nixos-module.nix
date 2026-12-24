@@ -35,10 +35,95 @@ let
     ]
     ++ cfg.extraArgs
   );
+  # NixOS-deployed agy versions (container harness and/or host programs.agy).
+  # Each package is already checked against programs.agy.supportedVersions by
+  # NixOS assertions.
+  agyRelayVersions = lib.unique (
+    lib.optional cfg.harnesses.agy.enable (lib.getVersion cfg.harnesses.agy.package)
+    ++ lib.optional (config.programs ? agy && config.programs.agy.enable) (
+      lib.getVersion config.programs.agy.package
+    )
+  );
+
+  # If config.yaml pins a non-empty supported-client-versions list (for example
+  # migrated from an older setup), ensure the NixOS-deployed agy version(s) are
+  # listed before agy-namespace switches or cliproxyapi reloads, without
+  # weakening the version gate for unlisted clients and without creating the
+  # key when omitted or empty (which uses DefaultAntigravityRelayClientVersions).
+  syncAgyVersionsScript = pkgs.writeShellApplication {
+    name = "cliproxyapi-sync-agy-versions";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.yq-go
+    ];
+    text = ''
+      cfg_file="$1"
+      wait_reload="''${2:-}"
+      [ -f "$cfg_file" ] || exit 0
+
+      versions=(${lib.escapeShellArgs agyRelayVersions})
+      if [ "''${#versions[@]}" -eq 0 ]; then
+        exit 0
+      fi
+
+      check_expr='
+        ((.oauth.providers.antigravity.relay."supported-client-versions" | if tag == "!!seq" and length > 0 then all_c((. | tostring) != strenv(VER)) else false end)
+         or
+         (.antigravity.relay."supported-client-versions" | if tag == "!!seq" and length > 0 then all_c((. | tostring) != strenv(VER)) else false end))
+      '
+      update_expr='
+        (if (.oauth.providers.antigravity.relay."supported-client-versions" | if tag == "!!seq" and length > 0 then all_c((. | tostring) != strenv(VER)) else false end)
+         then .oauth.providers.antigravity.relay."supported-client-versions" += [(strenv(VER) | . style="double")]
+         else . end)
+        | (if (.antigravity.relay."supported-client-versions" | if tag == "!!seq" and length > 0 then all_c((. | tostring) != strenv(VER)) else false end)
+           then .antigravity.relay."supported-client-versions" += [(strenv(VER) | . style="double")]
+           else . end)
+      '
+
+      missing=()
+      for ver in "''${versions[@]}"; do
+        if [ "$(VER="$ver" yq eval "$check_expr" "$cfg_file")" = "true" ]; then
+          missing+=("$ver")
+        fi
+      done
+      if [ "''${#missing[@]}" -eq 0 ]; then
+        exit 0
+      fi
+
+      umask 077
+      dir="$(dirname "$cfg_file")"
+      tmp="$dir/.config.yaml.agy-sync.$$"
+      cleanup() {
+        if [ -e "$tmp" ]; then
+          unlink "$tmp" || true
+        fi
+      }
+      trap cleanup EXIT
+
+      cp -p "$cfg_file" "$tmp"
+      for ver in "''${missing[@]}"; do
+        VER="$ver" yq -i "$update_expr" "$tmp"
+      done
+      yq eval '.' "$tmp" >/dev/null
+      [ -s "$tmp" ]
+      chmod --reference="$cfg_file" "$tmp"
+      chown --reference="$cfg_file" "$tmp"
+      mv -f "$tmp" "$cfg_file"
+      trap - EXIT
+
+      if [ "$wait_reload" = "--wait" ]; then
+        sleep 0.3
+      fi
+    '';
+  };
+
   # ExecReload inside the container. Exit code 3 means nothing was listening on
   # handoff.sock (for example, the first switch from a pre-handoff container
   # build); fall back to restarting cliproxyapi.service in place.
   reloadScript = pkgs.writeShellScript "cliproxyapi-container-reload" ''
+    ${lib.optionalString (agyRelayVersions != [ ]) ''
+      ${lib.getExe syncAgyVersionsScript} /var/lib/cliproxyapi/config.yaml
+    ''}
     ${lib.getExe cfg.package} ${cliArgs} -upgrade
     rc=$?
     if [ "$rc" -eq 3 ]; then
@@ -129,6 +214,9 @@ ${lib.optionalString (cfg.defaultExposeProviders != [ ]) "    default-expose-pro
 ${cfg.extraConfig}
 EOF
     fi
+${lib.optionalString (agyRelayVersions != [ ]) ''
+    ${lib.getExe syncAgyVersionsScript} "$cfg_file"
+''}
   '';
 
   sudoRules =
@@ -319,6 +407,18 @@ in
 
     # Grant scoped NOPASSWD access to the immutable helper ONLY for configured allowedUsers/allowedGroups.
     security.sudo.extraRules = lib.mkIf (sudoRules != [ ]) sudoRules;
+
+    # Sync NixOS-deployed agy versions into an explicit supported-client-versions
+    # list before wrappers switches /run/wrappers/bin/agy-namespace, so a running
+    # proxy hot-reloads config.yaml before host clients start calling the new agy.
+    system.activationScripts.cliproxyapiAgyVersions = lib.mkIf (agyRelayVersions != [ ]) {
+      text = ''
+        ${lib.getExe syncAgyVersionsScript} ${lib.escapeShellArg "${cfg.stateDir}/config.yaml"} --wait
+      '';
+    };
+    system.activationScripts.wrappers.deps = lib.mkIf (agyRelayVersions != [ ]) [
+      "cliproxyapiAgyVersions"
+    ];
 
     # Persistent host state directories (root-only) and Unix bridge runtime directory.
     systemd.tmpfiles.rules = [

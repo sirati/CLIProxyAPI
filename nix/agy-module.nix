@@ -42,8 +42,11 @@ let
     "daily-cloudcode-pa.googleapis.com"
     "cloudcode-pa.googleapis.com"
     "autopush-aicode.sandbox.googleapis.com"
+    "agentautopush-aicode.sandbox.googleapis.com"
+    "handshake-aicode.sandbox.googleapis.com"
     "autopush-cloudcode-pa.sandbox.googleapis.com"
     "jetski-webchannel.googleapis.com"
+    "aicode-webchannel.googleapis.com"
     "antigravity-cli-auto-updater-974169037036.us-central1.run.app"
   ]
   ++ cfg.extraBlockedHosts;
@@ -177,6 +180,9 @@ let
         fi
       fi
 
+      # Nix manages the agy binary in the store; disable self-updates.
+      export AGY_CLI_DISABLE_AUTO_UPDATE=1
+
       if [ "''${1-}" = acp ]; then
         shift
         case " $* " in
@@ -202,7 +208,10 @@ in
 
     supportedVersions = lib.mkOption {
       type = lib.types.listOf lib.types.str;
-      default = [ "1.5.31" ];
+      default = [
+        "1.5.31"
+        "1.6.3"
+      ];
       description = ''
         agy versions checked against the direct Google hosts blocked here and
         the relay's `supported-client-versions`. A package of another version
