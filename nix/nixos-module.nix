@@ -409,16 +409,15 @@ in
     security.sudo.extraRules = lib.mkIf (sudoRules != [ ]) sudoRules;
 
     # Sync NixOS-deployed agy versions into an explicit supported-client-versions
-    # list before wrappers switches /run/wrappers/bin/agy-namespace, so a running
-    # proxy hot-reloads config.yaml before host clients start calling the new agy.
+    # list during activation (before suid-sgid-wrappers.service updates
+    # /run/wrappers/bin/agy-namespace and before container@cliproxyapi reloads),
+    # so a running proxy hot-reloads config.yaml before host clients start
+    # calling the new agy.
     system.activationScripts.cliproxyapiAgyVersions = lib.mkIf (agyRelayVersions != [ ]) {
       text = ''
         ${lib.getExe syncAgyVersionsScript} ${lib.escapeShellArg "${cfg.stateDir}/config.yaml"} --wait
       '';
     };
-    system.activationScripts.wrappers.deps = lib.mkIf (agyRelayVersions != [ ]) [
-      "cliproxyapiAgyVersions"
-    ];
 
     # Persistent host state directories (root-only) and Unix bridge runtime directory.
     systemd.tmpfiles.rules = [
