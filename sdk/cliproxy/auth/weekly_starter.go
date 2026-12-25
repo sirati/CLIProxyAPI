@@ -144,10 +144,39 @@ func (m *Manager) starterModelForChannel(a *Auth, channel string) string {
 	return ""
 }
 
+func absInt64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
 // Do not start a conversation on initial discovery, an ordinary decrease in
-// consumption, or a changing reset timestamp without replenishment.
+// consumption, a mid-window quota refill that keeps the same running reset
+// timestamp, or a changing reset timestamp without replenishment.
 func weeklyReset(old, next weeklyReading, now time.Time) bool {
-	return old.Used > 0 && next.Used == 0 && (next.Reset == 0 || next.Reset > now.Unix())
+	if next.Used != 0 {
+		return false
+	}
+	if next.Reset != 0 && next.Reset <= now.Unix() {
+		return false
+	}
+	// A running weekly window that transitions to an unstarted full bucket
+	// (Reset == 0) always needs a starter, even if old.Used was already 0
+	// (for example after a mid-week quota refill or an unused started week).
+	if old.Reset > 0 && next.Reset == 0 {
+		return true
+	}
+	if old.Used <= 0 {
+		return false
+	}
+	// A mid-window quota refill replenishes remaining quota to 100% without
+	// moving the running weekly window's reset timestamp; the window is already
+	// running, so starting a conversation is unnecessary.
+	if old.Reset > 0 && next.Reset > 0 && absInt64(next.Reset-old.Reset) <= 60 {
+		return false
+	}
+	return true
 }
 
 func (m *Manager) observeWeek(ctx context.Context, g *usageGuard, a *Auth, w weeklyReading) {
