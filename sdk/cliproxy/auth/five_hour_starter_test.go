@@ -762,3 +762,99 @@ func TestFiveHourStarter_OrganicTrafficSuppressesRescheduleUntilFreshPoll(t *tes
 		t.Fatal("expected scheduling to re-enable after 5h window elapsed")
 	}
 }
+
+func TestFiveHourStarter_RollingUnstartedWindowPreservesPreviousAnchorAndTriggers(t *testing.T) {
+	antigravityrelay.ResetQuotaForTest()
+	antigravityrelay.ResetIsolationForTest()
+	t.Cleanup(func() {
+		antigravityrelay.ResetQuotaForTest()
+		antigravityrelay.ResetIsolationForTest()
+	})
+
+	curNow := time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC)
+	restoreClock := antigravityrelay.SetQuotaClockForTest(func() time.Time { return curNow })
+	t.Cleanup(restoreClock)
+
+	t.Run("antigravity gemini-5h rolling resetTime after expiry triggers anchored start", func(t *testing.T) {
+		agAuth := &Auth{
+			ID:       "ag-rolling-5h",
+			Provider: "antigravity",
+			Status:   StatusActive,
+			Metadata: map[string]any{"email": "rolling5h@example.com"},
+		}
+		m, _, g := newUsageGuardManager(t, "antigravity", "gemini-4-neon-high", agAuth)
+		cfg := &config.Config{}
+		cfg.Antigravity.Relay.Enabled = true
+		cfg.Routing.GeminiWeeklyStarter = "gemini-4-neon-high"
+		m.SetConfig(cfg)
+
+		g.ctx = t.Context()
+		g.fiveHourNow = func() time.Time { return curNow }
+		g.fiveHourRandDur = func(span time.Duration) time.Duration { return span / 2 }
+		gotDelay := make(chan time.Duration, 1)
+		g.starterWait = func(ctx context.Context, d time.Duration) bool {
+			gotDelay <- d
+			return true
+		}
+		m.usageGuard = g
+
+		started := make(chan string, 1)
+		m.SetWeeklyHarness(func(_ context.Context, a *Auth, model string) error {
+			started <- a.ID + "/" + model
+			return nil
+		})
+		antigravityrelay.SetSummaryCallback(m.ObserveGeminiSummary)
+		t.Cleanup(func() { antigravityrelay.SetSummaryCallback(nil) })
+
+		prev5hReset := curNow.Add(15 * time.Minute)
+		weeklyReset := curNow.Add(25 * time.Hour)
+		// 1. Observe active gemini-5h window before expiry so anchor (prev5hReset) is recorded.
+		antigravityrelay.CaptureQuota(agAuth.ID, antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+			`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.95,"resetTime":"`+weeklyReset.Format(time.RFC3339)+`"},{"bucketId":"gemini-5h","remainingFraction":0.80,"resetTime":"`+prev5hReset.Format(time.RFC3339)+`"}]}]}`,
+		))
+
+		// 2. 10 minutes after prev5hReset, Google reports remainingFraction=1 and rolling resetTime=now+5h.
+		curNow = prev5hReset.Add(10 * time.Minute)
+		antigravityrelay.CaptureQuota(agAuth.ID, antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+			`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.95,"resetTime":"`+weeklyReset.Format(time.RFC3339)+`"},{"bucketId":"gemini-5h","remainingFraction":1,"resetTime":"`+curNow.Add(fiveHourWindowDuration).Format(time.RFC3339)+`"}]}]}`,
+		))
+
+		// Remaining anchor window is [prev5hReset+10m, prev5hReset+40m] = 30m, midpoint = 15m.
+		select {
+		case d := <-gotDelay:
+			if d != 15*time.Minute {
+				t.Fatalf("anchored delay = %v, want 15m (from preserved T_reset anchor)", d)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("rolling unstarted gemini-5h did not schedule last-resort 5h starter")
+		}
+		select {
+		case got := <-started:
+			if got != "ag-rolling-5h/gemini-4-neon-high" {
+				t.Fatalf("started = %q, want ag-rolling-5h/gemini-4-neon-high", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("rolling unstarted gemini-5h starter did not run")
+		}
+	})
+
+	t.Run("codex 5h rolling reset_at at 0% used is treated as unstarted", func(t *testing.T) {
+		now := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
+		a := &Auth{
+			ID:       "codex-rolling-5h",
+			Provider: "codex",
+			Status:   StatusActive,
+			Quota: QuotaState{
+				ObservedAt: now,
+				Signals:    codexDualSignals(now.Add(24*time.Hour), 5, 10080, now.Add(fiveHourWindowDuration), 0, true),
+			},
+		}
+		snap, _, ok := budgetWindowSnapshotForAuth(a, "", now)
+		if !ok || !snap.HasFiveHour || snap.FiveHourRunning {
+			t.Fatalf("codex 0%%-used +5h rolling reset must report FiveHourRunning=false: ok=%v snap=%+v", ok, snap)
+		}
+		if !needsLastResortFiveHourStart(snap, defaultWeeklyPerFiveHourAlpha, now) {
+			t.Fatalf("expected tight codex account with rolling unstarted 5h to trigger last-resort starter: %+v", snap)
+		}
+	})
+}

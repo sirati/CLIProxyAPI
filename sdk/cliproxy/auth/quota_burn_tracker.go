@@ -706,6 +706,10 @@ func codexBudgetWindowSnapshot(signals map[string]string, observedAt, now time.T
 
 	if fiveHourSlot.present {
 		snap.HasFiveHour = true
+		refAt := observedAt
+		if refAt.IsZero() {
+			refAt = now
+		}
 		if fiveHourSlot.hasReset && fiveHourSlot.resetAt.After(now) {
 			rem := 1.0
 			if fiveHourSlot.hasUsed {
@@ -715,9 +719,17 @@ func codexBudgetWindowSnapshot(signals map[string]string, observedAt, now time.T
 				snap.Exhausted = true
 				return snap, true
 			}
-			snap.FiveHourRunning = true
-			snap.FiveHourResetAt = fiveHourSlot.resetAt
-			snap.FiveHourRemaining = rem
+			// Codex reports an unstarted 5-hour window with used_percent == 0
+			// and a rolling reset_at == observedAt + 5h. Treat that as unstarted
+			// instead of an active running window.
+			if fiveHourSlot.hasUsed && fiveHourSlot.used <= 0 && fiveHourSlot.resetAt.Sub(refAt) >= fiveHourWindowDuration-90*time.Second {
+				snap.FiveHourRunning = false
+				snap.FiveHourRemaining = 1
+			} else {
+				snap.FiveHourRunning = true
+				snap.FiveHourResetAt = fiveHourSlot.resetAt
+				snap.FiveHourRemaining = rem
+			}
 		} else {
 			snap.FiveHourRunning = false
 			snap.FiveHourRemaining = 1

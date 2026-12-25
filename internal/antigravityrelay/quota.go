@@ -1443,13 +1443,21 @@ func dualWindowQuotaFromSnapshot(snap QuotaSnapshot, weeklyID, fiveHourID string
 				}
 			case fiveHourID:
 				out.HasFiveHour = true
-				if hasReset && rt.After(now) {
+				refAt := out.ObservedAt
+				if refAt.IsZero() {
+					refAt = now
+				}
+				// Google reports an unstarted gemini-5h bucket with
+				// remainingFraction == 1 and a rolling resetTime == queriedAt + 5h
+				// (sliding forward every second), whereas 3p-5h omits resetTime.
+				rollingUnstarted := hasReset && rem >= 1.0 && rt.Sub(refAt) >= 5*time.Hour-90*time.Second
+				if hasReset && rt.After(now) && !rollingUnstarted {
 					out.FiveHourRunning = true
 					out.FiveHourResetAt = rt
 					out.FiveHourRemaining = rem
 				} else {
 					out.FiveHourRunning = false
-					if hasReset {
+					if hasReset && !rollingUnstarted {
 						out.FiveHourExpiredAt = rt
 						// An elapsed reset timestamp means the previous 5h window
 						// already ended and replenished.
