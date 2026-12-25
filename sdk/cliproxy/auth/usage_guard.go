@@ -236,13 +236,14 @@ type usageGuard struct {
 	codexUsage    map[string]map[string]string
 	wake          chan string
 	probeFailures map[string]usageProbeFailure
-	// fiveHourPending, fiveHourAnchors, and fiveHourClaimed coordinate
-	// last-resort 5-hour window starts and organic cancellation per bucket.
-	fiveHourPending map[fiveHourStarterKey]*pendingFiveHourStarter
-	fiveHourAnchors map[fiveHourStarterKey]time.Time
-	fiveHourClaimed map[fiveHourStarterKey]fiveHourClaimRecord
-	fiveHourNow     func() time.Time
-	fiveHourRandDur func(time.Duration) time.Duration
+	// fiveHourPending, fiveHourAnchors, fiveHourOrganicStart, and fiveHourClaimed
+	// coordinate last-resort 5-hour window starts and organic cancellation per bucket.
+	fiveHourPending      map[fiveHourStarterKey]*pendingFiveHourStarter
+	fiveHourAnchors      map[fiveHourStarterKey]time.Time
+	fiveHourOrganicStart map[fiveHourStarterKey]time.Time
+	fiveHourClaimed      map[fiveHourStarterKey]fiveHourClaimRecord
+	fiveHourNow          func() time.Time
+	fiveHourRandDur      func(time.Duration) time.Duration
 	// planResets marks credentials with a use-once reset redemption in flight.
 	planResets sync.Map
 }

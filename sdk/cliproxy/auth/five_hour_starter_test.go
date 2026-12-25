@@ -670,3 +670,95 @@ func TestFiveHourStarter_KVClaimDedupesSameAnchorAndAllowsNextCycle(t *testing.T
 		t.Fatal("next 5h cycle starter did not fire")
 	}
 }
+
+func TestFiveHourStarter_OrganicTrafficSuppressesRescheduleUntilFreshPoll(t *testing.T) {
+	antigravityrelay.ResetQuotaForTest()
+	t.Cleanup(antigravityrelay.ResetQuotaForTest)
+
+	curNow := time.Date(2026, 12, 25, 10, 1, 0, 0, time.UTC)
+	prevReset := curNow.Add(-1 * time.Minute)
+	restoreClock := antigravityrelay.SetQuotaClockForTest(func() time.Time { return curNow.Add(-5 * time.Minute) })
+	t.Cleanup(restoreClock)
+
+	agAuth := &Auth{
+		ID:       "ag-organic-suppress",
+		Provider: "antigravity",
+		Metadata: map[string]any{"email": "ag-organic-suppress@example.com"},
+	}
+	m, _, g := newUsageGuardManager(t, "antigravity", "gemini-4-neon-high", agAuth)
+	cfg := &config.Config{}
+	cfg.Antigravity.Relay.Enabled = true
+	cfg.Routing.GeminiWeeklyStarter = "gemini-4-neon-high"
+	cfg.Routing.Agy3PWeeklyStarter = "claude-sonnet-5-5-low"
+	m.SetConfig(cfg)
+	g.ctx = t.Context()
+	g.fiveHourNow = func() time.Time { return curNow }
+	g.fiveHourRandDur = func(time.Duration) time.Duration { return 20 * time.Minute }
+	waitStarted := make(chan struct{}, 2)
+	g.starterWait = func(ctx context.Context, _ time.Duration) bool {
+		waitStarted <- struct{}{}
+		<-ctx.Done()
+		return false
+	}
+	m.usageGuard = g
+
+	var ran atomic.Int32
+	m.SetWeeklyHarness(func(_ context.Context, _ *Auth, _ string) error {
+		ran.Add(1)
+		return nil
+	})
+
+	// Capture a stale summary (queried at 09:56) whose gemini-5h expired at 10:00.
+	antigravityrelay.CaptureQuota(agAuth.ID, antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":1.0,"resetTime":"`+curNow.Add(25*time.Hour).Format(time.RFC3339)+`"},{"bucketId":"gemini-5h","remainingFraction":0.0,"resetTime":"`+prevReset.Format(time.RFC3339)+`"}]}]}`,
+	))
+
+	// First sweep schedules a synthetic gemini-5h start.
+	m.evaluateFiveHourStarterForChannel(t.Context(), g, agAuth, "", curNow)
+	select {
+	case <-waitStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial gemini 5h starter was not scheduled")
+	}
+
+	// One minute later, a real user turn succeeds on gemini-4-neon-high.
+	curNow = curNow.Add(1 * time.Minute)
+	if !m.RecordOrganicFiveHourStart(agAuth.ID, "antigravity", "gemini-4-neon-high", curNow) {
+		t.Fatal("expected RecordOrganicFiveHourStart to cancel pending synthetic start")
+	}
+
+	// Wait for the cancelled goroutine to clear both pending state and in-memory claim.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		g.mu.Lock()
+		_, stillPending := g.fiveHourPending[fiveHourStarterKey{authID: agAuth.ID, channel: ""}]
+		_, stillClaimed := g.fiveHourClaimed[fiveHourStarterKey{authID: agAuth.ID, channel: ""}]
+		g.mu.Unlock()
+		if !stillPending && !stillClaimed {
+			break
+		}
+		runtime.Gosched()
+	}
+
+	// Subsequent poll-lag sweeps (summary still stale at 09:56) must NOT reschedule!
+	curNow = curNow.Add(2 * time.Minute)
+	m.evaluateFiveHourStarterForChannel(t.Context(), g, agAuth, "", curNow)
+	g.mu.Lock()
+	_, rescheduled := g.fiveHourPending[fiveHourStarterKey{authID: agAuth.ID, channel: ""}]
+	g.mu.Unlock()
+	if rescheduled {
+		t.Fatal("organic inference start must suppress rescheduling while summary poll is still stale")
+	}
+	if ran.Load() != 0 {
+		t.Fatalf("expected 0 synthetic harness runs, got %d", ran.Load())
+	}
+
+	// Once 5 hours elapse (next 5h cycle), evaluation may schedule again.
+	curNow = curNow.Add(fiveHourWindowDuration)
+	m.evaluateFiveHourStarterForChannel(t.Context(), g, agAuth, "", curNow)
+	select {
+	case <-waitStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected scheduling to re-enable after 5h window elapsed")
+	}
+}

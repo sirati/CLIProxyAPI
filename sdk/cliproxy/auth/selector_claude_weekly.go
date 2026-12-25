@@ -80,6 +80,22 @@ func NewClaudeWeeklyResetFirstSelector(fallback Selector) *ClaudeWeeklyResetFirs
 	}
 }
 
+// NewClaudeWeeklyResetFirstSelectorWithExisting wraps fallback while preserving
+// the thread-safe 5-hour burn-rate tracker from existing across config reloads.
+func NewClaudeWeeklyResetFirstSelectorWithExisting(fallback, existing Selector) *ClaudeWeeklyResetFirstSelector {
+	var tracker *quotaBurnTracker
+	if prev := UnwrapClaudeWeeklyResetFirstSelector(existing); prev != nil {
+		tracker = prev.ensureTracker()
+	}
+	if tracker == nil {
+		tracker = newQuotaBurnTracker()
+	}
+	return &ClaudeWeeklyResetFirstSelector{
+		Fallback: fallback,
+		tracker:  tracker,
+	}
+}
+
 // UnwrapClaudeWeeklyResetFirstSelector extracts the underlying
 // *ClaudeWeeklyResetFirstSelector from a bare selector or a
 // SessionAffinitySelector wrapper.
