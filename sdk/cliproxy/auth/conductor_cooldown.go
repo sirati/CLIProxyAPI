@@ -2929,6 +2929,15 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	if snapshot == nil {
 		m.updateSessionAffinity(result)
 	}
+	if authSnapshot != nil && !result.SkipQuotaObservation {
+		m.observeAuthQuotaForScheduler(authSnapshot, result.Model, now)
+		if result.Success {
+			if strings.TrimSpace(result.Model) != "" {
+				m.CancelPendingFiveHourStarter(authSnapshot.ID, authSnapshot.Provider, result.Model, "organic_traffic")
+			}
+			m.observeFiveHourStarterAfterResult(ctx, authSnapshot, result.Model, now)
+		}
+	}
 	if authSnapshot != nil && !result.SkipQuotaObservation && result.Success && authSnapshot.Provider == "codex" && m.starterModel(authSnapshot) != "" {
 		// A successful client turn is already the first use of any new window.
 		if w := codexHeaderWeek(internallogging.GetResponseHeaders(ctx)); w != nil {

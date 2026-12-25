@@ -2,8 +2,6 @@ package auth
 
 import (
 	"context"
-	cryptorand "crypto/rand"
-	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -30,7 +28,6 @@ const (
 	agy3PWeeklyChannel       = "3p-weekly"
 	weeklyStarterMaxJitterMS = 120_000
 	weeklyStarterMaxJitter   = time.Duration(weeklyStarterMaxJitterMS) * time.Millisecond
-
 	// weeklyUnstartedRetryInterval suppresses duplicate starts while waiting
 	// for a completed starter to appear in later quota polls, while still
 	// allowing automatic recovery if an Antigravity weekly bucket stays
@@ -39,13 +36,9 @@ const (
 )
 
 // weeklyStarterJitter returns a cryptographically random delay uniformly
-// distributed across [0, 120_000] milliseconds.
+// distributed across [0, 120s] at 100-microsecond (sub-millisecond) precision.
 func weeklyStarterJitter() time.Duration {
-	n, err := cryptorand.Int(cryptorand.Reader, big.NewInt(weeklyStarterMaxJitterMS+1))
-	if err != nil {
-		return 0
-	}
-	return time.Duration(n.Int64()) * time.Millisecond
+	return cryptoRandDuration(weeklyStarterMaxJitter)
 }
 
 func waitWeeklyStarterDelay(ctx context.Context, delay time.Duration) bool {
@@ -144,6 +137,9 @@ func (m *Manager) starterModelForChannel(a *Auth, channel string) string {
 			return ""
 		}
 		return model
+	}
+	if a.Provider == "claude" && channel == "" {
+		return strings.TrimSpace(cfg.Routing.ClaudeWeeklyStarter)
 	}
 	return ""
 }
@@ -408,6 +404,11 @@ func (m *Manager) ObserveGeminiSummary(id string) {
 	m.mu.RLock()
 	g := m.usageGuard
 	m.mu.RUnlock()
+	obsNow := time.Now()
+	if g != nil {
+		obsNow = g.now()
+	}
+	m.observeAntigravitySummaryForScheduler(id, obsNow)
 	if g == nil || g.ctx == nil {
 		return
 	}
@@ -415,12 +416,13 @@ func (m *Manager) ObserveGeminiSummary(id string) {
 	if !ok || !m.agyUsageEnabled(a) {
 		return
 	}
-	now := g.now()
 	summary := antigravityrelay.Quota(id).Summary
-	if w := antigravitySummaryWeek(summary, "gemini-weekly", now); w != nil {
+	if w := antigravitySummaryWeek(summary, "gemini-weekly", obsNow); w != nil {
 		m.observeWeekChannel(g.ctx, g, a, "", *w)
 	}
-	if w := antigravitySummaryWeek(summary, agy3PWeeklyChannel, now); w != nil {
+	if w := antigravitySummaryWeek(summary, agy3PWeeklyChannel, obsNow); w != nil {
 		m.observeWeekChannel(g.ctx, g, a, agy3PWeeklyChannel, *w)
 	}
+	m.evaluateFiveHourStarterForChannel(g.ctx, g, a, "", obsNow)
+	m.evaluateFiveHourStarterForChannel(g.ctx, g, a, agy3PWeeklyChannel, obsNow)
 }
