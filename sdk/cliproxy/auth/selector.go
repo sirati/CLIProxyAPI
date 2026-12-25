@@ -2212,7 +2212,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			!antigravityrelay.HasAnyGenerateBinding(primaryID, opts.Passthrough.Body) {
 			if cw, okCW := s.fallback.(*ClaudeWeeklyResetFirstSelector); okCW && cw != nil {
 				preferredCandidates := preferFreeTierAntigravityCandidates(fallbackAuths, model, now)
-				if preferred, hasPreferred := cw.preferredWeeklyAuth(preferredCandidates, model, now); hasPreferred && preferred != nil && preferred.ID != cachedAuthID {
+				if preferred, hasPreferred := cw.preferredWeeklyAuthForPreGen(preferredCandidates, cachedAuthID, model, now); hasPreferred && preferred != nil && preferred.ID != cachedAuthID {
 					if opts.Metadata != nil {
 						opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 					}

@@ -236,6 +236,13 @@ type usageGuard struct {
 	codexUsage    map[string]map[string]string
 	wake          chan string
 	probeFailures map[string]usageProbeFailure
+	// fiveHourPending, fiveHourAnchors, and fiveHourClaimed coordinate
+	// last-resort 5-hour window starts and organic cancellation per bucket.
+	fiveHourPending map[fiveHourStarterKey]*pendingFiveHourStarter
+	fiveHourAnchors map[fiveHourStarterKey]time.Time
+	fiveHourClaimed map[fiveHourStarterKey]fiveHourClaimRecord
+	fiveHourNow     func() time.Time
+	fiveHourRandDur func(time.Duration) time.Duration
 	// planResets marks credentials with a use-once reset redemption in flight.
 	planResets sync.Map
 }
@@ -401,6 +408,7 @@ func (m *Manager) pollUsageGuards(ctx context.Context, guard *usageGuard, now ti
 			}
 		}
 	}
+	m.evaluateFiveHourStarters(ctx, guard, now)
 }
 
 func (m *Manager) checkUsageGuard(ctx context.Context, guard *usageGuard, auth *Auth, settings usageGuardSettings, now time.Time) bool {
@@ -429,6 +437,9 @@ func (m *Manager) applyUsageCheck(ctx context.Context, guard *usageGuard, auth *
 	guard.clearUsageFailure(auth.ID)
 	reset := guard.observeCodexUsage(auth, observation.signals)
 	m.applyUsageObservation(ctx, auth, observation)
+	if updated, ok := m.GetByID(auth.ID); ok && updated != nil {
+		m.observeAuthQuotaForScheduler(updated, "", guard.now())
+	}
 	m.checkCodexCreditGate(ctx, auth, observation)
 	if ClaudeSubscriptionLapsed(auth) {
 		log.Infof("usage guard: %s subscription works again, resuming request routing", auth.ID)
@@ -473,6 +484,13 @@ func (m *Manager) applyUsageCheck(ctx context.Context, guard *usageGuard, auth *
 		if until, held := guard.held(auth.ID); held {
 			log.Infof("usage guard: releasing %s: weekly remaining %.1f%%", auth.ID, remaining)
 			m.releaseUsageHold(ctx, guard, auth.ID, until)
+		}
+	}
+	if guard.ctx != nil {
+		if decision.action != usageGuardAllow {
+			guard.cancelPendingFiveHourStarter(fiveHourStarterKey{authID: auth.ID, channel: ""}, "usage_guard_stopped")
+		} else if updated, ok := m.GetByID(auth.ID); ok && updated != nil {
+			m.evaluateFiveHourStarterForChannel(guard.ctx, guard, updated, "", guard.now())
 		}
 	}
 	if observation.week != nil && guard.ctx != nil && decision.action == usageGuardAllow && observation.week.Used == 0 && observation.available {

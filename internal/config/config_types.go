@@ -944,6 +944,7 @@ type RoutingConfig struct {
 	CodexWeeklyStarter  string `yaml:"codex-weekly-starter,omitempty" json:"codex-weekly-starter,omitempty"`
 	GeminiWeeklyStarter string `yaml:"gemini-weekly-starter,omitempty" json:"gemini-weekly-starter,omitempty"`
 	Agy3PWeeklyStarter  string `yaml:"agy-3p-weekly-starter,omitempty" json:"agy-3p-weekly-starter,omitempty"`
+	ClaudeWeeklyStarter string `yaml:"claude-weekly-starter,omitempty" json:"claude-weekly-starter,omitempty"`
 	AgyUsagePolling     bool   `yaml:"agy-usage-polling,omitempty" json:"agy-usage-polling,omitempty"`
 	// Harness selects the external CLI binaries the weekly starters and agy
 	// usage polling run. The proxy runs none of them unless one of the
@@ -999,11 +1000,13 @@ type RoutingConfig struct {
 	// for clients that wait through upstream capacity overloads.
 	OutageHold OutageHoldConfig `yaml:"outage-hold,omitempty" json:"outage-hold,omitempty"`
 
-	// ClaudeWeeklyResetFirst sends Claude requests to the credential whose weekly quota
-	// window resets soonest, within the highest available priority tier. Credentials
-	// without a running weekly window, and non-Claude credentials, use Strategy.
-	// Non-Fable requests avoid a credential whose weekly share left is within 5 points of
-	// half its Fable weekly share left, so that quota stays usable for Fable.
+	// ClaudeWeeklyResetFirst enables quota-aware weekly + 5-hour paced scheduling
+	// across Claude, Codex, and Antigravity (independently per Antigravity gemini
+	// and 3p bucket) within the highest available priority tier. Only credentials
+	// resetting within 12 hours of the earliest eligible weekly reset are
+	// co-prioritized, using deadline proximity, deadline delta, and observed 5h
+	// burn-rate pacing. Non-Fable Claude requests keep the Fable weekly reserve.
+	// Credentials without a running weekly window use Strategy.
 	// With session affinity, it decides where new sessions bind.
 	ClaudeWeeklyResetFirst bool `yaml:"claude-weekly-reset-first,omitempty" json:"claude-weekly-reset-first,omitempty"`
 }
