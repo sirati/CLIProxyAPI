@@ -127,10 +127,39 @@ func (m *Manager) starterModelForChannel(a *Auth, channel string) string {
 	return ""
 }
 
+func absInt64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
 // Do not start a conversation on initial discovery, an ordinary decrease in
-// consumption, or a changing reset timestamp without replenishment.
+// consumption, a mid-window quota refill that keeps the same running reset
+// timestamp, or a changing reset timestamp without replenishment.
 func weeklyReset(old, next weeklyReading, now time.Time) bool {
-	return old.Used > 0 && next.Used == 0 && (next.Reset == 0 || next.Reset > now.Unix())
+	if next.Used != 0 {
+		return false
+	}
+	if next.Reset != 0 && next.Reset <= now.Unix() {
+		return false
+	}
+	// A running weekly window that transitions to an unstarted full bucket
+	// (Reset == 0) always needs a starter, even if old.Used was already 0
+	// (for example after a mid-week quota refill or an unused started week).
+	if old.Reset > 0 && next.Reset == 0 {
+		return true
+	}
+	if old.Used <= 0 {
+		return false
+	}
+	// A mid-window quota refill replenishes remaining quota to 100% without
+	// moving the running weekly window's reset timestamp; the window is already
+	// running, so starting a conversation is unnecessary.
+	if old.Reset > 0 && next.Reset > 0 && absInt64(next.Reset-old.Reset) <= 60 {
+		return false
+	}
+	return true
 }
 
 func (m *Manager) observeWeek(ctx context.Context, g *usageGuard, a *Auth, w weeklyReading) {
@@ -167,7 +196,11 @@ func (m *Manager) observeWeekChannel(ctx context.Context, g *usageGuard, a *Auth
 	if _, claiming := g.resetting.Load(resetKey(a)); claiming && a.Provider == "codex" {
 		return
 	}
-	if claim, ok := m.recordWeekChannelClaim(ctx, a, channel, w); ok {
+	obsNow := time.Now()
+	if g != nil {
+		obsNow = g.now()
+	}
+	if claim, ok := m.recordWeekChannelClaimAt(ctx, a, channel, w, obsNow); ok {
 		m.runWeeklyHarnessWithClaim(ctx, g, a, false, channel, claim)
 	}
 }
@@ -182,6 +215,10 @@ func (m *Manager) recordWeekChannel(ctx context.Context, a *Auth, channel string
 }
 
 func (m *Manager) recordWeekChannelClaim(ctx context.Context, a *Auth, channel string, w weeklyReading) (weeklyClaim, bool) {
+	return m.recordWeekChannelClaimAt(ctx, a, channel, w, time.Now())
+}
+
+func (m *Manager) recordWeekChannelClaimAt(ctx context.Context, a *Auth, channel string, w weeklyReading, now time.Time) (weeklyClaim, bool) {
 	if a == nil || a.AuthKind() != AuthKindOAuth || w.Used < 0 || w.Used > 100 || w.Reset < 0 || ctx.Err() != nil || m.starterModelForChannel(a, channel) == "" {
 		return weeklyClaim{}, false
 	}
@@ -215,7 +252,7 @@ func (m *Manager) recordWeekChannelClaim(ctx context.Context, a *Auth, channel s
 	}
 	// Claim the transition before launching, including across restart/handoff.
 	saved, err := client.KVCompareAndSwap(ctx, key, raw, found, data, 0)
-	if err != nil || !saved || !found || !weeklyReset(old, w, time.Now()) {
+	if err != nil || !saved || !found || !weeklyReset(old, w, now) {
 		return weeklyClaim{}, false
 	}
 	return weeklyClaim{key: key, prevRaw: raw, prevEx: found, savedRaw: data}, true

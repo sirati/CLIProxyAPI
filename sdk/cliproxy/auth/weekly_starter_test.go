@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,6 +39,19 @@ func TestWeeklyTransitions(t *testing.T) {
 	now := time.Now()
 	if weeklyReset(weeklyReading{}, weeklyReading{}, now) || weeklyReset(weeklyReading{Used: 50}, weeklyReading{Used: 49}, now) {
 		t.Fatal("false reset")
+	}
+	// Mid-window quota refill keeping the same future reset timestamp must not start.
+	sameReset := now.Add(37 * time.Hour).Unix()
+	if weeklyReset(weeklyReading{Used: 65, Reset: sameReset}, weeklyReading{Used: 0, Reset: sameReset}, now) {
+		t.Fatal("mid-window quota refill with unchanged reset timestamp should not trigger starter")
+	}
+	// Rolling unstarted Codex timestamp at 0% used must not start.
+	if weeklyReset(weeklyReading{Used: 0, Reset: now.Add(7 * 24 * time.Hour).Unix()}, weeklyReading{Used: 0, Reset: now.Add(7*24*time.Hour + 15*time.Minute).Unix()}, now) {
+		t.Fatal("rolling unstarted timestamp at 0% used should not trigger starter")
+	}
+	// Running weekly window expiring at 0% used into an unstarted bucket must start.
+	if !weeklyReset(weeklyReading{Used: 0, Reset: now.Add(-time.Minute).Unix()}, weeklyReading{Used: 0, Reset: 0}, now) {
+		t.Fatal("missed weekly reset after 0%-used running window expired")
 	}
 	for _, next := range []weeklyReading{{}, {Reset: now.Add(7 * 24 * time.Hour).Unix()}} {
 		if !weeklyReset(weeklyReading{Used: 78, Reset: now.Add(time.Hour).Unix()}, next, now) {
@@ -573,6 +587,95 @@ func TestWeeklyAGY3PStalePastResetTimeStillTriggers(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("stale past resetTime at 0% used prevented 3p-weekly starter from running")
+	}
+}
+
+func TestWeeklyAGY3PMidWeekRefillThenResetTriggersStarter(t *testing.T) {
+	if err := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "state.db")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := kvstore.ShutdownLocal(); err != nil {
+			t.Error(err)
+		}
+	})
+	cfg := &config.Config{}
+	cfg.Antigravity.Relay.Enabled = true
+	cfg.Routing.Agy3PWeeklyStarter = "claude-sonnet-5-5-low"
+
+	var clockMu sync.Mutex
+	curNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	advanceNow := func(d time.Duration) {
+		clockMu.Lock()
+		curNow = curNow.Add(d)
+		clockMu.Unlock()
+	}
+	restoreClock := antigravityrelay.SetQuotaClockForTest(getNow)
+	t.Cleanup(restoreClock)
+
+	a := &Auth{ID: "weekly-agy-3p-refill", Provider: "antigravity", Metadata: map[string]any{"email": "refill3p@example.com"}}
+	m, _, g := newUsageGuardManager(t, "antigravity", "claude-sonnet-5-5-low", a)
+	m.SetConfig(cfg)
+	g.ctx = t.Context()
+	g.fiveHourNow = getNow
+	g.starterJitter = func() time.Duration { return 0 }
+	m.usageGuard = g
+
+	calls := make(chan string, 4)
+	m.SetWeeklyHarness(func(_ context.Context, authObj *Auth, model string) error {
+		calls <- authObj.ID + "/" + model
+		return nil
+	})
+	antigravityrelay.ResetQuotaForTest()
+	t.Cleanup(antigravityrelay.ResetQuotaForTest)
+	antigravityrelay.SetSummaryCallback(m.ObserveGeminiSummary)
+
+	resetAt := getNow().Add(37 * time.Hour).UTC().Format(time.RFC3339)
+	// 1. Running weekly window with partial usage.
+	antigravityrelay.CaptureQuota(a.ID, antigravityrelay.MethodRetrieveUserQuotaSummary,
+		[]byte(`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.4,"resetTime":"`+resetAt+`"}]}]}`))
+	// 2. Mid-week global quota refill resets remainingFraction to 1.0 without moving resetTime.
+	advanceNow(time.Hour)
+	antigravityrelay.CaptureQuota(a.ID, antigravityrelay.MethodRetrieveUserQuotaSummary,
+		[]byte(`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":1,"resetTime":"`+resetAt+`"}]}]}`))
+	if _, busy := g.jobs.Load(a.ID + "/claude-sonnet-5-5-low"); busy {
+		t.Fatal("mid-week refill with unchanged resetTime started weekly harness")
+	}
+	select {
+	case got := <-calls:
+		t.Fatalf("unexpected starter during mid-week refill: %s", got)
+	default:
+	}
+
+	// 3. Real weekly boundary expires: resetTime clears to null while remainingFraction stays 1.0.
+	advanceNow(36*time.Hour + 5*time.Minute)
+	antigravityrelay.CaptureQuota(a.ID, antigravityrelay.MethodRetrieveUserQuotaSummary,
+		[]byte(`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":1}]}]}`))
+	select {
+	case got := <-calls:
+		if got != "weekly-agy-3p-refill/claude-sonnet-5-5-low" {
+			t.Fatalf("starter call = %q, want weekly-agy-3p-refill/claude-sonnet-5-5-low", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("3p-weekly starter did not run when running window expired at 0% used after mid-week refill")
+	}
+
+	// 4. Subsequent unstarted poll must not duplicate-trigger.
+	advanceNow(15 * time.Minute)
+	antigravityrelay.CaptureQuota(a.ID, antigravityrelay.MethodRetrieveUserQuotaSummary,
+		[]byte(`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":1}]}]}`))
+	if _, busy := g.jobs.Load(a.ID + "/claude-sonnet-5-5-low"); busy {
+		t.Fatal("duplicate starter launched on subsequent unstarted poll")
+	}
+	select {
+	case extra := <-calls:
+		t.Fatalf("unexpected duplicate starter: %s", extra)
+	default:
 	}
 }
 
