@@ -201,6 +201,48 @@ func (u *usageGuard) cancelPendingFiveHourStarter(key fiveHourStarterKey, reason
 	return true
 }
 
+func (u *usageGuard) recordFiveHourOrganicStart(key fiveHourStarterKey, at time.Time) {
+	if u == nil || at.IsZero() {
+		return
+	}
+	u.mu.Lock()
+	if u.fiveHourOrganicStart == nil {
+		u.fiveHourOrganicStart = make(map[fiveHourStarterKey]time.Time)
+	}
+	if prev := u.fiveHourOrganicStart[key]; prev.IsZero() || at.After(prev) {
+		u.fiveHourOrganicStart[key] = at
+	}
+	u.mu.Unlock()
+}
+
+// hasFreshOrganicFiveHourStart reports whether an organic inference turn
+// already succeeded for key recently enough to have started the current 5-hour
+// window before a newer quota poll has observed it.
+func (u *usageGuard) hasFreshOrganicFiveHourStart(key fiveHourStarterKey, snap budgetWindowSnapshot, anchor, now time.Time) bool {
+	if u == nil {
+		return false
+	}
+	u.mu.Lock()
+	organicAt := u.fiveHourOrganicStart[key]
+	u.mu.Unlock()
+	if organicAt.IsZero() {
+		return false
+	}
+	age := now.Sub(organicAt)
+	if age < 0 || age >= fiveHourWindowDuration {
+		return false
+	}
+	// If a quota snapshot observed strictly after the organic turn still reports
+	// no running 5-hour window, defer to the fresher upstream observation.
+	if !snap.ObservedAt.IsZero() && snap.ObservedAt.After(organicAt) {
+		return false
+	}
+	if !anchor.IsZero() && organicAt.Before(anchor) {
+		return false
+	}
+	return true
+}
+
 func fiveHourChannelForProviderModel(provider, model string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case antigravityRelayProvider:
@@ -262,6 +304,31 @@ func (m *Manager) observeAntigravitySummaryForScheduler(authID string, now time.
 	if cw := UnwrapClaudeWeeklyResetFirstSelector(m.Selector()); cw != nil {
 		cw.ObserveAntigravitySummary(authID, now)
 	}
+}
+
+// RecordOrganicFiveHourStart records that a real inference turn succeeded on
+// (authID, provider, model) and cancels any queued last-resort synthetic 5-hour
+// starter for that bucket so subsequent poll-lag ticks do not re-schedule it.
+func (m *Manager) RecordOrganicFiveHourStart(authID, provider, model string, at time.Time) bool {
+	if m == nil || strings.TrimSpace(authID) == "" || strings.TrimSpace(model) == "" {
+		return false
+	}
+	channel, ok := fiveHourChannelForProviderModel(provider, model)
+	if !ok {
+		return false
+	}
+	m.mu.RLock()
+	guard := m.usageGuard
+	m.mu.RUnlock()
+	if guard == nil {
+		return false
+	}
+	if at.IsZero() {
+		at = guard.now()
+	}
+	key := fiveHourStarterKey{authID: authID, channel: channel}
+	guard.recordFiveHourOrganicStart(key, at)
+	return guard.cancelPendingFiveHourStarter(key, "organic_traffic")
 }
 
 // CancelPendingFiveHourStarter cancels any queued last-resort synthetic 5-hour
@@ -396,6 +463,10 @@ func (m *Manager) evaluateFiveHourStarterForChannel(ctx context.Context, guard *
 			anchor = tracked
 		}
 	}
+	if guard.hasFreshOrganicFiveHourStart(key, snap, anchor, now) {
+		guard.cancelPendingFiveHourStarter(key, "organic_traffic")
+		return
+	}
 
 	fireAt := computeFiveHourStarterFireAt(anchor, now, guard.fiveHourRand())
 
@@ -416,7 +487,7 @@ func (m *Manager) evaluateFiveHourStarterForChannel(ctx context.Context, guard *
 	guard.fiveHourPending[key] = pending
 	guard.mu.Unlock()
 
-	claim, claimed := m.claimFiveHourStarter(ctx, guard, a, channel, anchor, fireAt, now)
+	claim, claimRec, claimed := m.claimFiveHourStarter(ctx, guard, a, channel, anchor, fireAt, now)
 	if !claimed {
 		guard.mu.Lock()
 		if guard.fiveHourPending[key] == pending {
@@ -457,7 +528,7 @@ func (m *Manager) evaluateFiveHourStarterForChannel(ctx context.Context, guard *
 			}
 			guard.mu.Unlock()
 			if !completed {
-				m.rollbackFiveHourClaim(guard, key, claim)
+				m.rollbackFiveHourClaim(guard, key, claim, claimRec)
 			}
 		}()
 
@@ -494,6 +565,10 @@ func (m *Manager) evaluateFiveHourStarterForChannel(ctx context.Context, guard *
 			entry.WithField("reason", "organic_or_not_needed").Info("five-hour starter: skipped")
 			return
 		}
+		if guard.hasFreshOrganicFiveHourStart(key, currentSnap, anchor, fireNow) {
+			entry.WithField("reason", "organic_traffic_recorded").Info("five-hour starter: skipped")
+			return
+		}
 		if cw := UnwrapClaudeWeeklyResetFirstSelector(m.Selector()); cw != nil {
 			if cw.ensureTracker().IsPendingStart(current.ID, currentSnap, fireNow) {
 				entry.WithField("reason", "organic_start_in_flight").Info("five-hour starter: skipped")
@@ -519,7 +594,7 @@ func (m *Manager) evaluateFiveHourStarterForChannel(ctx context.Context, guard *
 	}()
 }
 
-func (m *Manager) claimFiveHourStarter(ctx context.Context, guard *usageGuard, a *Auth, channel string, anchor, fireAt, now time.Time) (weeklyClaim, bool) {
+func (m *Manager) claimFiveHourStarter(ctx context.Context, guard *usageGuard, a *Auth, channel string, anchor, fireAt, now time.Time) (weeklyClaim, fiveHourClaimRecord, bool) {
 	anchorUnix := int64(0)
 	if !anchor.IsZero() {
 		anchorUnix = anchor.Unix()
@@ -545,25 +620,25 @@ func (m *Manager) claimFiveHourStarter(ctx context.Context, guard *usageGuard, a
 		kvKey := "five-hour-starter:" + kvstore.HashKeyPart(keyPart)
 		raw, found, err := client.KVGet(ctx, kvKey)
 		if err != nil {
-			return weeklyClaim{}, false
+			return weeklyClaim{}, fiveHourClaimRecord{}, false
 		}
 		if found {
 			var old fiveHourClaimRecord
 			if json.Unmarshal(raw, &old) == nil {
 				if !canClaimFiveHourRecord(old, anchorUnix, now) {
-					return weeklyClaim{}, false
+					return weeklyClaim{}, fiveHourClaimRecord{}, false
 				}
 			}
 		}
 		data, err := json.Marshal(rec)
 		if err != nil {
-			return weeklyClaim{}, false
+			return weeklyClaim{}, fiveHourClaimRecord{}, false
 		}
 		saved, err := client.KVCompareAndSwap(ctx, kvKey, raw, found, data, 0)
 		if err != nil || !saved {
-			return weeklyClaim{}, false
+			return weeklyClaim{}, fiveHourClaimRecord{}, false
 		}
-		return weeklyClaim{key: kvKey, prevRaw: raw, prevEx: found, savedRaw: data}, true
+		return weeklyClaim{key: kvKey, prevRaw: raw, prevEx: found, savedRaw: data}, rec, true
 	}
 
 	// Fallback in-memory dedupe when local KV store is disabled.
@@ -573,10 +648,10 @@ func (m *Manager) claimFiveHourStarter(ctx context.Context, guard *usageGuard, a
 		guard.fiveHourClaimed = make(map[fiveHourStarterKey]fiveHourClaimRecord)
 	}
 	if old, exists := guard.fiveHourClaimed[key]; exists && !canClaimFiveHourRecord(old, anchorUnix, now) {
-		return weeklyClaim{}, false
+		return weeklyClaim{}, fiveHourClaimRecord{}, false
 	}
 	guard.fiveHourClaimed[key] = rec
-	return weeklyClaim{}, true
+	return weeklyClaim{}, rec, true
 }
 
 func canClaimFiveHourRecord(old fiveHourClaimRecord, anchorUnix int64, now time.Time) bool {
@@ -589,14 +664,16 @@ func canClaimFiveHourRecord(old fiveHourClaimRecord, anchorUnix int64, now time.
 	return now.Sub(time.Unix(old.FiredAtUnix, 0)) >= fiveHourStarterMinRepeatGap
 }
 
-func (m *Manager) rollbackFiveHourClaim(guard *usageGuard, key fiveHourStarterKey, claim weeklyClaim) {
+func (m *Manager) rollbackFiveHourClaim(guard *usageGuard, key fiveHourStarterKey, claim weeklyClaim, expected fiveHourClaimRecord) {
 	if claim.key != "" {
 		rollbackWeeklyClaim(claim)
 		return
 	}
 	if guard != nil {
 		guard.mu.Lock()
-		delete(guard.fiveHourClaimed, key)
+		if cur, ok := guard.fiveHourClaimed[key]; ok && cur == expected {
+			delete(guard.fiveHourClaimed, key)
+		}
 		guard.mu.Unlock()
 	}
 }

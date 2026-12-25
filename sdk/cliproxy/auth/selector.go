@@ -55,12 +55,16 @@ type WeightedRoundRobinSelector struct {
 // UnwrapWeightedRoundRobinSelector extracts the underlying *WeightedRoundRobinSelector
 // from a bare selector or a SessionAffinitySelector wrapper.
 func UnwrapWeightedRoundRobinSelector(selector Selector) *WeightedRoundRobinSelector {
-	if weighted, ok := selector.(*WeightedRoundRobinSelector); ok {
-		return weighted
-	}
-	if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity != nil {
-		if weighted, okFallback := affinity.fallback.(*WeightedRoundRobinSelector); okFallback {
-			return weighted
+	switch typed := selector.(type) {
+	case *WeightedRoundRobinSelector:
+		return typed
+	case *SessionAffinitySelector:
+		if typed != nil {
+			return UnwrapWeightedRoundRobinSelector(typed.fallback)
+		}
+	case *ClaudeWeeklyResetFirstSelector:
+		if typed != nil {
+			return UnwrapWeightedRoundRobinSelector(typed.Fallback)
 		}
 	}
 	return nil
