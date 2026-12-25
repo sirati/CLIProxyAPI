@@ -450,8 +450,10 @@ in
         "cliproxyapi-container-proxy-${cfg.containerName}.socket"
         "container@${cfg.containerName}.service"
       ];
+      reloadIfChanged = true;
       serviceConfig = {
         ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --connections-max=4096 ${bridgeSocketHost}";
+        ExecReload = "${pkgs.util-linux}/bin/prlimit --pid $MAINPID --nofile=524288:524288";
         LimitNOFILE = 524288;
         PrivateTmp = true;
         PrivateNetwork = false;
@@ -604,8 +606,10 @@ in
               "cliproxyapi-bridge.socket"
               "cliproxyapi.service"
             ];
+            reloadIfChanged = true;
             serviceConfig = {
               ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --connections-max=4096 127.0.0.1:${toString cfg.hostPort}";
+              ExecReload = "${pkgs.util-linux}/bin/prlimit --pid $MAINPID --nofile=524288:524288";
               LimitNOFILE = 524288;
               Restart = "on-failure";
               RestartSec = 2;
