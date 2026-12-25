@@ -96,3 +96,28 @@ func TestClaudeWeeklyResetFirstRoutingSelectorSitsInsideAffinity(t *testing.T) {
 		t.Fatalf("fallback type = %T, want *auth.WeightedRoundRobinSelector", weekly.Fallback)
 	}
 }
+
+func TestNewRoutingSelectorWithExistingPreservesWeeklyTrackerAndWeightedSelector(t *testing.T) {
+	state := normalizedRoutingRuntimeState(&internalconfig.Config{
+		Routing: internalconfig.RoutingConfig{Strategy: "wrr", SessionAffinity: true, ClaudeWeeklyResetFirst: true},
+	})
+	first := newRoutingSelectorWithExisting(state, nil)
+	if affinity, ok := first.(*coreauth.SessionAffinitySelector); ok {
+		defer affinity.Stop()
+	}
+	firstWeighted := coreauth.UnwrapWeightedRoundRobinSelector(first)
+	if firstWeighted == nil {
+		t.Fatal("expected UnwrapWeightedRoundRobinSelector to unwrap through SessionAffinitySelector and ClaudeWeeklyResetFirstSelector")
+	}
+
+	second := newRoutingSelectorWithExisting(state, first)
+	if affinity, ok := second.(*coreauth.SessionAffinitySelector); ok {
+		defer affinity.Stop()
+	}
+	if gotWeighted := coreauth.UnwrapWeightedRoundRobinSelector(second); gotWeighted != firstWeighted {
+		t.Fatal("expected WeightedRoundRobinSelector instance to be preserved across config rebuild")
+	}
+	if coreauth.UnwrapClaudeWeeklyResetFirstSelector(second) == nil {
+		t.Fatal("expected ClaudeWeeklyResetFirstSelector in rebuilt selector")
+	}
+}

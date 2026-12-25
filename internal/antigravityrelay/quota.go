@@ -1373,22 +1373,116 @@ func WeeklyBucketIDForModel(model string) (weeklyID, fiveHourID string) {
 	}
 }
 
-// WeeklyBucketReset inspects authID's effective quota snapshot for model's
-// weekly bucket. It reports whether the bucket (or model/5h sibling) is
-// exhausted, and if not, whether a running weekly window with remaining quota
-// was observed along with its reset timestamp.
-func WeeklyBucketReset(authID, model string, now time.Time) (resetAt time.Time, exhausted bool, running bool) {
+// DualWindowQuota captures both the weekly (long) and 5-hour (short) quota
+// bucket state for one Antigravity model family ("gemini" or "3p").
+type DualWindowQuota struct {
+	WeeklyBucketID    string
+	FiveHourBucketID  string
+	ObservedAt        time.Time
+	Exhausted         bool
+	WeeklyRunning     bool
+	WeeklyResetAt     time.Time
+	WeeklyRemaining   float64
+	HasFiveHour       bool
+	FiveHourRunning   bool
+	FiveHourResetAt   time.Time
+	FiveHourRemaining float64
+	FiveHourExpiredAt time.Time
+}
+
+// BucketDualWindowQuota inspects authID's effective quota summary for the
+// explicit weekly and 5-hour bucket IDs (for example "gemini-weekly"/"gemini-5h"
+// or "3p-weekly"/"3p-5h") without requiring a concrete model name.
+func BucketDualWindowQuota(authID, weeklyID, fiveHourID string, now time.Time) DualWindowQuota {
+	authID = strings.TrimSpace(authID)
+	weeklyID = strings.TrimSpace(weeklyID)
+	fiveHourID = strings.TrimSpace(fiveHourID)
+	out := DualWindowQuota{
+		WeeklyBucketID:   weeklyID,
+		FiveHourBucketID: fiveHourID,
+	}
+	if authID == "" || weeklyID == "" {
+		return out
+	}
+	if now.IsZero() {
+		now = quotaNow().UTC()
+	}
+	snap := EffectiveQuota(authID, now)
+	return dualWindowQuotaFromSnapshot(snap, weeklyID, fiveHourID, now)
+}
+
+func dualWindowQuotaFromSnapshot(snap QuotaSnapshot, weeklyID, fiveHourID string, now time.Time) DualWindowQuota {
+	out := DualWindowQuota{
+		WeeklyBucketID:   weeklyID,
+		FiveHourBucketID: fiveHourID,
+	}
+	if queriedAt, ok := parseRFC3339Ptr(snap.Summary.QueriedAt); ok {
+		out.ObservedAt = queriedAt
+	}
+	for _, group := range snap.Summary.Groups {
+		for _, bucket := range group.Buckets {
+			id := strings.TrimSpace(bucket.BucketID)
+			if id != weeklyID && id != fiveHourID {
+				continue
+			}
+			if bucket.Disabled || bucket.RemainingFraction == nil {
+				continue
+			}
+			rem := min(max(*bucket.RemainingFraction, 0), 1)
+			rt, hasReset := parseRFC3339Ptr(bucket.ResetTime)
+			if rem <= 0 && hasReset && rt.After(now) {
+				out.Exhausted = true
+				return out
+			}
+			switch id {
+			case weeklyID:
+				if rem > 0 && hasReset && rt.After(now) {
+					out.WeeklyResetAt = rt
+					out.WeeklyRemaining = rem
+					out.WeeklyRunning = true
+				}
+			case fiveHourID:
+				out.HasFiveHour = true
+				if hasReset && rt.After(now) {
+					out.FiveHourRunning = true
+					out.FiveHourResetAt = rt
+					out.FiveHourRemaining = rem
+				} else {
+					out.FiveHourRunning = false
+					if hasReset {
+						out.FiveHourExpiredAt = rt
+						// An elapsed reset timestamp means the previous 5h window
+						// already ended and replenished.
+						out.FiveHourRemaining = 1
+					} else {
+						out.FiveHourRemaining = rem
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// ModelDualWindowQuota inspects authID's effective quota snapshot for model's
+// weekly and 5-hour buckets ("gemini-weekly"+"gemini-5h" or "3p-weekly"+"3p-5h").
+func ModelDualWindowQuota(authID, model string, now time.Time) DualWindowQuota {
 	authID = strings.TrimSpace(authID)
 	modelKey := strings.ToLower(strings.TrimSpace(model))
 	weeklyID, fiveHourID := WeeklyBucketIDForModel(modelKey)
+	out := DualWindowQuota{
+		WeeklyBucketID:   weeklyID,
+		FiveHourBucketID: fiveHourID,
+	}
 	if authID == "" || weeklyID == "" {
-		return time.Time{}, false, false
+		return out
 	}
 	if now.IsZero() {
 		now = quotaNow().UTC()
 	}
 	if _, exhausted := ModelQuotaExhaustedUntil(authID, modelKey, now); exhausted {
-		return time.Time{}, true, false
+		out.Exhausted = true
+		return out
 	}
 	snap := EffectiveQuota(authID, now)
 	siblings := EffortSiblingModels(modelKey)
@@ -1401,7 +1495,8 @@ func WeeklyBucketReset(authID, model string, now time.Time) (resetAt time.Time, 
 			matchedExact = true
 			if item.RemainingFraction != nil && *item.RemainingFraction <= 0 {
 				if rt, ok := parseRFC3339Ptr(item.ResetTime); ok && rt.After(now) {
-					return time.Time{}, true, false
+					out.Exhausted = true
+					return out
 				}
 			}
 			break
@@ -1414,35 +1509,27 @@ func WeeklyBucketReset(authID, model string, now time.Time) (resetAt time.Time, 
 				}
 				if item.RemainingFraction != nil && *item.RemainingFraction <= 0 {
 					if rt, ok := parseRFC3339Ptr(item.ResetTime); ok && rt.After(now) {
-						return time.Time{}, true, false
+						out.Exhausted = true
+						return out
 					}
 				}
 			}
 		}
 	}
-	var weeklyReset time.Time
-	var weeklyRunning bool
-	for _, group := range snap.Summary.Groups {
-		for _, bucket := range group.Buckets {
-			id := strings.TrimSpace(bucket.BucketID)
-			if id != weeklyID && id != fiveHourID {
-				continue
-			}
-			if bucket.Disabled || bucket.RemainingFraction == nil {
-				continue
-			}
-			rt, hasReset := parseRFC3339Ptr(bucket.ResetTime)
-			if *bucket.RemainingFraction <= 0 && hasReset && rt.After(now) {
-				return time.Time{}, true, false
-			}
-			if id == weeklyID && *bucket.RemainingFraction > 0 && hasReset && rt.After(now) {
-				weeklyReset = rt
-				weeklyRunning = true
-			}
-		}
+	return dualWindowQuotaFromSnapshot(snap, weeklyID, fiveHourID, now)
+}
+
+// WeeklyBucketReset inspects authID's effective quota snapshot for model's
+// weekly bucket. It reports whether the bucket (or model/5h sibling) is
+// exhausted, and if not, whether a running weekly window with remaining quota
+// was observed along with its reset timestamp.
+func WeeklyBucketReset(authID, model string, now time.Time) (resetAt time.Time, exhausted bool, running bool) {
+	dq := ModelDualWindowQuota(authID, model, now)
+	if dq.Exhausted {
+		return time.Time{}, true, false
 	}
-	if weeklyRunning {
-		return weeklyReset, false, true
+	if dq.WeeklyRunning {
+		return dq.WeeklyResetAt, false, true
 	}
 	return time.Time{}, false, false
 }

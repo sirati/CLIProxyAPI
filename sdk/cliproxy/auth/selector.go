@@ -55,12 +55,16 @@ type WeightedRoundRobinSelector struct {
 // UnwrapWeightedRoundRobinSelector extracts the underlying *WeightedRoundRobinSelector
 // from a bare selector or a SessionAffinitySelector wrapper.
 func UnwrapWeightedRoundRobinSelector(selector Selector) *WeightedRoundRobinSelector {
-	if weighted, ok := selector.(*WeightedRoundRobinSelector); ok {
-		return weighted
-	}
-	if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity != nil {
-		if weighted, okFallback := affinity.fallback.(*WeightedRoundRobinSelector); okFallback {
-			return weighted
+	switch typed := selector.(type) {
+	case *WeightedRoundRobinSelector:
+		return typed
+	case *SessionAffinitySelector:
+		if typed != nil {
+			return UnwrapWeightedRoundRobinSelector(typed.fallback)
+		}
+	case *ClaudeWeeklyResetFirstSelector:
+		if typed != nil {
+			return UnwrapWeightedRoundRobinSelector(typed.Fallback)
 		}
 	}
 	return nil
@@ -2212,7 +2216,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			!antigravityrelay.HasAnyGenerateBinding(primaryID, opts.Passthrough.Body) {
 			if cw, okCW := s.fallback.(*ClaudeWeeklyResetFirstSelector); okCW && cw != nil {
 				preferredCandidates := preferFreeTierAntigravityCandidates(fallbackAuths, model, now)
-				if preferred, hasPreferred := cw.preferredWeeklyAuth(preferredCandidates, model, now); hasPreferred && preferred != nil && preferred.ID != cachedAuthID {
+				if preferred, hasPreferred := cw.preferredWeeklyAuthForPreGen(preferredCandidates, cachedAuthID, model, now); hasPreferred && preferred != nil && preferred.ID != cachedAuthID {
 					if opts.Metadata != nil {
 						opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 					}

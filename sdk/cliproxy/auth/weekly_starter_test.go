@@ -348,14 +348,15 @@ func TestWeeklyStarterJitterBoundsAndPrecision(t *testing.T) {
 	seenLow := false
 	seenHigh := false
 	seenSubSecond := false
+	seenSubMillisecond := false
 	distinct := make(map[time.Duration]struct{})
 	for range 2000 {
 		d := weeklyStarterJitter()
 		if d < 0 || d > maxDelay {
 			t.Fatalf("weeklyStarterJitter() = %v, want within [0, %v]", d, maxDelay)
 		}
-		if d%time.Millisecond != 0 {
-			t.Fatalf("weeklyStarterJitter() = %v, want millisecond precision", d)
+		if d%starterJitterGranularity != 0 {
+			t.Fatalf("weeklyStarterJitter() = %v, want %v granularity", d, starterJitterGranularity)
 		}
 		if d < halfDelay {
 			seenLow = true
@@ -365,10 +366,13 @@ func TestWeeklyStarterJitterBoundsAndPrecision(t *testing.T) {
 		if d%time.Second != 0 {
 			seenSubSecond = true
 		}
+		if d%time.Millisecond != 0 {
+			seenSubMillisecond = true
+		}
 		distinct[d] = struct{}{}
 	}
-	if !seenLow || !seenHigh || !seenSubSecond || len(distinct) < 100 {
-		t.Fatalf("unexpected jitter distribution: low=%v high=%v subSecond=%v distinct=%d", seenLow, seenHigh, seenSubSecond, len(distinct))
+	if !seenLow || !seenHigh || !seenSubSecond || !seenSubMillisecond || len(distinct) < 100 {
+		t.Fatalf("unexpected jitter distribution: low=%v high=%v subSecond=%v subMs=%v distinct=%d", seenLow, seenHigh, seenSubSecond, seenSubMillisecond, len(distinct))
 	}
 }
 

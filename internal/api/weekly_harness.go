@@ -95,9 +95,14 @@ func (s *Server) runWeeklyHarness(ctx context.Context, a *auth.Auth, model strin
 }
 
 func weeklyCLI(ctx context.Context, cfg *config.Config, provider, model, base, key string, answered *atomic.Int32) error {
-	name := harness.Codex
-	if provider == "antigravity" {
+	var name string
+	switch provider {
+	case "codex":
+		name = harness.Codex
+	case "antigravity":
 		name = harness.Agy
+	default:
+		return fmt.Errorf("weekly starter: unsupported harness provider %q", provider)
 	}
 	bin, err := harness.Resolve(cfg, name)
 	if err != nil {

@@ -2,35 +2,113 @@ package auth
 
 import (
 	"context"
-	"sort"
+	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
-const claudeUnifiedSignalPrefix = "anthropic-ratelimit-unified-"
+const (
+	claudeUnifiedSignalPrefix = "anthropic-ratelimit-unified-"
 
-// ClaudeWeeklyResetFirstSelector sends a request to the Claude credential whose
-// weekly quota window resets soonest, so quota that would be lost at the reset
-// is spent first. It ranks only within the highest available priority tier.
+	// weeklyCohortMaxSpread caps co-prioritization to credentials whose weekly
+	// resets fall within 12 hours of the earliest-resetting eligible candidate.
+	// Credentials resetting >12h later only take traffic once the urgent cohort is
+	// exhausted or unavailable.
+	weeklyCohortMaxSpread = 12 * time.Hour
+
+	// Deadline urgency parameters (validated via Monte Carlo simulations):
+	//   uDeadline = ((minDw + 1) / (dw + 1))^1.5 * exp(-2 * delta / 12)
+	// Depends strictly on absolute proximity and deadline delta, never on
+	// remaining weekly fraction, preventing emptier-account oscillation.
+	weeklyDeadlineProxFloorHrs = 1.0
+	weeklyDeadlineProxExp      = 1.5
+	weeklyDeadlineDeltaDecay   = 2.0
+
+	// 5-hour pacing parameters:
+	//   no5hNeutralFactor sits just below the rho=1.05 pacing knee (0.55) so
+	//   equal-deadline 5h-limited peers drain their perishable 5h cycles first
+	//   and spill smoothly onto no-5h peers once projected to crash into 5h=0.
+	fiveHourNoLimitFactor         = 0.50
+	fiveHourUnstartedStartBonus   = 1.30
+	fiveHourFinishLeadHours       = 10.0 / 60.0 // aim to finish 5h ~10m before renewal
+	fiveHourTinyHeadroomThreshold = 0.08
+	fiveHourTinyHeadroomHorizon   = 0.35 // ~21m
+	fiveHourFinishingSoonHorizon  = 2.0
+	fiveHourFinishingSoonMaxBoost = 0.18
+	preGenKeepScoreRatio          = 0.75
+)
+
+// ClaudeWeeklyResetFirstSelector routes Claude, Codex, and Antigravity requests
+// using a unified dual-window (weekly + 5-hour) quota-aware scheduler.
 //
-// The weekly window is read from the last observed anthropic-ratelimit-unified-*
-// headers. A credential without a running window (no observation since start,
-// or its reset already passed) has no deadline, so it only takes requests
-// through Fallback once no credential with a running window is usable. The same
-// holds for every non-Claude credential. A credential whose last response
-// reported a rejected window is skipped until that window resets.
+// Within the highest available priority tier:
+//   - Only credentials whose weekly reset is within 12 hours of the earliest
+//     eligible weekly reset are co-prioritized; later credentials wait until
+//     the urgent cohort is exhausted or unavailable.
+//   - Inside the urgent cohort, deadline urgency combines both absolute
+//     proximity to renewal and deadline delta without deprioritizing an
+//     account merely because intentional draining made its weekly share smaller.
+//   - For credentials with a 5-hour window, observed 5-hour burn rate is
+//     compared against the sustainable drain rate to the 5-hour reset (clamped
+//     by the weekly reset), organically starting unstarted 5-hour windows,
+//     steering new sessions away from accounts projected to hit 5h=0 early, and
+//     aiming to finish active 5-hour windows just before renewal.
+//   - Mixed pools containing credentials without a 5-hour limit (for example
+//     trusted Anthropic accounts or weekly-only Codex accounts) are handled
+//     smoothly alongside 5-hour-limited credentials.
+//   - Antigravity gemini and 3p buckets are tracked and scheduled independently.
+//   - Credentials without a running weekly window defer to Fallback.
 type ClaudeWeeklyResetFirstSelector struct {
 	Fallback Selector
+
+	nowFunc   func() time.Time
+	trackerMu sync.Mutex
+	tracker   *quotaBurnTracker
 }
 
 // NewClaudeWeeklyResetFirstSelector wraps fallback, which picks whenever no
-// Claude credential has a running weekly window.
+// credential has a running weekly window.
 func NewClaudeWeeklyResetFirstSelector(fallback Selector) *ClaudeWeeklyResetFirstSelector {
-	return &ClaudeWeeklyResetFirstSelector{Fallback: fallback}
+	return &ClaudeWeeklyResetFirstSelector{
+		Fallback: fallback,
+		tracker:  newQuotaBurnTracker(),
+	}
+}
+
+// NewClaudeWeeklyResetFirstSelectorWithExisting wraps fallback while preserving
+// the thread-safe 5-hour burn-rate tracker from existing across config reloads.
+func NewClaudeWeeklyResetFirstSelectorWithExisting(fallback, existing Selector) *ClaudeWeeklyResetFirstSelector {
+	var tracker *quotaBurnTracker
+	if prev := UnwrapClaudeWeeklyResetFirstSelector(existing); prev != nil {
+		tracker = prev.ensureTracker()
+	}
+	if tracker == nil {
+		tracker = newQuotaBurnTracker()
+	}
+	return &ClaudeWeeklyResetFirstSelector{
+		Fallback: fallback,
+		tracker:  tracker,
+	}
+}
+
+// UnwrapClaudeWeeklyResetFirstSelector extracts the underlying
+// *ClaudeWeeklyResetFirstSelector from a bare selector or a
+// SessionAffinitySelector wrapper.
+func UnwrapClaudeWeeklyResetFirstSelector(selector Selector) *ClaudeWeeklyResetFirstSelector {
+	if cw, ok := selector.(*ClaudeWeeklyResetFirstSelector); ok {
+		return cw
+	}
+	if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity != nil {
+		if cw, okFallback := affinity.fallback.(*ClaudeWeeklyResetFirstSelector); okFallback {
+			return cw
+		}
+	}
+	return nil
 }
 
 func (s *ClaudeWeeklyResetFirstSelector) fallback() Selector {
@@ -40,23 +118,99 @@ func (s *ClaudeWeeklyResetFirstSelector) fallback() Selector {
 	return s.Fallback
 }
 
-// Pick returns the usable credential with the soonest weekly reset (for Claude
-// via Anthropic headers and for Antigravity via passive relay quota buckets),
-// or defers to Fallback when none has a running weekly window.
+func (s *ClaudeWeeklyResetFirstSelector) now() time.Time {
+	if s != nil && s.nowFunc != nil {
+		return s.nowFunc()
+	}
+	return time.Now()
+}
+
+func (s *ClaudeWeeklyResetFirstSelector) ensureTracker() *quotaBurnTracker {
+	if s == nil {
+		return nil
+	}
+	s.trackerMu.Lock()
+	defer s.trackerMu.Unlock()
+	if s.tracker == nil {
+		s.tracker = newQuotaBurnTracker()
+	}
+	return s.tracker
+}
+
+// ObserveAuthQuota feeds a fresh credential quota observation (from response
+// headers or usage polls) into the selector's 5-hour burn-rate tracker even
+// when sticky session affinity bypasses Pick.
+func (s *ClaudeWeeklyResetFirstSelector) ObserveAuthQuota(auth *Auth, model string, now time.Time) {
+	if s == nil || auth == nil {
+		return
+	}
+	if now.IsZero() {
+		now = s.now()
+	}
+	snap, _, ok := budgetWindowSnapshotForAuth(auth, model, now)
+	if !ok {
+		return
+	}
+	s.ensureTracker().Observe(auth.ID, snap, now)
+}
+
+// ObserveAntigravitySummary feeds both Antigravity buckets ("gemini" and "3p")
+// from the latest relay summary independently into the burn-rate tracker.
+func (s *ClaudeWeeklyResetFirstSelector) ObserveAntigravitySummary(authID string, now time.Time) {
+	if s == nil || strings.TrimSpace(authID) == "" {
+		return
+	}
+	if now.IsZero() {
+		now = s.now()
+	}
+	tracker := s.ensureTracker()
+	for _, spec := range []struct {
+		bucketKey string
+		weeklyID  string
+		fiveID    string
+	}{
+		{bucketKey: "gemini", weeklyID: "gemini-weekly", fiveID: "gemini-5h"},
+		{bucketKey: "3p", weeklyID: agy3PWeeklyChannel, fiveID: "3p-5h"},
+	} {
+		dq := antigravityrelay.BucketDualWindowQuota(authID, spec.weeklyID, spec.fiveID, now)
+		if !dq.WeeklyRunning && !dq.HasFiveHour && !dq.Exhausted {
+			continue
+		}
+		tracker.Observe(authID, budgetWindowSnapshot{
+			Provider:          antigravityRelayProvider,
+			BucketKey:         spec.bucketKey,
+			ObservedAt:        dq.ObservedAt,
+			Exhausted:         dq.Exhausted,
+			WeeklyRunning:     dq.WeeklyRunning,
+			WeeklyResetAt:     dq.WeeklyResetAt,
+			WeeklyRemaining:   dq.WeeklyRemaining,
+			HasFiveHour:       dq.HasFiveHour,
+			FiveHourRunning:   dq.FiveHourRunning,
+			FiveHourResetAt:   dq.FiveHourResetAt,
+			FiveHourRemaining: dq.FiveHourRemaining,
+			FiveHourExpiredAt: dq.FiveHourExpiredAt,
+		}, now)
+	}
+}
+
+// Pick returns the best usable credential under weekly + 5-hour paced
+// scheduling (for Claude, Codex, and Antigravity), or defers to Fallback when
+// none has a running weekly window.
 func (s *ClaudeWeeklyResetFirstSelector) Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
 	fallback := s.fallback()
 	candidates := auths
 	if selectorUsesWeights(fallback) {
 		candidates = positiveWeightAuths(auths)
 	}
-	now := time.Now()
+	now := s.now()
 	available, err := getSelectorAvailableAuths(ctx, candidates, provider, model, now)
 	if err != nil {
 		return nil, err
 	}
 
 	rankModel := strings.TrimSpace(model)
-	if opts.Passthrough != nil && rankModel == "" {
+	isControlPlaneStartup := opts.Passthrough != nil && rankModel == ""
+	if isControlPlaneStartup {
 		available = selectPassthroughControlPlaneAuths(ctx, available, opts, now)
 		rankModel = passthroughStartupModelHint(opts)
 	}
@@ -74,7 +228,7 @@ func (s *ClaudeWeeklyResetFirstSelector) Pick(ctx context.Context, provider, mod
 		available = preferFreeTierAntigravityCandidates(available, rankModel, now)
 	}
 
-	picked, open, resetAt := s.rankWeeklyCandidates(available, rankModel, now)
+	picked, open, resetAt := s.rankWeeklyCandidates(available, rankModel, now, !isControlPlaneStartup)
 	if picked != nil {
 		selectorLogEntry(ctx).Debugf("claude-weekly-reset-first: picked %s, weekly window resets %s", picked.ID, resetAt.Format(time.RFC3339))
 		return picked, nil
@@ -87,10 +241,19 @@ func (s *ClaudeWeeklyResetFirstSelector) Pick(ctx context.Context, provider, mod
 	return fallback.Pick(ctx, provider, model, opts, open)
 }
 
-// preferredWeeklyAuth returns the soonest-resetting usable credential when at
-// least one candidate has an observed running weekly window for model. It
-// returns (nil, false) when selection would fall back to round-robin.
+// preferredWeeklyAuth returns the preferred usable credential when at least one
+// candidate has an observed running weekly window for model. It returns
+// (nil, false) when selection would fall back to round-robin.
 func (s *ClaudeWeeklyResetFirstSelector) preferredWeeklyAuth(auths []*Auth, model string, now time.Time) (*Auth, bool) {
+	return s.preferredWeeklyAuthForPreGen(auths, "", model, now)
+}
+
+// preferredWeeklyAuthForPreGen evaluates pre-generation Turn-1 rebinding for a
+// session initially bound on a model-less control-plane call. When cachedAuthID
+// is already healthy inside the active 12-hour cohort with a competitive score
+// and is not projected to overheat its 5-hour window, it keeps cachedAuthID to
+// avoid needless cross-account rebinds.
+func (s *ClaudeWeeklyResetFirstSelector) preferredWeeklyAuthForPreGen(auths []*Auth, cachedAuthID, model string, now time.Time) (*Auth, bool) {
 	if s == nil || len(auths) == 0 || strings.TrimSpace(model) == "" {
 		return nil, false
 	}
@@ -98,68 +261,189 @@ func (s *ClaudeWeeklyResetFirstSelector) preferredWeeklyAuth(auths []*Auth, mode
 	if selectorUsesWeights(s.fallback()) {
 		candidates = positiveWeightAuths(auths)
 	}
-	picked, _, _ := s.rankWeeklyCandidates(candidates, model, now)
-	return picked, picked != nil
+	cohort, scores, _ := s.evaluateWeeklyCohort(candidates, model, now)
+	if len(cohort) == 0 {
+		return nil, false
+	}
+	bestIdx := bestScoredCandidateIndex(cohort, scores)
+	best := cohort[bestIdx]
+	bestScore := scores[bestIdx]
+
+	if cachedAuthID != "" && best.auth.ID != cachedAuthID {
+		for i, c := range cohort {
+			if c.auth.ID == cachedAuthID && scores[i] >= preGenKeepScoreRatio*bestScore {
+				s.ensureTracker().RecordPick(c.auth.ID, c.snap, now)
+				return c.auth, true
+			}
+		}
+	}
+	s.ensureTracker().RecordPick(best.auth.ID, best.snap, now)
+	return best.auth, true
 }
 
-func (s *ClaudeWeeklyResetFirstSelector) rankWeeklyCandidates(available []*Auth, model string, now time.Time) (picked *Auth, open []*Auth, resetAt time.Time) {
-	fable := isClaudeFableModel(model)
-	var ranked, reserved []*Auth
-	resets := make(map[string]time.Time, len(available))
+type scoredWeeklyCandidate struct {
+	auth *Auth
+	snap budgetWindowSnapshot
+}
+
+func (s *ClaudeWeeklyResetFirstSelector) evaluateWeeklyCohort(available []*Auth, model string, now time.Time) (cohort []scoredWeeklyCandidate, scores []float64, open []*Auth) {
+	tracker := s.ensureTracker()
+	var ranked, reserved []scoredWeeklyCandidate
 	for _, auth := range available {
 		if auth == nil {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(auth.Provider), antigravityRelayProvider) && strings.TrimSpace(model) != "" {
-			agReset, exhausted, running := antigravityrelay.WeeklyBucketReset(auth.ID, model, now)
-			if exhausted {
-				continue
-			}
-			if !running {
-				open = append(open, auth)
-				continue
-			}
-			resets[auth.ID] = agReset
-			ranked = append(ranked, auth)
-			continue
-		}
-		signals := claudeUnifiedSignals(auth)
-		if signals == nil {
+		snap, fableReserved, ok := budgetWindowSnapshotForAuth(auth, model, now)
+		if !ok {
 			open = append(open, auth)
 			continue
 		}
-		if claudeWindowsRejected(signals, model, now) {
+		tracker.Observe(auth.ID, snap, now)
+		if snap.Exhausted {
 			continue
 		}
-		claudeReset, running := claudeWindowReset(signals, "7d", now)
-		if !running {
+		if !snap.WeeklyRunning {
 			open = append(open, auth)
 			continue
 		}
-		resets[auth.ID] = claudeReset
-		if !fable && claudeWeeklyReservedForFable(signals, now) {
-			reserved = append(reserved, auth)
+		cand := scoredWeeklyCandidate{auth: auth, snap: snap}
+		if fableReserved {
+			reserved = append(reserved, cand)
 			continue
 		}
-		ranked = append(ranked, auth)
+		ranked = append(ranked, cand)
 	}
 
-	// Order: unreserved running windows by reset, then credentials without a
-	// running window (through Fallback), then Fable-reserved ones by reset.
+	// Order: unreserved running windows first, then credentials without a
+	// running window (through Fallback), then Fable-reserved ones.
 	if len(ranked) == 0 && len(open) == 0 {
 		ranked = reserved
 	}
-	if len(ranked) > 0 {
-		sort.Slice(ranked, func(i, j int) bool {
-			ri, rj := resets[ranked[i].ID], resets[ranked[j].ID]
-			if !ri.Equal(rj) {
-				return ri.Before(rj)
-			}
-			return ranked[i].ID < ranked[j].ID
-		})
-		return ranked[0], open, resets[ranked[0].ID]
+	if len(ranked) == 0 {
+		return nil, nil, open
 	}
-	return nil, open, time.Time{}
+
+	minReset := ranked[0].snap.WeeklyResetAt
+	for _, c := range ranked[1:] {
+		if c.snap.WeeklyResetAt.Before(minReset) {
+			minReset = c.snap.WeeklyResetAt
+		}
+	}
+
+	// Hard 12-hour co-prioritization cap.
+	cohort = make([]scoredWeeklyCandidate, 0, len(ranked))
+	for _, c := range ranked {
+		if c.snap.WeeklyResetAt.Sub(minReset) <= weeklyCohortMaxSpread {
+			cohort = append(cohort, c)
+		}
+	}
+	scores = make([]float64, len(cohort))
+	if len(cohort) == 1 {
+		scores[0] = 1
+		return cohort, scores, open
+	}
+	for i, c := range cohort {
+		scores[i] = scoreWeeklyCohortCandidate(tracker, c.auth.ID, c.snap, minReset, now)
+	}
+	return cohort, scores, open
+}
+
+func (s *ClaudeWeeklyResetFirstSelector) rankWeeklyCandidates(available []*Auth, model string, now time.Time, recordPick bool) (picked *Auth, open []*Auth, resetAt time.Time) {
+	cohort, scores, open := s.evaluateWeeklyCohort(available, model, now)
+	if len(cohort) == 0 {
+		return nil, open, time.Time{}
+	}
+	bestIdx := bestScoredCandidateIndex(cohort, scores)
+	winner := cohort[bestIdx]
+	if recordPick {
+		s.ensureTracker().RecordPick(winner.auth.ID, winner.snap, now)
+	}
+	return winner.auth, open, winner.snap.WeeklyResetAt
+}
+
+func bestScoredCandidateIndex(cohort []scoredWeeklyCandidate, scores []float64) int {
+	bestIdx := 0
+	for i := 1; i < len(cohort); i++ {
+		if scores[i] > scores[bestIdx] {
+			bestIdx = i
+			continue
+		}
+		if scores[i] == scores[bestIdx] {
+			ri, rBest := cohort[i].snap.WeeklyResetAt, cohort[bestIdx].snap.WeeklyResetAt
+			if ri.Before(rBest) || (ri.Equal(rBest) && cohort[i].auth.ID < cohort[bestIdx].auth.ID) {
+				bestIdx = i
+			}
+		}
+	}
+	return bestIdx
+}
+
+func scoreWeeklyCohortCandidate(tracker *quotaBurnTracker, authID string, snap budgetWindowSnapshot, minReset, now time.Time) float64 {
+	minDw := max(0.25, minReset.Sub(now).Hours())
+	dw := max(0.25, snap.WeeklyResetAt.Sub(now).Hours())
+	delta := max(0.0, snap.WeeklyResetAt.Sub(minReset).Hours())
+
+	// Anti-oscillation deadline urgency: combines absolute proximity and
+	// deadline delta relative to the earliest cohort reset without penalizing
+	// lower remaining weekly share.
+	uDeadline := math.Pow((minDw+weeklyDeadlineProxFloorHrs)/(dw+weeklyDeadlineProxFloorHrs), weeklyDeadlineProxExp) *
+		math.Exp(-weeklyDeadlineDeltaDecay*delta/weeklyCohortMaxSpread.Hours())
+
+	m5h := fiveHourNoLimitFactor
+	if snap.HasFiveHour {
+		burn := tracker.EstimateBurnRatePerHour(authID, snap, now)
+		unstarted := (!snap.FiveHourRunning || !snap.FiveHourResetAt.After(now)) && !tracker.IsPendingStart(authID, snap, now)
+		if unstarted {
+			dhEff := min(fiveHourWindowDuration.Hours(), dw)
+			rTarget := 1.0 / max(0.25, dhEff)
+			rho := burn / rTarget
+			m5h = fiveHourUnstartedStartBonus * fiveHourPacingFactor(rho)
+		} else {
+			dh := fiveHourWindowDuration.Hours()
+			hRem := 1.0
+			if snap.FiveHourRunning && snap.FiveHourResetAt.After(now) {
+				dh = max(0.1, snap.FiveHourResetAt.Sub(now).Hours())
+				hRem = clamp01(snap.FiveHourRemaining)
+			}
+			dhEff := min(dh, dw)
+			targetHorizon := max(0.25, dhEff-fiveHourFinishLeadHours)
+			rTarget := hRem / targetHorizon
+			rho := burn / max(0.01, rTarget)
+			m5h = fiveHourPacingFactor(rho)
+
+			// Protect brand-new sticky sessions from landing on an account with
+			// tiny 5h headroom while substantial time remains before 5h reset.
+			if hRem < fiveHourTinyHeadroomThreshold && dhEff > fiveHourTinyHeadroomHorizon {
+				m5h *= max(0.05, hRem/fiveHourTinyHeadroomThreshold)
+			}
+
+			// Gently prefer finishing an under-paced 5h window that resets soon
+			// so its usage approaches 0 right before 5h renewal.
+			if rho < 0.85 && hRem >= fiveHourTinyHeadroomThreshold && dhEff < fiveHourFinishingSoonHorizon {
+				m5h *= 1.0 + fiveHourFinishingSoonMaxBoost*(1.0-dhEff/fiveHourFinishingSoonHorizon)*(1.0-rho)
+			}
+		}
+	}
+	return uDeadline * m5h
+}
+
+// fiveHourPacingFactor smoothly maps rho = observedBurnRate / targetSustainableRate
+// into (0, 1]. Under-paced accounts stay on a flat high plateau to prevent
+// oscillation, while over-paced accounts (rho > 1, projected to hit 5h=0 early)
+// decay steeply so new sessions shift cleanly to cohort peers with headroom.
+func fiveHourPacingFactor(rho float64) float64 {
+	if math.IsNaN(rho) || rho <= 0 {
+		return 1.0
+	}
+	if rho <= 0.80 {
+		return 1.0 - 0.08*(rho/0.80)
+	}
+	if rho <= 1.05 {
+		t := (rho - 0.80) / 0.25
+		return 0.92 - 0.37*t*t
+	}
+	excess := rho - 1.05
+	return 0.55 / (1.0 + 6.0*excess + 14.0*excess*excess)
 }
 
 // claudeFableReserveMargin is how close (as a share of the weekly window) the
