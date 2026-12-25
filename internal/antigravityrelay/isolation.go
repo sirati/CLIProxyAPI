@@ -27,7 +27,6 @@ const (
 	enumToModelKVPrefix      = "cpa:ag-relay:enum2model:v1:"
 	idOwnerKVPrefix          = "cpa:ag-relay:idown:v1:"
 	idRemapKVPrefix          = "cpa:ag-relay:idmap:v1:"
-	forkSysConvIDKVPrefix    = "cpa:ag-relay:forksyscid:v1:"
 	sessionBindingKVPrefix   = "cpa:ag-relay:sessbind:v1:"
 	convBindingKVPrefix      = "cpa:ag-relay:convbind:v1:"
 	suspendedSessionKVPrefix = "cpa:ag-relay:suspended:v1:"
@@ -102,7 +101,6 @@ var (
 	enumToModel       = newBoundedStringLRU(relayIsolationCacheCapacity)
 	idOwners          = newBoundedStringLRU(relayIsolationCacheCapacity)
 	idRemaps          = newBoundedStringLRU(relayIsolationCacheCapacity)
-	forkSysConvIDs    = newBoundedStringLRU(relayIsolationCacheCapacity)
 	sessionBindings   = newBoundedStringLRU(relayIsolationCacheCapacity)
 	convBindings      = newBoundedStringLRU(relayIsolationCacheCapacity)
 	suspendedBindings = newBoundedStringLRU(relayIsolationCacheCapacity)
@@ -120,7 +118,6 @@ func ResetIsolationForTest() {
 	enumToModel = newBoundedStringLRU(relayIsolationCacheCapacity)
 	idOwners = newBoundedStringLRU(relayIsolationCacheCapacity)
 	idRemaps = newBoundedStringLRU(relayIsolationCacheCapacity)
-	forkSysConvIDs = newBoundedStringLRU(relayIsolationCacheCapacity)
 	sessionBindings = newBoundedStringLRU(relayIsolationCacheCapacity)
 	convBindings = newBoundedStringLRU(relayIsolationCacheCapacity)
 	suspendedBindings = newBoundedStringLRU(relayIsolationCacheCapacity)
@@ -500,75 +497,6 @@ func RemapUUIDForScope(scopeHash, kind, rawID string, avoid ...string) string {
 	}
 	isolationMu.Unlock()
 	ClaimIDOwner(kind, winner, scopeHash)
-	return winner
-}
-
-func forkSysConvIDCacheKey(scopeHash, cascadeID string) string {
-	return scopeHash + "\x00" + cascadeID
-}
-
-func forkSysConvIDKVKey(scopeHash, cascadeID string) string {
-	return forkSysConvIDKVPrefix + kvstore.HashKeyPart(scopeHash+":"+cascadeID)
-}
-
-// LookupForkSystemConvID returns the canonical system-instruction conversation
-// ID previously chosen for a same-account forked cascade on scopeHash, or "".
-func LookupForkSystemConvID(scopeHash, cascadeID string) string {
-	scopeHash = strings.TrimSpace(scopeHash)
-	cascadeID = strings.TrimSpace(cascadeID)
-	if scopeHash == "" || cascadeID == "" {
-		return ""
-	}
-	cacheKey := forkSysConvIDCacheKey(scopeHash, cascadeID)
-	isolationMu.Lock()
-	if target, ok := forkSysConvIDs.Get(cacheKey); ok {
-		isolationMu.Unlock()
-		return target
-	}
-	isolationMu.Unlock()
-	var persisted persistedStringValue
-	if _, found := kvstore.KVGetJSONBestEffort(context.Background(), forkSysConvIDKVKey(scopeHash, cascadeID), &persisted); found && strings.TrimSpace(persisted.Value) != "" {
-		target := strings.TrimSpace(persisted.Value)
-		isolationMu.Lock()
-		lruSet(forkSysConvIDs, cacheKey, target)
-		isolationMu.Unlock()
-		return target
-	}
-	return ""
-}
-
-// RecordForkSystemConvID persists the canonical system-instruction conversation
-// ID for (scopeHash, cascadeID) using first-writer-wins semantics so turns 1..N
-// and nested sub-forks on the same credential stay aligned with the root
-// ancestor's KV prompt prefix across proxy restarts.
-func RecordForkSystemConvID(scopeHash, cascadeID, targetConvID string) string {
-	scopeHash = strings.TrimSpace(scopeHash)
-	cascadeID = strings.TrimSpace(cascadeID)
-	targetConvID = strings.TrimSpace(targetConvID)
-	if scopeHash == "" || cascadeID == "" || targetConvID == "" {
-		return ""
-	}
-	if existing := LookupForkSystemConvID(scopeHash, cascadeID); existing != "" {
-		return existing
-	}
-	kvKey := forkSysConvIDKVKey(scopeHash, cascadeID)
-	ctx := context.Background()
-	encoded, errMarshal := json.Marshal(persistedStringValue{Value: targetConvID})
-	winner := targetConvID
-	if errMarshal == nil && !kvstore.KVSetNXBestEffort(ctx, kvKey, encoded, relayIsolationTTL) {
-		var persisted persistedStringValue
-		if _, found := kvstore.KVGetJSONBestEffort(ctx, kvKey, &persisted); found && strings.TrimSpace(persisted.Value) != "" {
-			winner = strings.TrimSpace(persisted.Value)
-		}
-	}
-	cacheKey := forkSysConvIDCacheKey(scopeHash, cascadeID)
-	isolationMu.Lock()
-	if existing, ok := forkSysConvIDs.Get(cacheKey); ok && existing != "" {
-		winner = existing
-	} else {
-		lruSet(forkSysConvIDs, cacheKey, winner)
-	}
-	isolationMu.Unlock()
 	return winner
 }
 

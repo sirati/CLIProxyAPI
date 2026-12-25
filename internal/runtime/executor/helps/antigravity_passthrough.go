@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -326,14 +325,12 @@ var antigravityRelayCreditFields = []string{
 //     last_execution_id, request_id, requestId, sessionId, and X-Aicode-*
 //     headers) and deterministically remaps foreign IDs to credential-scoped
 //     UUIDv4 / FNV-1a values;
-//   - preserves the prompt-cache KV prefix on verified same-account forks (and
-//     nested forks) by canonicalizing only the Conversation ID and Artifact
-//     Directory Path lines inside <user_information> to the root ancestor's ID;
 //   - scrubs foreign or unverified thoughtSignatures (Claude- and Gemini-aware)
 //     and refuses to forward if any unowned signature remains.
 //
-// When no field needs changing (ordinary same-account turns), the original body
-// bytes are returned unchanged without re-serialization.
+// When no field needs changing (ordinary same-account turns and verified
+// same-account forks), the original body bytes are returned unchanged without
+// re-serialization.
 func PrepareAntigravityRelayRequest(ctx context.Context, body []byte, params AntigravityRelayPrepareParams) ([]byte, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -882,154 +879,5 @@ func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params 
 		}
 	}
 
-	// On verified same-account forks, agy mutates only the Conversation ID and
-	// Artifact Directory Path lines inside <user_information> ahead of the
-	// entire inherited history, invalidating 100% of Step-1 prefix caching.
-	// Canonicalize just those two lines to the root ancestor's ID on this
-	// credential so Step 1..N and nested forks hit the warm KV prefix without
-	// altering request.sessionId, request.labels, or cross-account isolation.
-	if params.Generate && !params.CrossAccount && !idConflict && cascadeKey != "" && effCascade == cascadeKey {
-		targetSysConvID := antigravityrelay.LookupForkSystemConvID(scopeHash, cascadeKey)
-		if targetSysConvID == "" && sameAccountFork {
-			targetSysConvID = antigravityrelay.LookupForkSystemConvID(scopeHash, rawForkSource)
-			if targetSysConvID == "" {
-				targetSysConvID = rawForkSource
-			}
-		}
-		if targetSysConvID != "" && targetSysConvID != cascadeKey &&
-			antigravityrelay.OwnerForID("cascade", targetSysConvID) == scopeHash &&
-			checkSignaturesOwned() {
-			if rewriteRelayForkSystemInstructionDoc(doc, cascadeKey, targetSysConvID) {
-				antigravityrelay.RecordForkSystemConvID(scopeHash, cascadeKey, targetSysConvID)
-				mutated = true
-			}
-		}
-	}
-
 	return mutated
-}
-
-const (
-	antigravityUserInfoOpenTag  = "<user_information>"
-	antigravityUserInfoCloseTag = "</user_information>"
-)
-
-func rewriteRelayForkSystemInstructionDoc(doc *ojson.Doc, rawConvID, targetConvID string) bool {
-	if doc == nil || rawConvID == "" || targetConvID == "" || rawConvID == targetConvID {
-		return false
-	}
-	sysPaths := []string{"systemInstruction.parts", "system_instruction.parts"}
-	if doc.Get("request").IsObject() {
-		sysPaths = []string{"request.systemInstruction.parts", "request.system_instruction.parts"}
-	}
-	mutated := false
-	for _, partsPath := range sysPaths {
-		parts := doc.Get(partsPath)
-		if !parts.IsArray() {
-			continue
-		}
-		type partUpdate struct {
-			idx  int
-			text string
-		}
-		var updates []partUpdate
-		idx := 0
-		parts.ForEach(func(_, part ojson.Result) bool {
-			textRes := part.Get("text")
-			if textRes.Type == ojson.String {
-				if rewritten, changed := rewriteAntigravityUserInfoConvID(textRes.Str, rawConvID, targetConvID); changed {
-					updates = append(updates, partUpdate{idx: idx, text: rewritten})
-				}
-			}
-			idx++
-			return true
-		})
-		for _, upd := range updates {
-			if errSet := doc.Set(partsPath+"."+strconv.Itoa(upd.idx)+".text", upd.text); errSet == nil {
-				mutated = true
-			}
-		}
-	}
-	return mutated
-}
-
-func rewriteAntigravityUserInfoConvID(text, rawConvID, targetConvID string) (string, bool) {
-	if rawConvID == "" || targetConvID == "" || rawConvID == targetConvID {
-		return text, false
-	}
-	if !strings.Contains(text, rawConvID) {
-		return text, false
-	}
-
-	var out strings.Builder
-	cursor := 0
-	changed := false
-	for cursor < len(text) {
-		openRel := strings.Index(text[cursor:], antigravityUserInfoOpenTag)
-		if openRel < 0 {
-			break
-		}
-		blockStart := cursor + openRel + len(antigravityUserInfoOpenTag)
-		closeRel := strings.Index(text[blockStart:], antigravityUserInfoCloseTag)
-		if closeRel < 0 {
-			break
-		}
-		blockEnd := blockStart + closeRel
-		block := text[blockStart:blockEnd]
-		if strings.Contains(block, rawConvID) {
-			lines := strings.Split(block, "\n")
-			blockChanged := false
-			for i, line := range lines {
-				hasCR := strings.HasSuffix(line, "\r")
-				body := strings.TrimSuffix(line, "\r")
-				if rest, ok := strings.CutPrefix(body, "Conversation ID:"); ok {
-					if strings.TrimSpace(rest) == rawConvID {
-						if pos := strings.LastIndex(body, rawConvID); pos >= 0 {
-							body = body[:pos] + targetConvID + body[pos+len(rawConvID):]
-							if hasCR {
-								body += "\r"
-							}
-							lines[i] = body
-							blockChanged = true
-						}
-					}
-					continue
-				}
-				if rest, ok := strings.CutPrefix(body, "Artifact Directory Path:"); ok {
-					trimmed := strings.TrimSpace(rest)
-					if strings.HasSuffix(trimmed, "/"+rawConvID) || strings.HasSuffix(trimmed, "\\"+rawConvID) {
-						if pos := strings.LastIndex(body, rawConvID); pos >= 0 {
-							body = body[:pos] + targetConvID + body[pos+len(rawConvID):]
-							if hasCR {
-								body += "\r"
-							}
-							lines[i] = body
-							blockChanged = true
-						}
-					}
-				}
-			}
-			if blockChanged {
-				if !changed {
-					out.Grow(len(text))
-					out.WriteString(text[:blockStart])
-				} else {
-					out.WriteString(text[cursor:blockStart])
-				}
-				out.WriteString(strings.Join(lines, "\n"))
-				cursor = blockEnd
-				changed = true
-				continue
-			}
-		}
-		if changed {
-			out.WriteString(text[cursor : blockEnd+len(antigravityUserInfoCloseTag)])
-		}
-		cursor = blockEnd + len(antigravityUserInfoCloseTag)
-	}
-	if !changed {
-		return text, false
-	}
-	out.WriteString(text[cursor:])
-	return out.String(), true
 }

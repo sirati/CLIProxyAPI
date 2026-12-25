@@ -780,7 +780,7 @@ func TestAntigravityRelayRecoveryBackToOriginalAccount(t *testing.T) {
 	}
 }
 
-func TestAntigravityRelaySameAccountForkPreservesPrefixAndCrossAccountIsolates(t *testing.T) {
+func TestAntigravityRelaySameAccountForkPassthroughAndCrossAccountIsolates(t *testing.T) {
 	cache.ClearAntigravityCredentialSignatures()
 	antigravityrelay.ResetIsolationForTest()
 	t.Cleanup(func() {
@@ -857,51 +857,32 @@ func TestAntigravityRelaySameAccountForkPreservesPrefixAndCrossAccountIsolates(t
 		t.Fatalf("parent Turn 1 unexpectedly modified: token=%s", got.Token)
 	}
 
-	// 2. Fork B Step 1 on Account A via a new agy subprocess instance preferring a@example.com.
+	// 2. Fork B Step 1 on Account A via a new agy subprocess instance preferring a@example.com:
+	//    must pass byte-for-byte unmodified (no external scrambling, no systemInstruction mutation).
 	forkB1 := makeBody(convB, trajB, convA, execA1, sigA1)
 	if resp, body := rt.agy(t, relayRequest{path: "/agy/fork-inst/account/a@example.com/v1internal:streamGenerateContent?alt=sse", body: forkB1}); resp.StatusCode != http.StatusOK {
 		t.Fatalf("fork B Step 1 status = %d %s", resp.StatusCode, body)
 	}
 	calls = upstream.snapshot()
 	callB1 := calls[len(calls)-1]
-	if callB1.Token != "token-a" {
-		t.Fatalf("fork B Step 1 routed to %s, want token-a", callB1.Token)
-	}
-	if ojson.Get(callB1.Body, "request.labels.cascade_id").String() != convB ||
-		ojson.Get(callB1.Body, "request.labels.fork_source_cascade_id").String() != convA ||
-		ojson.Get(callB1.Body, "request.sessionId").String() != helps.HashAntigravitySessionID([]byte(convB)) {
-		t.Fatalf("fork B Step 1 IDs were unexpectedly altered: %s", callB1.Body)
-	}
-	sysB1 := ojson.Get(callB1.Body, "request.systemInstruction.parts.0.text").String()
-	if !strings.Contains(sysB1, "Conversation ID: "+convA) || !strings.Contains(sysB1, "/home/u/.gemini/brain/"+convA) {
-		t.Fatalf("fork B Step 1 systemInstruction not rewritten to convA: %s", sysB1)
-	}
-	if !strings.Contains(callB1.Body, sigA1) {
-		t.Fatalf("fork B Step 1 wrongly scrubbed same-account sigA1")
+	if callB1.Token != "token-a" || callB1.Body != forkB1 {
+		t.Fatalf("same-account fork B Step 1 unexpectedly modified: token=%s body=%s", callB1.Token, callB1.Body)
 	}
 
 	// 3. Nested Fork C of Fork B on Account A (another new subprocess instance):
-	//    must canonicalize systemInstruction all the way to root convA!
+	//    must also pass byte-for-byte unmodified.
 	forkC1 := makeBody(convC, trajC, convB, execB1, sigB1)
 	if resp, body := rt.agy(t, relayRequest{path: "/agy/nested-inst/account/a@example.com/v1internal:streamGenerateContent?alt=sse", body: forkC1}); resp.StatusCode != http.StatusOK {
 		t.Fatalf("nested fork C Step 1 status = %d %s", resp.StatusCode, body)
 	}
 	calls = upstream.snapshot()
 	callC1 := calls[len(calls)-1]
-	if callC1.Token != "token-a" {
-		t.Fatalf("nested fork C routed to %s, want token-a", callC1.Token)
-	}
-	sysC1 := ojson.Get(callC1.Body, "request.systemInstruction.parts.0.text").String()
-	if !strings.Contains(sysC1, "Conversation ID: "+convA) || !strings.Contains(sysC1, "/home/u/.gemini/brain/"+convA) {
-		t.Fatalf("nested fork C systemInstruction did not resolve to root convA: %s", sysC1)
-	}
-	if ojson.Get(callC1.Body, "request.labels.cascade_id").String() != convC ||
-		ojson.Get(callC1.Body, "request.labels.fork_source_cascade_id").String() != convB {
-		t.Fatalf("nested fork C labels altered: %s", callC1.Body)
+	if callC1.Token != "token-a" || callC1.Body != forkC1 {
+		t.Fatalf("same-account nested fork C unexpectedly modified: token=%s body=%s", callC1.Token, callC1.Body)
 	}
 
 	// 4. Cross-account Fork D of Parent A when Account A hits 429 and fails over to Account B:
-	//    must isolate fork_source_cascade_id & cascade_id, scrub sigA1, and NOT inject convA into systemInstruction.
+	//    must isolate fork_source_cascade_id & cascade_id, scrub sigA1, and leave systemInstruction untouched.
 	mu.Lock()
 	exhaustA = true
 	mu.Unlock()
