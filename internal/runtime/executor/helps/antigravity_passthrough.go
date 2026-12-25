@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -321,9 +322,13 @@ var antigravityRelayCreditFields = []string{
 //   - replaces or removes foreign personal Cloud Code project IDs and
 //     X-Goog-User-Project headers;
 //   - tracks ownership of conversation IDs (cascade_id, root_cascade_id,
-//     parent_cascade_id, trajectory_id, last_execution_id, request_id,
-//     requestId, sessionId, and X-Aicode-* headers) and deterministically
-//     remaps foreign IDs to credential-scoped UUIDv4 / FNV-1a values;
+//     parent_cascade_id, fork_source_cascade_id, trajectory_id,
+//     last_execution_id, request_id, requestId, sessionId, and X-Aicode-*
+//     headers) and deterministically remaps foreign IDs to credential-scoped
+//     UUIDv4 / FNV-1a values;
+//   - preserves the prompt-cache KV prefix on verified same-account forks (and
+//     nested forks) by canonicalizing only the Conversation ID and Artifact
+//     Directory Path lines inside <user_information> to the root ancestor's ID;
 //   - scrubs foreign or unverified thoughtSignatures (Claude- and Gemini-aware)
 //     and refuses to forward if any unowned signature remains.
 //
@@ -593,6 +598,7 @@ func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params 
 	rawCascade := docTrimmedString(doc, labelsPath+".cascade_id")
 	rawRoot := docTrimmedString(doc, labelsPath+".root_cascade_id")
 	rawParent := docTrimmedString(doc, labelsPath+".parent_cascade_id")
+	rawForkSource := docTrimmedString(doc, labelsPath+".fork_source_cascade_id")
 	rawTrajectory := docTrimmedString(doc, labelsPath+".trajectory_id")
 	rawLastExec := docTrimmedString(doc, labelsPath+".last_execution_id")
 	rawLabelReqID := docTrimmedString(doc, labelsPath+".request_id")
@@ -629,28 +635,52 @@ func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params 
 		trajectoryKey = hdrTrajectory
 	}
 
-	if cascadeKey == "" && rawRoot == "" && rawParent == "" && trajectoryKey == "" && rawLastExec == "" && rawSessionID == "" && reqIDCheckpointUID == "" {
+	if cascadeKey == "" && rawRoot == "" && rawParent == "" && rawForkSource == "" && trajectoryKey == "" && rawLastExec == "" && rawSessionID == "" && reqIDCheckpointUID == "" {
 		isolateRelayAICodeHeaders(params.Header, scopeHash, params.CrossAccount, "", "")
 		return false
 	}
+
+	signaturesOwnedChecked := false
+	signaturesOwned := false
+	checkSignaturesOwned := func() bool {
+		if !signaturesOwnedChecked {
+			signaturesOwned = AntigravityRequestSignaturesOwnedForModel(ctx, doc, scope, params.Model)
+			signaturesOwnedChecked = true
+		}
+		return signaturesOwned
+	}
+
+	// A session/fork created from a conversation already owned by this
+	// credential arrives on Step 1 with brand-new cascade/trajectory/session
+	// IDs alongside the parent's model history and thought signatures. Recognize
+	// it as a verified same-account fork instead of classifying its IDs as
+	// external, while still failing closed if any signature or label belongs to
+	// a different credential.
+	sameAccountFork := params.Generate &&
+		!params.CrossAccount &&
+		rawForkSource != "" &&
+		rawForkSource != cascadeKey &&
+		antigravityrelay.OwnerForID("cascade", rawForkSource) == scopeHash &&
+		checkSignaturesOwned()
 
 	// If a generate request arrives with pre-existing model history (for example
 	// a thread resumed after running directly against Google before cutover to
 	// the proxy) and none of its primary IDs have recorded provenance yet, mark
 	// them as external so no pooled account reuses another account's raw IDs.
-	if params.Generate {
+	if params.Generate && !sameAccountFork {
 		primaryOwned := antigravityrelay.OwnerForID("cascade", cascadeKey) != "" ||
 			antigravityrelay.OwnerForID("trajectory", trajectoryKey) != "" ||
 			antigravityrelay.OwnerForID("session_id", rawSessionID) != ""
 		if !primaryOwned {
 			hasPriorHistory := relayContentsHasModelTurn(doc.Get(contentsPath)) ||
 				rawLastExec != "" ||
-				!AntigravityRequestSignaturesOwned(ctx, doc, scope)
+				!checkSignaturesOwned()
 			if hasPriorHistory {
 				for _, pair := range [][2]string{
 					{"cascade", cascadeKey},
 					{"cascade", rawRoot},
 					{"cascade", rawParent},
+					{"cascade", rawForkSource},
 					{"trajectory", trajectoryKey},
 					{"exec", rawLastExec},
 					{"session_id", rawSessionID},
@@ -683,6 +713,7 @@ func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params 
 	checkOwner("cascade", cascadeKey, true)
 	checkOwner("cascade", rawRoot, false)
 	checkOwner("cascade", rawParent, false)
+	checkOwner("cascade", rawForkSource, false)
 	checkOwner("trajectory", trajectoryKey, true)
 	checkOwner("exec", rawLastExec, false)
 	checkOwner("session_id", rawSessionID, true)
@@ -728,6 +759,19 @@ func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params 
 			effParent = resolveUUID("cascade", rawParent, effCascade)
 		}
 	}
+	effForkSource := ""
+	if rawForkSource != "" {
+		switch rawForkSource {
+		case cascadeKey:
+			effForkSource = effCascade
+		case rawRoot:
+			effForkSource = effRoot
+		case rawParent:
+			effForkSource = effParent
+		default:
+			effForkSource = resolveUUID("cascade", rawForkSource, effCascade)
+		}
+	}
 	effTrajectory := resolveUUID("trajectory", trajectoryKey)
 	effLastExec := resolveUUID("exec", rawLastExec)
 	effCheckpointUID := resolveUUID("checkpoint", reqIDCheckpointUID)
@@ -744,6 +788,7 @@ func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params 
 	setIfChanged(labelsPath+".cascade_id", rawCascade, effCascade)
 	setIfChanged(labelsPath+".root_cascade_id", rawRoot, effRoot)
 	setIfChanged(labelsPath+".parent_cascade_id", rawParent, effParent)
+	setIfChanged(labelsPath+".fork_source_cascade_id", rawForkSource, effForkSource)
 	setIfChanged(labelsPath+".trajectory_id", rawTrajectory, effTrajectory)
 	setIfChanged(labelsPath+".last_execution_id", rawLastExec, effLastExec)
 	if rawLabelReqID != "" && trajectoryKey != "" && effTrajectory != "" && effTrajectory != trajectoryKey {
@@ -837,5 +882,154 @@ func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params 
 		}
 	}
 
+	// On verified same-account forks, agy mutates only the Conversation ID and
+	// Artifact Directory Path lines inside <user_information> ahead of the
+	// entire inherited history, invalidating 100% of Step-1 prefix caching.
+	// Canonicalize just those two lines to the root ancestor's ID on this
+	// credential so Step 1..N and nested forks hit the warm KV prefix without
+	// altering request.sessionId, request.labels, or cross-account isolation.
+	if params.Generate && !params.CrossAccount && !idConflict && cascadeKey != "" && effCascade == cascadeKey {
+		targetSysConvID := antigravityrelay.LookupForkSystemConvID(scopeHash, cascadeKey)
+		if targetSysConvID == "" && sameAccountFork {
+			targetSysConvID = antigravityrelay.LookupForkSystemConvID(scopeHash, rawForkSource)
+			if targetSysConvID == "" {
+				targetSysConvID = rawForkSource
+			}
+		}
+		if targetSysConvID != "" && targetSysConvID != cascadeKey &&
+			antigravityrelay.OwnerForID("cascade", targetSysConvID) == scopeHash &&
+			checkSignaturesOwned() {
+			if rewriteRelayForkSystemInstructionDoc(doc, cascadeKey, targetSysConvID) {
+				antigravityrelay.RecordForkSystemConvID(scopeHash, cascadeKey, targetSysConvID)
+				mutated = true
+			}
+		}
+	}
+
 	return mutated
+}
+
+const (
+	antigravityUserInfoOpenTag  = "<user_information>"
+	antigravityUserInfoCloseTag = "</user_information>"
+)
+
+func rewriteRelayForkSystemInstructionDoc(doc *ojson.Doc, rawConvID, targetConvID string) bool {
+	if doc == nil || rawConvID == "" || targetConvID == "" || rawConvID == targetConvID {
+		return false
+	}
+	sysPaths := []string{"systemInstruction.parts", "system_instruction.parts"}
+	if doc.Get("request").IsObject() {
+		sysPaths = []string{"request.systemInstruction.parts", "request.system_instruction.parts"}
+	}
+	mutated := false
+	for _, partsPath := range sysPaths {
+		parts := doc.Get(partsPath)
+		if !parts.IsArray() {
+			continue
+		}
+		type partUpdate struct {
+			idx  int
+			text string
+		}
+		var updates []partUpdate
+		idx := 0
+		parts.ForEach(func(_, part ojson.Result) bool {
+			textRes := part.Get("text")
+			if textRes.Type == ojson.String {
+				if rewritten, changed := rewriteAntigravityUserInfoConvID(textRes.Str, rawConvID, targetConvID); changed {
+					updates = append(updates, partUpdate{idx: idx, text: rewritten})
+				}
+			}
+			idx++
+			return true
+		})
+		for _, upd := range updates {
+			if errSet := doc.Set(partsPath+"."+strconv.Itoa(upd.idx)+".text", upd.text); errSet == nil {
+				mutated = true
+			}
+		}
+	}
+	return mutated
+}
+
+func rewriteAntigravityUserInfoConvID(text, rawConvID, targetConvID string) (string, bool) {
+	if rawConvID == "" || targetConvID == "" || rawConvID == targetConvID {
+		return text, false
+	}
+	if !strings.Contains(text, rawConvID) {
+		return text, false
+	}
+
+	var out strings.Builder
+	cursor := 0
+	changed := false
+	for cursor < len(text) {
+		openRel := strings.Index(text[cursor:], antigravityUserInfoOpenTag)
+		if openRel < 0 {
+			break
+		}
+		blockStart := cursor + openRel + len(antigravityUserInfoOpenTag)
+		closeRel := strings.Index(text[blockStart:], antigravityUserInfoCloseTag)
+		if closeRel < 0 {
+			break
+		}
+		blockEnd := blockStart + closeRel
+		block := text[blockStart:blockEnd]
+		if strings.Contains(block, rawConvID) {
+			lines := strings.Split(block, "\n")
+			blockChanged := false
+			for i, line := range lines {
+				hasCR := strings.HasSuffix(line, "\r")
+				body := strings.TrimSuffix(line, "\r")
+				if rest, ok := strings.CutPrefix(body, "Conversation ID:"); ok {
+					if strings.TrimSpace(rest) == rawConvID {
+						if pos := strings.LastIndex(body, rawConvID); pos >= 0 {
+							body = body[:pos] + targetConvID + body[pos+len(rawConvID):]
+							if hasCR {
+								body += "\r"
+							}
+							lines[i] = body
+							blockChanged = true
+						}
+					}
+					continue
+				}
+				if rest, ok := strings.CutPrefix(body, "Artifact Directory Path:"); ok {
+					trimmed := strings.TrimSpace(rest)
+					if strings.HasSuffix(trimmed, "/"+rawConvID) || strings.HasSuffix(trimmed, "\\"+rawConvID) {
+						if pos := strings.LastIndex(body, rawConvID); pos >= 0 {
+							body = body[:pos] + targetConvID + body[pos+len(rawConvID):]
+							if hasCR {
+								body += "\r"
+							}
+							lines[i] = body
+							blockChanged = true
+						}
+					}
+				}
+			}
+			if blockChanged {
+				if !changed {
+					out.Grow(len(text))
+					out.WriteString(text[:blockStart])
+				} else {
+					out.WriteString(text[cursor:blockStart])
+				}
+				out.WriteString(strings.Join(lines, "\n"))
+				cursor = blockEnd
+				changed = true
+				continue
+			}
+		}
+		if changed {
+			out.WriteString(text[cursor : blockEnd+len(antigravityUserInfoCloseTag)])
+		}
+		cursor = blockEnd + len(antigravityUserInfoCloseTag)
+	}
+	if !changed {
+		return text, false
+	}
+	out.WriteString(text[cursor:])
+	return out.String(), true
 }

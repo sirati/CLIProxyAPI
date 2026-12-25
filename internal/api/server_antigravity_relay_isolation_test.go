@@ -779,3 +779,151 @@ func TestAntigravityRelayRecoveryBackToOriginalAccount(t *testing.T) {
 		t.Fatalf("Account B's foreign sigB2 leaked back to Account A: %s", callA3.Body)
 	}
 }
+
+func TestAntigravityRelaySameAccountForkPreservesPrefixAndCrossAccountIsolates(t *testing.T) {
+	cache.ClearAntigravityCredentialSignatures()
+	antigravityrelay.ResetIsolationForTest()
+	t.Cleanup(func() {
+		cache.ClearAntigravityCredentialSignatures()
+		antigravityrelay.ResetIsolationForTest()
+	})
+
+	const (
+		convA  = "f1111111-1111-4111-8111-111111111111"
+		trajA  = "f1111111-1111-4111-8111-111111111112"
+		execA1 = "f1111111-1111-4111-8111-111111111113"
+		sigA1  = "sig-e2e-fork-A-turn1-opaque-payload-00000000000000000000000000001"
+
+		convB  = "f2222222-2222-4222-8222-222222222221"
+		trajB  = "f2222222-2222-4222-8222-222222222222"
+		execB1 = "f2222222-2222-4222-8222-222222222223"
+		sigB1  = "sig-e2e-fork-B-turn1-opaque-payload-00000000000000000000000000002"
+
+		convC = "f3333333-3333-4333-8333-333333333331"
+		trajC = "f3333333-3333-4333-8333-333333333332"
+
+		convD = "f4444444-4444-4444-8444-444444444441"
+		trajD = "f4444444-4444-4444-8444-444444444442"
+	)
+
+	var mu sync.Mutex
+	exhaustA := false
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		mu.Lock()
+		blockA := exhaustA
+		mu.Unlock()
+		if call.Token == "token-a" && blockA {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"code":429,"message":"Quota exhausted","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"3600s"}]}}`)
+			return
+		}
+		sig := sigA1
+		if ojson.Get(call.Body, "request.labels.cascade_id").String() == convB {
+			sig = sigB1
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\",\"thoughtSignature\":\""+sig+"\"}]},\"finishReason\":\"STOP\"}]}}\n\n")
+	})
+
+	credA := withPriority(relayCredential("ag-a", "a@example.com", "token-a"), "10")
+	credB := withPriority(relayCredential("ag-b", "b@example.com", "token-b"), "1")
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{credentials: []*auth.Auth{credA, credB}})
+
+	makeBody := func(cid, traj, forkSource, lastExec, sig string) string {
+		sid := helps.HashAntigravitySessionID([]byte(cid))
+		sys := `<identity>sys</identity>\n<user_information>\nConversation ID: ` + cid + `\nArtifact Directory Path: /home/u/.gemini/brain/` + cid + `\n</user_information>`
+		labels := `"cascade_id":"` + cid + `","root_cascade_id":"` + cid + `","trajectory_id":"` + traj + `","request_id":"` + traj + `-1"`
+		if forkSource != "" {
+			labels += `,"fork_source_cascade_id":"` + forkSource + `","fork_boundary_step_index":"3"`
+		}
+		if lastExec != "" {
+			labels += `,"last_execution_id":"` + lastExec + `"`
+		}
+		contents := `[{"role":"user","parts":[{"text":"hi"}]}]`
+		if sig != "" {
+			contents = `[{"role":"user","parts":[{"text":"hi"}]},{"role":"model","parts":[{"text":"ok","thoughtSignature":"` + sig + `"}]},{"role":"user","parts":[{"text":"continue"}]}]`
+		}
+		return `{"requestId":"agent/` + cid + `/1000/` + traj + `/1","model":"` + relayModel + `","userAgent":"antigravity","request":{"systemInstruction":{"parts":[{"text":"` + sys + `"}]},"contents":` + contents + `,"sessionId":"` + sid + `","labels":{` + labels + `}}}`
+	}
+
+	// 1. Parent A Turn 1 on Account A (instance "parent-inst").
+	parentBody := makeBody(convA, trajA, "", "", "")
+	if resp, body := rt.agy(t, relayRequest{path: "/agy/parent-inst/v1internal:streamGenerateContent?alt=sse", body: parentBody}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("parent Turn 1 status = %d %s", resp.StatusCode, body)
+	}
+	calls := upstream.snapshot()
+	if got := calls[len(calls)-1]; got.Token != "token-a" || got.Body != parentBody {
+		t.Fatalf("parent Turn 1 unexpectedly modified: token=%s", got.Token)
+	}
+
+	// 2. Fork B Step 1 on Account A via a new agy subprocess instance preferring a@example.com.
+	forkB1 := makeBody(convB, trajB, convA, execA1, sigA1)
+	if resp, body := rt.agy(t, relayRequest{path: "/agy/fork-inst/account/a@example.com/v1internal:streamGenerateContent?alt=sse", body: forkB1}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("fork B Step 1 status = %d %s", resp.StatusCode, body)
+	}
+	calls = upstream.snapshot()
+	callB1 := calls[len(calls)-1]
+	if callB1.Token != "token-a" {
+		t.Fatalf("fork B Step 1 routed to %s, want token-a", callB1.Token)
+	}
+	if ojson.Get(callB1.Body, "request.labels.cascade_id").String() != convB ||
+		ojson.Get(callB1.Body, "request.labels.fork_source_cascade_id").String() != convA ||
+		ojson.Get(callB1.Body, "request.sessionId").String() != helps.HashAntigravitySessionID([]byte(convB)) {
+		t.Fatalf("fork B Step 1 IDs were unexpectedly altered: %s", callB1.Body)
+	}
+	sysB1 := ojson.Get(callB1.Body, "request.systemInstruction.parts.0.text").String()
+	if !strings.Contains(sysB1, "Conversation ID: "+convA) || !strings.Contains(sysB1, "/home/u/.gemini/brain/"+convA) {
+		t.Fatalf("fork B Step 1 systemInstruction not rewritten to convA: %s", sysB1)
+	}
+	if !strings.Contains(callB1.Body, sigA1) {
+		t.Fatalf("fork B Step 1 wrongly scrubbed same-account sigA1")
+	}
+
+	// 3. Nested Fork C of Fork B on Account A (another new subprocess instance):
+	//    must canonicalize systemInstruction all the way to root convA!
+	forkC1 := makeBody(convC, trajC, convB, execB1, sigB1)
+	if resp, body := rt.agy(t, relayRequest{path: "/agy/nested-inst/account/a@example.com/v1internal:streamGenerateContent?alt=sse", body: forkC1}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("nested fork C Step 1 status = %d %s", resp.StatusCode, body)
+	}
+	calls = upstream.snapshot()
+	callC1 := calls[len(calls)-1]
+	if callC1.Token != "token-a" {
+		t.Fatalf("nested fork C routed to %s, want token-a", callC1.Token)
+	}
+	sysC1 := ojson.Get(callC1.Body, "request.systemInstruction.parts.0.text").String()
+	if !strings.Contains(sysC1, "Conversation ID: "+convA) || !strings.Contains(sysC1, "/home/u/.gemini/brain/"+convA) {
+		t.Fatalf("nested fork C systemInstruction did not resolve to root convA: %s", sysC1)
+	}
+	if ojson.Get(callC1.Body, "request.labels.cascade_id").String() != convC ||
+		ojson.Get(callC1.Body, "request.labels.fork_source_cascade_id").String() != convB {
+		t.Fatalf("nested fork C labels altered: %s", callC1.Body)
+	}
+
+	// 4. Cross-account Fork D of Parent A when Account A hits 429 and fails over to Account B:
+	//    must isolate fork_source_cascade_id & cascade_id, scrub sigA1, and NOT inject convA into systemInstruction.
+	mu.Lock()
+	exhaustA = true
+	mu.Unlock()
+	forkD1 := makeBody(convD, trajD, convA, execA1, sigA1)
+	if resp, body := rt.agy(t, relayRequest{path: "/agy/xacct-fork/account/a@example.com/v1internal:streamGenerateContent?alt=sse", body: forkD1}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("cross-account fork D status = %d %s", resp.StatusCode, body)
+	}
+	calls = upstream.snapshot()
+	callD1 := calls[len(calls)-1]
+	if callD1.Token != "token-b" {
+		t.Fatalf("cross-account fork D routed to %s, want token-b", callD1.Token)
+	}
+	if ojson.Get(callD1.Body, "request.labels.cascade_id").String() == convD {
+		t.Fatalf("cross-account fork D did not remap cascade_id: %s", callD1.Body)
+	}
+	if ojson.Get(callD1.Body, "request.labels.fork_source_cascade_id").String() == convA {
+		t.Fatalf("cross-account fork D leaked Account A's fork_source_cascade_id: %s", callD1.Body)
+	}
+	if strings.Contains(callD1.Body, sigA1) {
+		t.Fatalf("cross-account fork D leaked Account A's sigA1: %s", callD1.Body)
+	}
+	if strings.Contains(ojson.Get(callD1.Body, "request.systemInstruction.parts.0.text").String(), convA) {
+		t.Fatalf("cross-account fork D leaked Account A's convA into systemInstruction: %s", callD1.Body)
+	}
+}
