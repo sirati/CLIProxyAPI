@@ -353,6 +353,7 @@ in
       ];
       serviceConfig = {
         ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --connections-max=4096 ${bridgeSocketHost}";
+        LimitNOFILE = 524288;
         PrivateTmp = true;
         PrivateNetwork = false;
       };
@@ -463,6 +464,7 @@ in
               ExecStartPre = "${initScript}";
               ExecStart = "${lib.getExe cfg.package} ${cliArgs}";
               WorkingDirectory = "/var/lib/cliproxyapi";
+              LimitNOFILE = 524288;
               Restart = "on-failure";
               RestartSec = 5;
             }
@@ -505,6 +507,7 @@ in
             ];
             serviceConfig = {
               ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --connections-max=4096 127.0.0.1:${toString cfg.hostPort}";
+              LimitNOFILE = 524288;
               Restart = "on-failure";
               RestartSec = 2;
             };
