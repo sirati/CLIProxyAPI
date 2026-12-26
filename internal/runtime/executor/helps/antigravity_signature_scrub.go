@@ -157,6 +157,10 @@ func collectAntigravityPartThoughtSignaturesDepth(part ojson.Result, depth int, 
 // RecordAntigravityResponseThoughtSignaturesForScope records every non-sentinel
 // thought signature found in an upstream Antigravity response payload under scope.
 func RecordAntigravityResponseThoughtSignaturesForScope(ctx context.Context, scope string, payload []byte) {
+	recordAntigravityResponseThoughtSignaturesForScopeSeen(ctx, scope, payload, nil)
+}
+
+func recordAntigravityResponseThoughtSignaturesForScopeSeen(ctx context.Context, scope string, payload []byte, seen map[string]struct{}) {
 	scope = strings.TrimSpace(scope)
 	if scope == "" || len(payload) == 0 {
 		return
@@ -180,6 +184,12 @@ func RecordAntigravityResponseThoughtSignaturesForScope(ctx context.Context, sco
 					contentVal.ForEach(func(_, part ojson.Result) bool {
 						sigs, _, _ := collectAntigravityPartThoughtSignatures(part)
 						for _, sig := range sigs {
+							if seen != nil {
+								if _, dup := seen[sig]; dup {
+									continue
+								}
+								seen[sig] = struct{}{}
+							}
 							cache.RecordAntigravityCredentialSignatureContext(ctx, scope, sig)
 						}
 						return true

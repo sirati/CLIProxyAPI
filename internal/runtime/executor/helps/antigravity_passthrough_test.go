@@ -7,7 +7,9 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/andybalholm/brotli"
@@ -562,5 +564,111 @@ func TestPrepareAntigravityRelayRequestClaudeSplitThinkingIsolation(t *testing.T
 	}
 	if got := ojson.GetBytesNoCopy(outUnsigned, "request.contents.1.parts.0.text").String(); got != "prior answer" {
 		t.Fatalf("surviving model answer = %q, want prior answer; body=%s", got, string(outUnsigned))
+	}
+}
+
+type countingSigKVClient struct {
+	kvstore.KVClient
+	getCalls atomic.Int32
+	setCalls atomic.Int32
+	casCalls atomic.Int32
+}
+
+func (c *countingSigKVClient) KVGet(ctx context.Context, key string) ([]byte, bool, error) {
+	if strings.HasPrefix(key, "cpa:ag:sigown:v1:") {
+		c.getCalls.Add(1)
+	}
+	return c.KVClient.KVGet(ctx, key)
+}
+
+func (c *countingSigKVClient) KVSet(ctx context.Context, key string, value []byte, opts kvstore.KVSetOptions) (bool, error) {
+	if strings.HasPrefix(key, "cpa:ag:sigown:v1:") {
+		c.setCalls.Add(1)
+	}
+	return c.KVClient.KVSet(ctx, key, value, opts)
+}
+
+func (c *countingSigKVClient) KVCompareAndSwap(ctx context.Context, key string, expected []byte, expectedExists bool, value []byte, ttl time.Duration) (bool, error) {
+	if strings.HasPrefix(key, "cpa:ag:sigown:v1:") {
+		c.casCalls.Add(1)
+	}
+	return c.KVClient.KVCompareAndSwap(ctx, key, expected, expectedExists, value, ttl)
+}
+
+func TestPrepareAntigravityRelayRequest_SingleSignaturePassOnSameAccountAndResponseDedup(t *testing.T) {
+	baseStore, errOpen := kvstore.OpenBoltStore(
+		filepath.Join(t.TempDir(), "sig-single-pass.db"),
+		kvstore.WithSweepInterval(0),
+		kvstore.WithTTLRefreshThreshold(0.5),
+	)
+	if errOpen != nil {
+		t.Fatal(errOpen)
+	}
+	t.Cleanup(func() { _ = baseStore.Close() })
+
+	counting := &countingSigKVClient{KVClient: baseStore}
+	prevHome := kvstore.RegisterHomeProvider(func() (kvstore.KVClient, bool, error) {
+		return counting, true, nil
+	})
+	t.Cleanup(func() { kvstore.RegisterHomeProvider(prevHome) })
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+	antigravityrelay.ResetIsolationForTest()
+	t.Cleanup(antigravityrelay.ResetIsolationForTest)
+
+	ctx := context.Background()
+	const scope = "antigravity:single-pass-owner"
+	sig1 := signaturetest.AntigravityCAQSWithChannel(701)
+	sig2 := signaturetest.AntigravityCAQSWithChannel(702)
+
+	// Duplicate signatures across SSE chunks in one response must only be recorded once each.
+	sseResp := strings.Join([]string{
+		`data: {"response":{"candidates":[{"content":{"parts":[{"thoughtSignature":"` + sig1 + `"}]}}]}}`,
+		`data: {"response":{"candidates":[{"content":{"parts":[{"thoughtSignature":"` + sig1 + `"},{"thoughtSignature":"` + sig2 + `"}]}}]}}`,
+		`data: {"response":{"candidates":[{"content":{"parts":[{"thoughtSignature":"` + sig2 + `"}]}}]}}`,
+	}, "\n\n")
+	RecordRelayResponseThoughtSignatures(ctx, scope, []byte(sseResp), true)
+	if got := counting.setCalls.Load(); got != 2 {
+		t.Fatalf("RecordRelayResponseThoughtSignatures duplicate SSE KVSet calls = %d, want 2", got)
+	}
+
+	const convID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+	const trajID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+	sid := HashAntigravitySessionID([]byte(convID))
+	antigravityrelay.ClaimIDOwner("cascade", convID, kvstore.HashKeyPart(scope))
+	antigravityrelay.ClaimIDOwner("trajectory", trajID, kvstore.HashKeyPart(scope))
+	antigravityrelay.ClaimIDOwner("session_id", sid, kvstore.HashKeyPart(scope))
+
+	body := []byte(`{"requestId":"agent/` + convID + `/1000/` + trajID + `/2","model":"gemini-4-neon-xhigh","request":{"contents":[` +
+		`{"role":"user","parts":[{"text":"hi"}]},` +
+		`{"role":"model","parts":[{"thought":true,"text":"t1","thoughtSignature":"` + sig1 + `"},{"text":"a1"}]},` +
+		`{"role":"user","parts":[{"text":"next"}]},` +
+		`{"role":"model","parts":[{"thought":true,"text":"t2","thoughtSignature":"` + sig2 + `"},{"text":"a2"}]},` +
+		`{"role":"user","parts":[{"text":"go"}]}` +
+		`],"sessionId":"` + sid + `","labels":{"cascade_id":"` + convID + `","root_cascade_id":"` + convID + `","trajectory_id":"` + trajID + `","request_id":"` + trajID + `-2"}}}`)
+
+	counting.getCalls.Store(0)
+	counting.casCalls.Store(0)
+	out, mutated, errPrep := PrepareAntigravityRelayRequest(ctx, body, AntigravityRelayPrepareParams{
+		API:          antigravityrelay.APICloudCode,
+		Call:         "streamGenerateContent",
+		AuthID:       "ag-single",
+		Scope:        scope,
+		Model:        "gemini-4-neon-xhigh",
+		CrossAccount: false,
+		Generate:     true,
+	})
+	if errPrep != nil {
+		t.Fatalf("PrepareAntigravityRelayRequest error = %v", errPrep)
+	}
+	if mutated || string(out) != string(body) {
+		t.Fatalf("expected unmutated same-account payload, mutated=%v", mutated)
+	}
+	// Each unique signature must be verified exactly once (not twice).
+	if got := counting.getCalls.Load(); got != 2 {
+		t.Fatalf("signature KVGet calls on unmutated same-account turn = %d, want 2 (1 per unique sig)", got)
+	}
+	if got := counting.casCalls.Load(); got != 2 {
+		t.Fatalf("signature KVCompareAndSwap calls = %d, want 2 (1 per unique sig)", got)
 	}
 }
