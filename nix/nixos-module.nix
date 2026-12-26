@@ -1,9 +1,10 @@
 # NixOS system module: runs CLIProxyAPI inside an isolated systemd-nspawn
-# container together with its own dedicated Tailscale instance.
+# container together with its own dedicated Tailscale instance, built on top of
+# `extra-tailscale.nixosModules.primitive` (`services.tailscaleContainers`).
 #
 # Network & security boundary:
-# - The host never receives the `cliproxyapi` binary on PATH; only `cliproxyman`
-#   (with Bash autocompletion) is installed on the host.
+# - The host never receives the `cliproxyapi` binary (or `extra-tailscale` CLI)
+#   on PATH; only `cliproxyman` (with Bash autocompletion) is installed.
 # - The container runs in a private network namespace with its own `tailscaled`
 #   and `tailscale0` device that only CLIProxyAPI can use.
 # - Agent APIs and the management UI listen strictly on container `127.0.0.1`
@@ -14,7 +15,10 @@
 #   and any explicitly configured `extraPeerInterfaces`.
 # - By default (`allowedUsers = []`, `allowedGroups = []`), only root (`sudo`)
 #   can run `cliproxyman` privileged operations or read secrets.
-{ self }:
+{
+  self,
+  extra-tailscale,
+}:
 {
   config,
   lib,
@@ -24,54 +28,8 @@
 let
   cfg = config.services.cliproxyapi-container;
   bridgeHostDir = "/run/cliproxyapi-container-${cfg.containerName}";
-  bridgeSocketHost = "${bridgeHostDir}/api.sock";
   bridgeContainerDir = "/run/cliproxyapi-bridge";
-  bridgeSocketContainer = "${bridgeContainerDir}/api.sock";
   handoffSocket = "/run/cliproxyapi/handoff.sock";
-  logMirrorCursorFile = "${cfg.stateDir}/.journal-export-cursor";
-  logDirACLs = lib.concatStringsSep "," (
-    (map (u: "u:${u}:r-x,d:u:${u}:r-X") cfg.allowedUsers)
-    ++ (map (g: "g:${g}:r-x,d:g:${g}:r-X") cfg.allowedGroups)
-  );
-  logFileACLs = lib.concatStringsSep "," (
-    (map (u: "u:${u}:r-X") cfg.allowedUsers) ++ (map (g: "g:${g}:r-X") cfg.allowedGroups)
-  );
-  logMirrorGetter = pkgs.writeShellApplication {
-    name = "cliproxyapi-log-mirror-getter-${cfg.containerName}";
-    runtimeInputs = [
-      pkgs.coreutils
-      pkgs.systemd
-    ];
-    text = ''
-      set -euo pipefail
-      container=${lib.escapeShellArg cfg.containerName}
-      cursor_file=${lib.escapeShellArg logMirrorCursorFile}
-
-      # Wait briefly if systemd-machined or the container journal is still initializing.
-      for _ in $(seq 1 30); do
-        if journalctl -M "$container" -n 0 >/dev/null 2>&1; then
-          break
-        fi
-        sleep 1
-      done
-
-      args=(-M "$container" -f -o export --cursor-file="$cursor_file")
-      if [ ! -s "$cursor_file" ]; then
-        args+=(--since=${lib.escapeShellArg cfg.logMirror.initialLookback})
-      fi
-      exec journalctl "''${args[@]}"
-    '';
-  };
-  logMirrorService = pkgs.writeShellScript "cliproxyapi-log-mirror-${cfg.containerName}" ''
-    exec ${pkgs.systemd}/lib/systemd/systemd-journal-remote \
-      --split-mode=none \
-      --compress=yes \
-      --max-use=${lib.escapeShellArg cfg.logMirror.maxUse} \
-      --max-file-size=${lib.escapeShellArg cfg.logMirror.maxFileSize} \
-      --max-files=${toString cfg.logMirror.maxFiles} \
-      --output=${lib.escapeShellArg "${cfg.logMirror.dir}/system.journal"} \
-      --getter=${lib.escapeShellArg (lib.getExe logMirrorGetter)}
-  '';
   cliArgs = lib.escapeShellArgs (
     [
       "-config"
@@ -197,6 +155,8 @@ EOF
     }) cfg.allowedGroups);
 in
 {
+  imports = [ extra-tailscale.nixosModules.primitive ];
+
   options.services.cliproxyapi-container = {
     enable = lib.mkEnableOption "isolated CLIProxyAPI systemd-nspawn container with dedicated Tailscale";
 
@@ -414,150 +374,72 @@ in
     # Grant scoped NOPASSWD access to the immutable helper ONLY for configured allowedUsers/allowedGroups.
     security.sudo.extraRules = lib.mkIf (sudoRules != [ ]) sudoRules;
 
-    # Persistent host state directories (root-only), Unix bridge runtime
-    # directory, and optional unprivileged journal mirror directory with POSIX
-    # ACLs scoped strictly to allowedUsers / allowedGroups.
+    # Persistent host state directory (root-only). Tailscale state, Unix bridge
+    # runtime directory, and optional logMirror directory/ACLs are managed by
+    # services.tailscaleContainers.${cfg.containerName}.
     systemd.tmpfiles.rules = [
       "d ${cfg.stateDir} 0700 root root -"
-      "d ${cfg.tailscaleStateDir} 0700 root root -"
-      "d ${bridgeHostDir} 0755 root root -"
-    ]
-    ++ lib.optionals cfg.logMirror.enable (
-      [ "d ${cfg.logMirror.dir} 0750 root root -" ]
-      ++ lib.optionals (logDirACLs != "") [
-        "a+ ${cfg.logMirror.dir} - - - - ${logDirACLs}"
-        "A+ ${cfg.logMirror.dir} - - - - ${logFileACLs}"
-      ]
-    );
+    ];
 
-    # Host-side unprivileged journal mirror for the container. Streams the
-    # container journal into cfg.logMirror.dir/system.journal (mode 0640,
-    # inheriting the directory's default POSIX ACLs) so allowedUsers can run
-    # `journalctl -D <dir>` or `cliproxyman logs` without sudo or host-wide
-    # systemd-journal membership, without restarting container@<name>.
-    systemd.services."cliproxyapi-log-mirror-${cfg.containerName}" = lib.mkIf cfg.logMirror.enable {
-      description = "Unprivileged journal mirror for CLIProxyAPI container (${cfg.containerName})";
-      wantedBy = [ "multi-user.target" ];
-      after = [
-        "container@${cfg.containerName}.service"
-        "systemd-machined.service"
-      ];
-      bindsTo = [ "container@${cfg.containerName}.service" ];
-      serviceConfig = {
-        Type = "simple";
-        ExecStart = "${logMirrorService}";
-        Restart = "always";
-        RestartSec = 5;
-        KillMode = "mixed";
-        TimeoutStopSec = 15;
-        # Must remain false so /var/log/journal/<machine-id> -> /tmp/nspawn-root-*
-        # symlinks resolve inside journalctl -M <container>.
-        PrivateTmp = false;
-        ProtectHome = true;
-        ProtectSystem = "strict";
-        ReadWritePaths = [
-          cfg.logMirror.dir
-          cfg.stateDir
-        ];
+    services.tailscaleContainers.${cfg.containerName} = {
+      enable = true;
+      containerName = cfg.containerName;
+      inherit (cfg)
+        hostAddress
+        localAddress
+        enableNat
+        ;
+      extraInterfaces = cfg.extraPeerInterfaces;
+      extraMacvlans = cfg.extraMacvlans;
+      reloadIfChanged = cfg.seamlessUpgrade;
+      timeoutStartSec = if cfg.seamlessUpgrade then "4min" else "1min";
+      tailscaleStateDir = cfg.tailscaleStateDir;
+      tailscaleSocketDir = null;
+      inherit bridgeHostDir bridgeContainerDir;
+      useHostResolvConf = true;
+      blockPrivateEgress = false;
+      tailscale = {
+        openFirewall = true;
+        shieldsUp = false;
       };
-    };
-
-    # Provide internet egress for the container's private network namespace.
-    networking.nat = lib.mkIf cfg.enableNat {
-      enable = lib.mkDefault true;
-      internalInterfaces = [ "ve-${cfg.containerName}" ];
-    };
-
-    # Host-side localhost-only TCP -> Unix socket bridge into the container.
-    systemd.sockets."cliproxyapi-container-proxy-${cfg.containerName}" = {
-      description = "Localhost socket bridge for CLIProxyAPI container (${cfg.containerName})";
-      wantedBy = [ "sockets.target" ];
-      listenStreams = [ "127.0.0.1:${toString cfg.hostPort}" ];
-      socketConfig.Backlog = 4096;
-    };
-
-    systemd.services."cliproxyapi-container-proxy-${cfg.containerName}" = {
-      description = "Localhost proxy into CLIProxyAPI container (${cfg.containerName})";
-      requires = [
-        "cliproxyapi-container-proxy-${cfg.containerName}.socket"
-        "container@${cfg.containerName}.service"
-      ];
-      after = [
-        "cliproxyapi-container-proxy-${cfg.containerName}.socket"
-        "container@${cfg.containerName}.service"
-      ];
-      reloadIfChanged = true;
-      serviceConfig = {
-        ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --connections-max=4096 ${bridgeSocketHost}";
-        ExecReload = "${pkgs.util-linux}/bin/prlimit --pid $MAINPID --nofile=524288:524288";
-        LimitNOFILE = 524288;
-        PrivateTmp = true;
-        PrivateNetwork = false;
-      };
-    };
-
-    # With seamlessUpgrade, switch-to-configuration reloads the container
-    # (running switch-to-configuration test inside it) instead of stopping and
-    # restarting it, keeping the host/container socket bridge and active
-    # connections alive while cliproxyapi hands over via handoff.sock.
-    systemd.services."container@${cfg.containerName}" = lib.mkIf cfg.seamlessUpgrade {
-      reloadIfChanged = true;
-    };
-
-    # Isolated systemd-nspawn container with its own Tailscale instance and CLIProxyAPI.
-    containers.${cfg.containerName} = {
-      autoStart = true;
-      timeoutStartSec = lib.mkDefault (if cfg.seamlessUpgrade then "4min" else "1min");
-      privateNetwork = true;
-      hostAddress = cfg.hostAddress;
-      localAddress = cfg.localAddress;
-      interfaces = cfg.extraPeerInterfaces;
-      macvlans = cfg.extraMacvlans;
-      allowedDevices = [
+      extraAllowedTCPPorts = [ cfg.peerPort ];
+      exposeToHost = [
         {
-          node = "/dev/net/tun";
-          modifier = "rwm";
+          hostPort = cfg.hostPort;
+          hostAddress = "127.0.0.1";
+          targetAddress = "127.0.0.1";
+          targetPort = cfg.hostPort;
+          socketName = "api.sock";
+          hostUnitName = "cliproxyapi-container-proxy-${cfg.containerName}";
+          containerUnitName = "cliproxyapi-bridge";
+          containerRequires = [ "cliproxyapi.service" ];
+          containerAfter = [ "cliproxyapi.service" ];
         }
       ];
-      bindMounts = {
-        "/var/lib/cliproxyapi" = {
-          hostPath = cfg.stateDir;
-          isReadOnly = false;
-        };
-        "/var/lib/tailscale" = {
-          hostPath = cfg.tailscaleStateDir;
-          isReadOnly = false;
-        };
-        "${bridgeContainerDir}" = {
-          hostPath = bridgeHostDir;
-          isReadOnly = false;
-        };
+      logMirror = {
+        inherit (cfg.logMirror)
+          enable
+          dir
+          maxUse
+          maxFileSize
+          maxFiles
+          initialLookback
+          ;
+        serviceName = "cliproxyapi-log-mirror-${cfg.containerName}";
+        cursorFile = "${cfg.stateDir}/.journal-export-cursor";
+        inherit (cfg) allowedUsers allowedGroups;
       };
-
-      config =
-        { config, pkgs, ... }:
+      extraBindMounts."/var/lib/cliproxyapi" = {
+        hostPath = cfg.stateDir;
+        isReadOnly = false;
+      };
+      extraConfig =
+        { pkgs, ... }:
         {
           imports = [ self.nixosModules.agy ];
 
-          system.stateVersion = lib.mkDefault "24.11";
-          networking.useHostResolvConf = lib.mkDefault true;
-          networking.firewall = {
-            enable = true;
-            trustedInterfaces = [ "lo" ];
-            interfaces = lib.genAttrs peerInterfaces (_: {
-              allowedTCPPorts = [ cfg.peerPort ];
-            });
-          };
-
-          # Dedicated, independent Tailscale daemon inside the container.
-          services.tailscale = {
-            enable = true;
-            openFirewall = true;
-          };
-
           environment.systemPackages = [
             cfg.package
-            pkgs.tailscale
           ]
           ++ harnessPackages;
 
@@ -615,40 +497,6 @@ in
               ExecReload = "${reloadScript}";
               # The takeover waits for the new process to be ready.
               TimeoutSec = 180;
-            };
-          };
-
-          # Exposes container 127.0.0.1:<hostPort> ONLY over the bind-mounted Unix socket.
-          # Uses socket-activated systemd-socket-proxyd with Backlog=4096 instead of
-          # socat (whose default UNIX-LISTEN backlog is 5 and forks per connection,
-          # causing EAGAIN drops under concurrent request bursts).
-          systemd.sockets.cliproxyapi-bridge = {
-            description = "Unix socket for CLIProxyAPI container bridge";
-            wantedBy = [ "sockets.target" ];
-            listenStreams = [ bridgeSocketContainer ];
-            socketConfig = {
-              SocketMode = "0660";
-              Backlog = 4096;
-            };
-          };
-
-          systemd.services.cliproxyapi-bridge = {
-            description = "Unix socket bridge to container localhost CLIProxyAPI";
-            after = [
-              "cliproxyapi-bridge.socket"
-              "cliproxyapi.service"
-            ];
-            requires = [
-              "cliproxyapi-bridge.socket"
-              "cliproxyapi.service"
-            ];
-            reloadIfChanged = true;
-            serviceConfig = {
-              ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --connections-max=4096 127.0.0.1:${toString cfg.hostPort}";
-              ExecReload = "${pkgs.util-linux}/bin/prlimit --pid $MAINPID --nofile=524288:524288";
-              LimitNOFILE = 524288;
-              Restart = "on-failure";
-              RestartSec = 2;
             };
           };
         };

@@ -1,5 +1,25 @@
 {
   "nodes": {
+    "extra-tailscale": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798300670,
+        "narHash": "sha256-8EWv1bXeq0O1LMStp6kqHvYzTcGHNA3Cz/0HW5oYD/A=",
+        "owner": "sirati",
+        "repo": "nix-extra-tailscale",
+        "rev": "376a99c4b5db62cde53d2f006c023bcb0cb745d8",
+        "type": "github"
+      },
+      "original": {
+        "owner": "sirati",
+        "repo": "nix-extra-tailscale",
+        "type": "github"
+      }
+    },
     "home-manager": {
       "inputs": {
         "nixpkgs": [
@@ -38,6 +58,7 @@
     },
     "root": {
       "inputs": {
+        "extra-tailscale": "extra-tailscale",
         "home-manager": "home-manager",
         "nixpkgs": "nixpkgs"
       }
