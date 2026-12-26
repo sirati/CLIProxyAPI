@@ -838,7 +838,7 @@ func TestBuildConfigChangeDetails_KVStore(t *testing.T) {
 	expectContains(t, changes, "kv-store.path: "+oldCfg.EffectiveKVStorePath()+" -> ./data/kv.db")
 	expectContains(t, changes, "kv-store.thought-signature-ttl: 168h0m0s -> 48h0m0s")
 	expectContains(t, changes, "kv-store.sync-mode: periodic -> sync")
-	expectContains(t, changes, "kv-store.sync-interval: 5s -> 10s")
+	expectContains(t, changes, "kv-store.sync-interval: 30s -> 10s")
 	expectContains(t, changes, "kv-store.ttl-refresh-threshold: 0.5 -> 0.25")
 	samePathTrimmed := &config.Config{
 		AuthDir: "/tmp/auth-a",
@@ -859,7 +859,7 @@ func TestBuildConfigChangeDetails_KVStore(t *testing.T) {
 		KVStore: config.KVStoreConfig{
 			Disabled:            false,
 			SyncMode:            "periodic",
-			SyncInterval:        "5s",
+			SyncInterval:        "30s",
 			TTLRefreshThreshold: &defaultThreshold,
 		},
 	}

@@ -272,6 +272,51 @@ func TestRequestLoggingMiddlewareCapturesLargeErrorRequestAndDeferredAPIRequest(
 	}
 }
 
+func TestRequestLoggingMiddlewareDoesNotSpoolLargeOKRequestBodyToDisk(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	logsDir := t.TempDir()
+	logger := logging.NewFileRequestLogger(false, logsDir, "", 10)
+	payload := bytes.Repeat([]byte("a"), int(maxErrorOnlyCapturedRequestBodyBytes*2))
+
+	router := gin.New()
+	router.Use(RequestLoggingMiddleware(logger))
+	router.POST("/v1/responses", func(c *gin.Context) {
+		body, errRead := io.ReadAll(c.Request.Body)
+		if errRead != nil {
+			t.Errorf("read body: %v", errRead)
+			c.Status(http.StatusInternalServerError)
+			return
+		}
+		if len(body) != len(payload) {
+			t.Errorf("body len = %d, want %d", len(body), len(payload))
+		}
+		entries, errReadDir := os.ReadDir(logsDir)
+		if errReadDir != nil {
+			t.Errorf("read logsDir in-flight: %v", errReadDir)
+		} else if len(entries) != 0 {
+			t.Errorf("large error-only request created disk entries in logsDir while in-flight: %v", entries)
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(payload))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("response status = %d, want %d", response.Code, http.StatusOK)
+	}
+	entries, errReadDir := os.ReadDir(logsDir)
+	if errReadDir != nil {
+		t.Fatalf("read logsDir after OK: %v", errReadDir)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("large OK request left files in logsDir: %v", entries)
+	}
+}
+
 func TestRequestLoggingMiddleware_StreamingResponsesUpstreamSections(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

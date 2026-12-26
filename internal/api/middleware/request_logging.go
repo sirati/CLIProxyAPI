@@ -11,7 +11,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -32,7 +31,8 @@ const (
 // RequestLoggingMiddleware creates a Gin middleware that logs HTTP requests and responses.
 // It captures detailed information about the request and response, including headers and body,
 // and uses the provided RequestLogger to record this data. When full request logging is disabled,
-// large and unknown-size bodies are spooled to disk and retained only for error logs.
+// request bodies are buffered in memory up to maxDeferredErrorRequestBodyBytes and written to disk
+// only when an error log is emitted.
 func RequestLoggingMiddleware(logger logging.RequestLogger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if logger == nil {
@@ -149,10 +149,7 @@ func CaptureAuthenticatedRequestBody(c *gin.Context) {
 
 type deferredRequestBodyCapture struct {
 	body          io.ReadCloser
-	factory       fileBodySourceFactory
 	memBuf        bytes.Buffer
-	file          *os.File
-	source        *logging.FileBodySource
 	contentLength int64
 	bytesRead     int64
 	bytesCaptured int64
@@ -163,16 +160,14 @@ type deferredRequestBodyCapture struct {
 	truncated     bool
 }
 
-func attachDeferredRequestBodyCapture(req *http.Request, logger logging.RequestLogger, requestInfo *RequestInfo, loggerEnabled, bodyCaptured bool) *deferredRequestBodyCapture {
+func attachDeferredRequestBodyCapture(req *http.Request, _ logging.RequestLogger, requestInfo *RequestInfo, loggerEnabled, bodyCaptured bool) *deferredRequestBodyCapture {
 	if loggerEnabled || bodyCaptured || req == nil || req.Body == nil || req.Body == http.NoBody || (req.ContentLength == 0 && len(req.TransferEncoding) == 0) || requestInfo == nil {
 		return nil
 	}
 	contentType := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Type")))
 	skipCapture := strings.HasPrefix(contentType, "multipart/form-data") || isResponsesWebsocketUpgrade(req)
-	factory, _ := logger.(fileBodySourceFactory)
 	capture := &deferredRequestBodyCapture{
 		body:          req.Body,
-		factory:       factory,
 		contentLength: req.ContentLength,
 		skipCapture:   skipCapture,
 	}
@@ -207,62 +202,8 @@ func (c *deferredRequestBodyCapture) Read(payload []byte) (int, error) {
 		writeLength = remaining
 		c.truncated = true
 	}
-	chunk := payload[:int(writeLength)]
-
-	if c.file == nil && c.source == nil {
-		if c.bytesCaptured+writeLength <= maxErrorOnlyCapturedRequestBodyBytes || c.factory == nil {
-			_, _ = c.memBuf.Write(chunk)
-			c.bytesCaptured += writeLength
-			return n, errRead
-		}
-		source, errSource := c.factory.NewFileBodySource("request-body")
-		if errSource != nil {
-			c.captureErr = errSource
-			return n, errRead
-		}
-		file, errPart := source.CreatePart("body")
-		if errPart != nil {
-			_ = source.Cleanup()
-			c.captureErr = errPart
-			return n, errRead
-		}
-		c.source = source
-		c.file = file
-		if c.memBuf.Len() > 0 {
-			buffered := c.memBuf.Bytes()
-			writtenBuf, errWriteBuf := c.file.Write(buffered)
-			if errWriteBuf != nil {
-				c.captureErr = errWriteBuf
-			} else if writtenBuf != len(buffered) {
-				c.captureErr = io.ErrShortWrite
-			}
-			c.memBuf.Reset()
-			if c.captureErr != nil {
-				if errClose := c.file.Close(); errClose != nil {
-					c.captureErr = fmt.Errorf("%v; close capture file: %w", c.captureErr, errClose)
-				}
-				c.file = nil
-				return n, errRead
-			}
-		}
-	}
-
-	if c.file == nil {
-		return n, errRead
-	}
-	written, errWrite := c.file.Write(chunk)
-	c.bytesCaptured += int64(written)
-	if errWrite != nil {
-		c.captureErr = errWrite
-	} else if int64(written) != writeLength {
-		c.captureErr = io.ErrShortWrite
-	}
-	if c.captureErr != nil {
-		if errClose := c.file.Close(); errClose != nil {
-			c.captureErr = fmt.Errorf("%v; close capture file: %w", c.captureErr, errClose)
-		}
-		c.file = nil
-	}
+	_, _ = c.memBuf.Write(payload[:int(writeLength)])
+	c.bytesCaptured += writeLength
 	return n, errRead
 }
 
@@ -281,16 +222,7 @@ func (c *deferredRequestBodyCapture) Finish() error {
 	if c == nil {
 		return nil
 	}
-	if c.finished {
-		return c.captureErr
-	}
 	c.finished = true
-	if c.file != nil {
-		if errClose := c.file.Close(); errClose != nil && c.captureErr == nil {
-			c.captureErr = errClose
-		}
-		c.file = nil
-	}
 	return c.captureErr
 }
 
@@ -300,13 +232,6 @@ func (c *deferredRequestBodyCapture) Bytes() ([]byte, string, error) {
 	}
 	if errFinish := c.Finish(); errFinish != nil {
 		return nil, "", errFinish
-	}
-	if c.source != nil {
-		body, errBytes := c.source.Bytes()
-		if errBytes != nil {
-			return nil, "", errBytes
-		}
-		return body, c.statusMarker(), nil
 	}
 	var body []byte
 	if c.memBuf.Len() > 0 {
@@ -344,17 +269,8 @@ func (c *deferredRequestBodyCapture) Cleanup() {
 	if c == nil {
 		return
 	}
-	if errFinish := c.Finish(); errFinish != nil {
-		log.WithError(errFinish).Warn("failed to finish deferred request body capture")
-	}
-	c.memBuf.Reset()
-	if c.source == nil {
-		return
-	}
-	if errCleanup := c.source.Cleanup(); errCleanup != nil {
-		log.WithError(errCleanup).Warn("failed to clean up deferred request body capture")
-	}
-	c.source = nil
+	_ = c.Finish()
+	c.memBuf = bytes.Buffer{}
 }
 
 func attachRequestLogSources(c *gin.Context, logger logging.RequestLogger, loggerEnabled bool) {
