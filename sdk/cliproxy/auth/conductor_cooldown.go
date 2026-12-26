@@ -2933,6 +2933,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		m.observeAuthQuotaForScheduler(authSnapshot, result.Model, now)
 		if result.Success {
 			if strings.TrimSpace(result.Model) != "" {
+				m.observeTurnForScheduler(authSnapshot, result.Model, result.Options, now)
 				m.RecordOrganicFiveHourStart(authSnapshot.ID, authSnapshot.Provider, result.Model, now)
 			}
 			m.observeFiveHourStarterAfterResult(ctx, authSnapshot, result.Model, now)

@@ -30,7 +30,7 @@ const (
 	weeklyDeadlineDeltaDecay   = 2.0
 
 	// 5-hour pacing parameters:
-	//   no5hNeutralFactor sits just below the rho=1.05 pacing knee (0.55) so
+	//   no5hNeutralFactor sits just above the rho=0.98 pacing knee (0.48) so
 	//   equal-deadline 5h-limited peers drain their perishable 5h cycles first
 	//   and spill smoothly onto no-5h peers once projected to crash into 5h=0.
 	fiveHourNoLimitFactor         = 0.50
@@ -41,6 +41,13 @@ const (
 	fiveHourFinishingSoonHorizon  = 2.0
 	fiveHourFinishingSoonMaxBoost = 0.18
 	preGenKeepScoreRatio          = 0.75
+
+	// Sticky-aware gated deficit placement parameters:
+	//   competitive peers with score >= gatedDeficitMinScoreRatio * bestScore
+	//   and pacing rho < gatedDeficitHotRhoGate share new sticky sessions
+	//   proportionally to score^2 via bounded smooth deficit round-robin.
+	gatedDeficitMinScoreRatio = 0.35
+	gatedDeficitHotRhoGate    = 0.95
 )
 
 // ClaudeWeeklyResetFirstSelector routes Claude, Codex, and Antigravity requests
@@ -154,6 +161,63 @@ func (s *ClaudeWeeklyResetFirstSelector) ObserveAuthQuota(auth *Auth, model stri
 	s.ensureTracker().Observe(auth.ID, snap, now)
 }
 
+// ObserveTurn records a completed inference turn for (auth, model, sessionID)
+// so sticky cache hits and preferred-account resumes continuously update the
+// tracker's active sticky-session count and zero-lag turn-rate EWMA.
+func (s *ClaudeWeeklyResetFirstSelector) ObserveTurn(auth *Auth, model, sessionID string, now time.Time) {
+	if s == nil || auth == nil || strings.TrimSpace(model) == "" {
+		return
+	}
+	if now.IsZero() {
+		now = s.now()
+	}
+	provider, bucket, ok := schedulingBucketForAuthModel(auth, model)
+	if !ok {
+		return
+	}
+	s.ensureTracker().RecordTurn(provider, auth.ID, bucket, sessionID, now)
+}
+
+// RecordStickySessionBinding records that a session was bound (for example via
+// preferred-account resume or startup hint) onto auth for model so its expected
+// future load is counted immediately even when weekly Pick was bypassed.
+func (s *ClaudeWeeklyResetFirstSelector) RecordStickySessionBinding(auth *Auth, model, sessionID string, now time.Time) {
+	if s == nil || auth == nil {
+		return
+	}
+	if now.IsZero() {
+		now = s.now()
+	}
+	snap, _, ok := budgetWindowSnapshotForAuth(auth, model, now)
+	if !ok || !snap.HasFiveHour {
+		return
+	}
+	s.ensureTracker().RecordSessionPick(auth.ID, snap, sessionID, now)
+}
+
+func schedulingBucketForAuthModel(auth *Auth, model string) (provider, bucket string, ok bool) {
+	if auth == nil {
+		return "", "", false
+	}
+	provider = strings.ToLower(strings.TrimSpace(auth.Provider))
+	switch provider {
+	case antigravityRelayProvider:
+		weeklyID, _ := antigravityrelay.WeeklyBucketIDForModel(strings.TrimSpace(model))
+		switch weeklyID {
+		case "gemini-weekly":
+			return antigravityRelayProvider, "gemini", true
+		case agy3PWeeklyChannel:
+			return antigravityRelayProvider, "3p", true
+		default:
+			return "", "", false
+		}
+	case "claude", "codex":
+		return provider, "default", true
+	default:
+		return "", "", false
+	}
+}
+
 // ObserveAntigravitySummary feeds both Antigravity buckets ("gemini" and "3p")
 // from the latest relay summary independently into the burn-rate tracker.
 func (s *ClaudeWeeklyResetFirstSelector) ObserveAntigravitySummary(authID string, now time.Time) {
@@ -214,10 +278,14 @@ func (s *ClaudeWeeklyResetFirstSelector) Pick(ctx context.Context, provider, mod
 		available = selectPassthroughControlPlaneAuths(ctx, available, opts, now)
 		rankModel = passthroughStartupModelHint(opts)
 	}
+	sessionID := canonicalSessionIDForTracking(opts)
 	if preferredID := preferredAuthIDFromMetadata(opts.Metadata); preferredID != "" {
 		allAvailable, errAll := getSelectorAvailableAuthsAcrossPriorities(ctx, candidates, provider, model, now)
 		if errAll == nil {
 			if preferred := findHealthyPreferredAuth(ctx, allAvailable, preferredID, rankModel, opts, now); preferred != nil {
+				if rankModel != "" {
+					s.RecordStickySessionBinding(preferred, rankModel, sessionID, now)
+				}
 				return preferred, nil
 			}
 		}
@@ -228,7 +296,11 @@ func (s *ClaudeWeeklyResetFirstSelector) Pick(ctx context.Context, provider, mod
 		available = preferFreeTierAntigravityCandidates(available, rankModel, now)
 	}
 
-	picked, open, resetAt := s.rankWeeklyCandidates(available, rankModel, now, !isControlPlaneStartup)
+	// Track newly bound sessions on startup control-plane calls as well whenever
+	// a target model hint identifies the bucket (e.g. /agy/<id>/model/gemini-4-neon/...).
+	// Deduplicated by sessionID so Turn-1 pre-generation confirmation never double-counts.
+	recordPick := rankModel != ""
+	picked, open, resetAt := s.rankWeeklyCandidatesWithSession(available, rankModel, sessionID, now, recordPick)
 	if picked != nil {
 		selectorLogEntry(ctx).Debugf("claude-weekly-reset-first: picked %s, weekly window resets %s", picked.ID, resetAt.Format(time.RFC3339))
 		return picked, nil
@@ -239,6 +311,20 @@ func (s *ClaudeWeeklyResetFirstSelector) Pick(ctx context.Context, provider, mod
 		open = available
 	}
 	return fallback.Pick(ctx, provider, model, opts, open)
+}
+
+func canonicalSessionIDForTracking(opts cliproxyexecutor.Options) string {
+	if opts.Metadata != nil {
+		if cid, ok := opts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey].(string); ok && strings.TrimSpace(cid) != "" {
+			return strings.TrimSpace(cid)
+		}
+	}
+	if opts.Headers != nil || len(opts.OriginalRequest) > 0 || len(opts.Metadata) > 0 {
+		if cid := CanonicalSessionID(opts.Headers, opts.OriginalRequest, opts.Metadata); cid != "" {
+			return cid
+		}
+	}
+	return ""
 }
 
 // preferredWeeklyAuth returns the preferred usable credential when at least one
@@ -254,6 +340,10 @@ func (s *ClaudeWeeklyResetFirstSelector) preferredWeeklyAuth(auths []*Auth, mode
 // and is not projected to overheat its 5-hour window, it keeps cachedAuthID to
 // avoid needless cross-account rebinds.
 func (s *ClaudeWeeklyResetFirstSelector) preferredWeeklyAuthForPreGen(auths []*Auth, cachedAuthID, model string, now time.Time) (*Auth, bool) {
+	return s.preferredWeeklyAuthForPreGenWithSession(auths, cachedAuthID, model, "", now)
+}
+
+func (s *ClaudeWeeklyResetFirstSelector) preferredWeeklyAuthForPreGenWithSession(auths []*Auth, cachedAuthID, model, sessionID string, now time.Time) (*Auth, bool) {
 	if s == nil || len(auths) == 0 || strings.TrimSpace(model) == "" {
 		return nil, false
 	}
@@ -261,24 +351,32 @@ func (s *ClaudeWeeklyResetFirstSelector) preferredWeeklyAuthForPreGen(auths []*A
 	if selectorUsesWeights(s.fallback()) {
 		candidates = positiveWeightAuths(auths)
 	}
-	cohort, scores, _ := s.evaluateWeeklyCohort(candidates, model, now)
+	cohort, breakdowns, _ := s.evaluateWeeklyCohortBreakdowns(candidates, model, now)
 	if len(cohort) == 0 {
 		return nil, false
 	}
-	bestIdx := bestScoredCandidateIndex(cohort, scores)
+	bestIdx := bestBreakdownCandidateIndex(cohort, breakdowns)
 	best := cohort[bestIdx]
-	bestScore := scores[bestIdx]
+	bestScore := breakdowns[bestIdx].Score
 
-	if cachedAuthID != "" && best.auth.ID != cachedAuthID {
+	if cachedAuthID != "" {
 		for i, c := range cohort {
-			if c.auth.ID == cachedAuthID && scores[i] >= preGenKeepScoreRatio*bestScore {
-				s.ensureTracker().RecordPick(c.auth.ID, c.snap, now)
-				return c.auth, true
+			if c.auth.ID == cachedAuthID {
+				keep := c.auth.ID == best.auth.ID ||
+					(breakdowns[i].Score >= preGenKeepScoreRatio*bestScore &&
+						(!c.snap.HasFiveHour || breakdowns[i].PacingRho < gatedDeficitHotRhoGate))
+				if keep {
+					s.ensureTracker().RecordSessionPick(c.auth.ID, c.snap, sessionID, now)
+					return c.auth, true
+				}
+				break
 			}
 		}
 	}
-	s.ensureTracker().RecordPick(best.auth.ID, best.snap, now)
-	return best.auth, true
+	winnerIdx := selectCohortCandidateIndex(s.ensureTracker(), cohort, breakdowns, true)
+	winner := cohort[winnerIdx]
+	s.ensureTracker().RecordSessionPick(winner.auth.ID, winner.snap, sessionID, now)
+	return winner.auth, true
 }
 
 type scoredWeeklyCandidate struct {
@@ -287,6 +385,18 @@ type scoredWeeklyCandidate struct {
 }
 
 func (s *ClaudeWeeklyResetFirstSelector) evaluateWeeklyCohort(available []*Auth, model string, now time.Time) (cohort []scoredWeeklyCandidate, scores []float64, open []*Auth) {
+	cohort, breakdowns, open := s.evaluateWeeklyCohortBreakdowns(available, model, now)
+	if len(cohort) == 0 {
+		return nil, nil, open
+	}
+	scores = make([]float64, len(cohort))
+	for i := range breakdowns {
+		scores[i] = breakdowns[i].Score
+	}
+	return cohort, scores, open
+}
+
+func (s *ClaudeWeeklyResetFirstSelector) evaluateWeeklyCohortBreakdowns(available []*Auth, model string, now time.Time) (cohort []scoredWeeklyCandidate, breakdowns []weeklyScoreBreakdown, open []*Auth) {
 	tracker := s.ensureTracker()
 	var ranked, reserved []scoredWeeklyCandidate
 	for _, auth := range available {
@@ -337,26 +447,33 @@ func (s *ClaudeWeeklyResetFirstSelector) evaluateWeeklyCohort(available []*Auth,
 			cohort = append(cohort, c)
 		}
 	}
-	scores = make([]float64, len(cohort))
+	breakdowns = make([]weeklyScoreBreakdown, len(cohort))
 	if len(cohort) == 1 {
-		scores[0] = 1
-		return cohort, scores, open
+		cal := tracker.CalibrateStickyPool(cohort, now)
+		breakdowns[0] = evaluateWeeklyCohortScoreWithCalibration(tracker, cohort[0].auth.ID, cohort[0].snap, minReset, cal, now)
+		breakdowns[0].Score = 1
+		return cohort, breakdowns, open
 	}
+	cal := tracker.CalibrateStickyPool(cohort, now)
 	for i, c := range cohort {
-		scores[i] = scoreWeeklyCohortCandidate(tracker, c.auth.ID, c.snap, minReset, now)
+		breakdowns[i] = evaluateWeeklyCohortScoreWithCalibration(tracker, c.auth.ID, c.snap, minReset, cal, now)
 	}
-	return cohort, scores, open
+	return cohort, breakdowns, open
 }
 
 func (s *ClaudeWeeklyResetFirstSelector) rankWeeklyCandidates(available []*Auth, model string, now time.Time, recordPick bool) (picked *Auth, open []*Auth, resetAt time.Time) {
-	cohort, scores, open := s.evaluateWeeklyCohort(available, model, now)
+	return s.rankWeeklyCandidatesWithSession(available, model, "", now, recordPick)
+}
+
+func (s *ClaudeWeeklyResetFirstSelector) rankWeeklyCandidatesWithSession(available []*Auth, model, sessionID string, now time.Time, recordPick bool) (picked *Auth, open []*Auth, resetAt time.Time) {
+	cohort, breakdowns, open := s.evaluateWeeklyCohortBreakdowns(available, model, now)
 	if len(cohort) == 0 {
 		return nil, open, time.Time{}
 	}
-	bestIdx := bestScoredCandidateIndex(cohort, scores)
-	winner := cohort[bestIdx]
+	winnerIdx := selectCohortCandidateIndex(s.ensureTracker(), cohort, breakdowns, recordPick)
+	winner := cohort[winnerIdx]
 	if recordPick {
-		s.ensureTracker().RecordPick(winner.auth.ID, winner.snap, now)
+		s.ensureTracker().RecordSessionPick(winner.auth.ID, winner.snap, sessionID, now)
 	}
 	return winner.auth, open, winner.snap.WeeklyResetAt
 }
@@ -378,21 +495,93 @@ func bestScoredCandidateIndex(cohort []scoredWeeklyCandidate, scores []float64) 
 	return bestIdx
 }
 
+func bestBreakdownCandidateIndex(cohort []scoredWeeklyCandidate, breakdowns []weeklyScoreBreakdown) int {
+	bestIdx := 0
+	for i := 1; i < len(cohort); i++ {
+		if breakdowns[i].Score > breakdowns[bestIdx].Score {
+			bestIdx = i
+			continue
+		}
+		if breakdowns[i].Score == breakdowns[bestIdx].Score {
+			ri, rBest := cohort[i].snap.WeeklyResetAt, cohort[bestIdx].snap.WeeklyResetAt
+			if ri.Before(rBest) || (ri.Equal(rBest) && cohort[i].auth.ID < cohort[bestIdx].auth.ID) {
+				bestIdx = i
+			}
+		}
+	}
+	return bestIdx
+}
+
+// competitiveDeficitIndices returns the subset of cohort indices eligible to
+// share new sticky sessions via gated smooth weighted deficit selection.
+// Unstarted 5h windows winning argmax take priority immediately so organic
+// window starts never wait behind a deficit turn.
+func competitiveDeficitIndices(cohort []scoredWeeklyCandidate, breakdowns []weeklyScoreBreakdown) (bestIdx int, active []int) {
+	bestIdx = bestBreakdownCandidateIndex(cohort, breakdowns)
+	if len(cohort) <= 1 || breakdowns[bestIdx].UnstartedFiveHour {
+		return bestIdx, []int{bestIdx}
+	}
+	bestScore := breakdowns[bestIdx].Score
+	hasCool := false
+	for i, c := range cohort {
+		if !c.snap.HasFiveHour || breakdowns[i].PacingRho < gatedDeficitHotRhoGate {
+			hasCool = true
+			break
+		}
+	}
+	active = make([]int, 0, len(cohort))
+	for i, c := range cohort {
+		if breakdowns[i].Score < gatedDeficitMinScoreRatio*bestScore {
+			continue
+		}
+		if hasCool && c.snap.HasFiveHour && breakdowns[i].PacingRho >= gatedDeficitHotRhoGate && i != bestIdx {
+			continue
+		}
+		active = append(active, i)
+	}
+	if len(active) == 0 {
+		active = []int{bestIdx}
+	}
+	return bestIdx, active
+}
+
+func selectCohortCandidateIndex(tracker *quotaBurnTracker, cohort []scoredWeeklyCandidate, breakdowns []weeklyScoreBreakdown, mutate bool) int {
+	bestIdx, active := competitiveDeficitIndices(cohort, breakdowns)
+	if len(active) <= 1 {
+		if mutate && tracker != nil {
+			tracker.resetDeficits(cohort, nil)
+		}
+		return bestIdx
+	}
+	if mutate {
+		return tracker.SelectGatedDeficitCandidate(cohort, breakdowns, active)
+	}
+	return tracker.PeekGatedDeficitWinner(cohort, breakdowns, active)
+}
+
 type weeklyScoreBreakdown struct {
-	WeeklyDeltaHours     float64
-	UDeadline            float64
-	M5h                  float64
-	Score                float64
-	BurnRatePerHour      float64
-	TargetRatePerHour    float64
-	PacingRho            float64
-	PendingStart         bool
-	UnstartedFiveHour    bool
-	TinyHeadroomScaled   bool
-	FinishingSoonBoosted bool
+	WeeklyDeltaHours         float64
+	UDeadline                float64
+	M5h                      float64
+	Score                    float64
+	BurnRatePerHour          float64
+	ObservedBurnRatePerHour  float64
+	CommittedBurnRatePerHour float64
+	EffectiveActiveSessions  float64
+	EffectiveFiveHourRem     float64
+	TargetRatePerHour        float64
+	PacingRho                float64
+	PendingStart             bool
+	UnstartedFiveHour        bool
+	TinyHeadroomScaled       bool
+	FinishingSoonBoosted     bool
 }
 
 func evaluateWeeklyCohortScore(tracker *quotaBurnTracker, authID string, snap budgetWindowSnapshot, minReset, now time.Time) weeklyScoreBreakdown {
+	return evaluateWeeklyCohortScoreWithCalibration(tracker, authID, snap, minReset, stickyPoolCalibration{burnPerSession: stickyDefaultBurnPerSession}, now)
+}
+
+func evaluateWeeklyCohortScoreWithCalibration(tracker *quotaBurnTracker, authID string, snap budgetWindowSnapshot, minReset time.Time, cal stickyPoolCalibration, now time.Time) weeklyScoreBreakdown {
 	minDw := max(0.25, minReset.Sub(now).Hours())
 	dw := max(0.25, snap.WeeklyResetAt.Sub(now).Hours())
 	delta := max(0.0, snap.WeeklyResetAt.Sub(minReset).Hours())
@@ -409,16 +598,29 @@ func evaluateWeeklyCohortScore(tracker *quotaBurnTracker, authID string, snap bu
 		M5h:              fiveHourNoLimitFactor,
 	}
 	if snap.HasFiveHour {
-		burn := tracker.EstimateBurnRatePerHour(authID, snap, now)
+		est := tracker.EstimateStickyBurn(authID, snap, cal, now)
 		pendingStart := tracker.IsPendingStart(authID, snap, now)
 		unstarted := (!snap.FiveHourRunning || !snap.FiveHourResetAt.After(now)) && !pendingStart
-		out.BurnRatePerHour = burn
+
+		// Taper heavy-tail variance and marginal new-session safety buffers down
+		// as the weekly deadline approaches its final 5-hour cycle, so urgent
+		// accounts empty completely while multi-cycle accounts avoid 5h crashes.
+		tailScale := min(1.0, max(0.0, (dw-fiveHourWindowDuration.Hours())/(stickyUrgentTailTaperStartHours-fiveHourWindowDuration.Hours())))
+		tailBuf := tailScale * stickyTailVarianceCoeff * math.Sqrt(max(0.0, est.EffectiveActiveSessions)) * est.BurnPerSessionPerHour
+		margBuf := (0.35 + 0.65*tailScale) * stickyMarginalSessionCoeff * est.BurnPerSessionPerHour
+		totalProjBurn := est.ProjectedBurnRatePerHour + tailBuf + margBuf
+
+		out.BurnRatePerHour = est.ProjectedBurnRatePerHour
+		out.ObservedBurnRatePerHour = est.ObservedBurnRatePerHour
+		out.CommittedBurnRatePerHour = est.CommittedExtraBurnPerHour
+		out.EffectiveActiveSessions = est.EffectiveActiveSessions
+		out.EffectiveFiveHourRem = est.EffectiveFiveHourRem
 		out.PendingStart = pendingStart
 		out.UnstartedFiveHour = unstarted
 		if unstarted {
 			dhEff := min(fiveHourWindowDuration.Hours(), dw)
 			rTarget := 1.0 / max(0.25, dhEff)
-			rho := burn / rTarget
+			rho := totalProjBurn / max(0.01, rTarget)
 			out.TargetRatePerHour = rTarget
 			out.PacingRho = rho
 			out.M5h = fiveHourUnstartedStartBonus * fiveHourPacingFactor(rho)
@@ -427,12 +629,12 @@ func evaluateWeeklyCohortScore(tracker *quotaBurnTracker, authID string, snap bu
 			hRem := 1.0
 			if snap.FiveHourRunning && snap.FiveHourResetAt.After(now) {
 				dh = max(0.1, snap.FiveHourResetAt.Sub(now).Hours())
-				hRem = clamp01(snap.FiveHourRemaining)
+				hRem = est.EffectiveFiveHourRem
 			}
 			dhEff := min(dh, dw)
 			targetHorizon := max(0.25, dhEff-fiveHourFinishLeadHours)
 			rTarget := hRem / targetHorizon
-			rho := burn / max(0.01, rTarget)
+			rho := totalProjBurn / max(0.01, rTarget)
 			m5h := fiveHourPacingFactor(rho)
 
 			// Protect brand-new sticky sessions from landing on an account with
@@ -444,7 +646,7 @@ func evaluateWeeklyCohortScore(tracker *quotaBurnTracker, authID string, snap bu
 
 			// Gently prefer finishing an under-paced 5h window that resets soon
 			// so its usage approaches 0 right before 5h renewal.
-			if rho < 0.85 && hRem >= fiveHourTinyHeadroomThreshold && dhEff < fiveHourFinishingSoonHorizon {
+			if rho < 0.80 && hRem >= fiveHourTinyHeadroomThreshold && dhEff < fiveHourFinishingSoonHorizon {
 				m5h *= 1.0 + fiveHourFinishingSoonMaxBoost*(1.0-dhEff/fiveHourFinishingSoonHorizon)*(1.0-rho)
 				out.FinishingSoonBoosted = true
 			}
@@ -461,23 +663,24 @@ func scoreWeeklyCohortCandidate(tracker *quotaBurnTracker, authID string, snap b
 	return evaluateWeeklyCohortScore(tracker, authID, snap, minReset, now).Score
 }
 
-// fiveHourPacingFactor smoothly maps rho = observedBurnRate / targetSustainableRate
-// into (0, 1]. Under-paced accounts stay on a flat high plateau to prevent
-// oscillation, while over-paced accounts (rho > 1, projected to hit 5h=0 early)
-// decay steeply so new sessions shift cleanly to cohort peers with headroom.
+// fiveHourPacingFactor smoothly maps rho = projectedBurnRate / targetSustainableRate
+// into (0, 1]. Mildly loaded accounts (rho <= 0.65) gently slope to spread
+// equal-deadline peers before overshoot, while approaching/exceeding sustainable
+// pace (rho > 0.65..0.98+) decays steeply so new sticky sessions shift cleanly
+// to cohort peers before hitting 5h=0.
 func fiveHourPacingFactor(rho float64) float64 {
 	if math.IsNaN(rho) || rho <= 0 {
 		return 1.0
 	}
-	if rho <= 0.80 {
-		return 1.0 - 0.08*(rho/0.80)
+	if rho <= 0.65 {
+		return 1.0 - 0.12*(rho/0.65)
 	}
-	if rho <= 1.05 {
-		t := (rho - 0.80) / 0.25
-		return 0.92 - 0.37*t*t
+	if rho <= 0.98 {
+		t := (rho - 0.65) / 0.33
+		return 0.88 - 0.40*t*t
 	}
-	excess := rho - 1.05
-	return 0.55 / (1.0 + 6.0*excess + 14.0*excess*excess)
+	excess := rho - 0.98
+	return 0.48 / (1.0 + 8.0*excess + 22.0*excess*excess)
 }
 
 // claudeFableReserveMargin is how close (as a share of the weekly window) the
