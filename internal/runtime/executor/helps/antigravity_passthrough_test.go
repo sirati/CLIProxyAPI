@@ -15,6 +15,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature/signaturetest"
 )
 
 func TestRelayErrorFrame(t *testing.T) {
@@ -431,5 +432,135 @@ func TestPrepareAntigravityRelayRequestForkIsolation(t *testing.T) {
 	}
 	if got := ojson.GetBytesNoCopy(outExt, "request.labels.fork_source_cascade_id").String(); got == convExtSrc {
 		t.Fatalf("external fork fork_source_cascade_id was not remapped: %q", got)
+	}
+}
+
+func TestPrepareAntigravityRelayRequestClaudeSplitThinkingIsolation(t *testing.T) {
+	ctx := context.Background()
+	cache.ClearAntigravityCredentialSignatures()
+	antigravityrelay.ResetIsolationForTest()
+	t.Cleanup(func() {
+		cache.ClearAntigravityCredentialSignatures()
+		antigravityrelay.ResetIsolationForTest()
+	})
+
+	const (
+		scopeA = "antigravity:account-a"
+		scopeB = "antigravity:account-b"
+		model  = "claude-sonnet-5-5-high"
+
+		convForeign = "98a0ab78-68f4-42d6-9be3-622ed1f1cd28"
+		trajForeign = "98a0ab78-68f4-42d6-9be3-622ed1f10001"
+		convOwned   = "77000000-0000-4000-8000-000000000001"
+		trajOwned   = "77000000-0000-4000-8000-000000000011"
+	)
+
+	sigA := signaturetest.AntigravityCAQSWithChannel(61)
+	sigB := signaturetest.AntigravityCAQSWithChannel(62)
+	cache.RecordAntigravityCredentialSignatureContext(ctx, scopeA, sigA)
+	cache.RecordAntigravityCredentialSignatureContext(ctx, scopeB, sigB)
+
+	// 1. Exact reproduction of resuming a legacy agy Claude conversation on a
+	//    different account when startup already bound scopeB (CrossAccount=false).
+	//    agy attaches thoughtSignature onto parts[1] (functionCall) while parts[0]
+	//    carries thought:true without a direct signature key. Both the foreign
+	//    signature and the orphaned thought:true part must be removed.
+	sidForeign := HashAntigravitySessionID([]byte(convForeign))
+	resumeBody := []byte(`{"requestId":"agent/` + convForeign + `/1000/` + trajForeign + `/1","model":"` + model + `","request":{"contents":[` +
+		`{"role":"user","parts":[{"text":"prompt"}]},` +
+		`{"role":"model","parts":[{"functionCall":{"id":"c0","name":"read","args":{}}}]},` +
+		`{"role":"user","parts":[{"functionResponse":{"id":"c0","name":"read","response":{"ok":true}}}]},` +
+		`{"role":"model","parts":[{"thought":true,"text":"secret reasoning from account A"},{"functionCall":{"id":"c1","name":"run_command","args":{"cmd":"ls"}},"thoughtSignature":"` + sigA + `"}]},` +
+		`{"role":"user","parts":[{"functionResponse":{"id":"c1","name":"run_command","response":{"ok":true}}}]}` +
+		`],"sessionId":"` + sidForeign + `","labels":{"cascade_id":"` + convForeign + `","root_cascade_id":"` + convForeign + `","trajectory_id":"` + trajForeign + `","request_id":"` + trajForeign + `-1"}}}`)
+
+	outResume, mutatedResume, errResume := PrepareAntigravityRelayRequest(ctx, resumeBody, AntigravityRelayPrepareParams{
+		API:          antigravityrelay.APICloudCode,
+		Call:         "streamGenerateContent",
+		AuthID:       "ag-b",
+		Scope:        scopeB,
+		Model:        model,
+		CrossAccount: false,
+		Generate:     true,
+	})
+	if errResume != nil {
+		t.Fatalf("PrepareAntigravityRelayRequest(resume) error = %v", errResume)
+	}
+	if !mutatedResume {
+		t.Fatal("expected mutated=true when resuming foreign Claude conversation on scopeB")
+	}
+	outResumeStr := string(outResume)
+	if strings.Contains(outResumeStr, sigA) {
+		t.Fatalf("resumed Claude payload leaked foreign signature: %s", outResumeStr)
+	}
+	if strings.Contains(outResumeStr, `"thought":true`) || strings.Contains(outResumeStr, "secret reasoning from account A") {
+		t.Fatalf("resumed Claude payload left unsigned thought block behind: %s", outResumeStr)
+	}
+	if got := ojson.GetBytesNoCopy(outResume, "request.labels.cascade_id").String(); got == convForeign {
+		t.Fatalf("resumed foreign cascade_id was not remapped: %q", got)
+	}
+	turn3Parts := ojson.GetBytesNoCopy(outResume, "request.contents.3.parts").Array()
+	if len(turn3Parts) != 1 || turn3Parts[0].Get("functionCall.name").String() != "run_command" {
+		t.Fatalf("contents[3].parts = %s, want only surviving run_command functionCall", ojson.GetBytesNoCopy(outResume, "request.contents.3.parts").Raw)
+	}
+
+	// 2. Same-account legacy split thinking with owned signature must pass
+	//    byte-for-byte unchanged.
+	sidOwned := HashAntigravitySessionID([]byte(convOwned))
+	antigravityrelay.ClaimIDOwner("cascade", convOwned, kvstore.HashKeyPart(scopeB))
+	antigravityrelay.ClaimIDOwner("trajectory", trajOwned, kvstore.HashKeyPart(scopeB))
+	antigravityrelay.ClaimIDOwner("session_id", sidOwned, kvstore.HashKeyPart(scopeB))
+
+	ownedSplitBody := []byte(`{"requestId":"agent/` + convOwned + `/1000/` + trajOwned + `/2","model":"` + model + `","request":{"contents":[` +
+		`{"role":"user","parts":[{"text":"prompt"}]},` +
+		`{"role":"model","parts":[{"thought":true,"text":"account B reasoning"},{"functionCall":{"id":"c2","name":"run_command","args":{"cmd":"pwd"}},"thoughtSignature":"` + sigB + `"}]},` +
+		`{"role":"user","parts":[{"functionResponse":{"id":"c2","name":"run_command","response":{"ok":true}}}]}` +
+		`],"sessionId":"` + sidOwned + `","labels":{"cascade_id":"` + convOwned + `","root_cascade_id":"` + convOwned + `","trajectory_id":"` + trajOwned + `","request_id":"` + trajOwned + `-2"}}}`)
+
+	outOwned, mutatedOwned, errOwned := PrepareAntigravityRelayRequest(ctx, ownedSplitBody, AntigravityRelayPrepareParams{
+		API:          antigravityrelay.APICloudCode,
+		Call:         "streamGenerateContent",
+		AuthID:       "ag-b",
+		Scope:        scopeB,
+		Model:        model,
+		CrossAccount: false,
+		Generate:     true,
+	})
+	if errOwned != nil {
+		t.Fatalf("PrepareAntigravityRelayRequest(owned split) error = %v", errOwned)
+	}
+	if mutatedOwned || string(outOwned) != string(ownedSplitBody) {
+		t.Fatalf("same-account owned split Claude request must stay byte-for-byte unchanged, mutated=%v out=%s", mutatedOwned, string(outOwned))
+	}
+
+	// 3. Same-account Claude request containing an unsigned thought:true block
+	//    with zero signatures (e.g. after switching from Gemini to Claude) must
+	//    still scrub the unsigned thought block.
+	unsignedBody := []byte(`{"requestId":"agent/` + convOwned + `/1000/` + trajOwned + `/3","model":"` + model + `","request":{"contents":[` +
+		`{"role":"user","parts":[{"text":"prompt"}]},` +
+		`{"role":"model","parts":[{"thought":true,"text":"prior gemini thought"},{"text":"prior answer"}]},` +
+		`{"role":"user","parts":[{"text":"continue on claude"}]}` +
+		`],"sessionId":"` + sidOwned + `","labels":{"cascade_id":"` + convOwned + `","root_cascade_id":"` + convOwned + `","trajectory_id":"` + trajOwned + `","request_id":"` + trajOwned + `-3"}}}`)
+
+	outUnsigned, mutatedUnsigned, errUnsigned := PrepareAntigravityRelayRequest(ctx, unsignedBody, AntigravityRelayPrepareParams{
+		API:          antigravityrelay.APICloudCode,
+		Call:         "streamGenerateContent",
+		AuthID:       "ag-b",
+		Scope:        scopeB,
+		Model:        model,
+		CrossAccount: false,
+		Generate:     true,
+	})
+	if errUnsigned != nil {
+		t.Fatalf("PrepareAntigravityRelayRequest(unsigned thought) error = %v", errUnsigned)
+	}
+	if !mutatedUnsigned {
+		t.Fatal("expected mutated=true when scrubbing unsigned Claude thought block")
+	}
+	if strings.Contains(string(outUnsigned), `"thought":true`) || strings.Contains(string(outUnsigned), "prior gemini thought") {
+		t.Fatalf("unsigned Claude thought block survived relay preparation: %s", string(outUnsigned))
+	}
+	if got := ojson.GetBytesNoCopy(outUnsigned, "request.contents.1.parts.0.text").String(); got != "prior answer" {
+		t.Fatalf("surviving model answer = %q, want prior answer; body=%s", got, string(outUnsigned))
 	}
 }

@@ -392,20 +392,26 @@ func PrepareAntigravityRelayRequest(ctx context.Context, body []byte, params Ant
 	}
 
 	// Stage 2: Conversation, trajectory, execution, request and session ID isolation.
+	idConflict := false
 	if scopeHash != "" {
-		if isolateRelayConversationIDsDoc(ctx, doc, params, scope, scopeHash) {
+		var stage2Mutated bool
+		stage2Mutated, idConflict = isolateRelayConversationIDsDoc(ctx, doc, params, scope, scopeHash)
+		if stage2Mutated {
 			mutated = true
 		}
 	}
 
 	// Stage 3: Thought-signature scrubbing and hard ownership verification.
 	if params.Generate && scope != "" {
-		owned := AntigravityRequestSignaturesOwned(ctx, doc, scope)
-		if !owned || (params.CrossAccount && antigravityDocHasAnyThoughtSignature(doc)) {
-			ScrubForeignAntigravityThoughtSignaturesForScopeDoc(ctx, doc, scope, params.Model, params.CrossAccount)
+		effectiveCrossAccount := params.CrossAccount || idConflict
+		owned := AntigravityRequestSignaturesOwnedForModel(ctx, doc, scope, params.Model)
+		needsClaudeThoughtScrub := antigravityDocEffectiveTargetIsClaude(doc, params.Model) &&
+			antigravityDocHasUnsignedClaudeThought(doc)
+		if !owned || needsClaudeThoughtScrub || (effectiveCrossAccount && antigravityDocHasAnyThoughtSignature(doc)) {
+			ScrubForeignAntigravityThoughtSignaturesForScopeDoc(ctx, doc, scope, params.Model, effectiveCrossAccount)
 			mutated = true
 		}
-		if !AntigravityRequestSignaturesOwned(ctx, doc, scope) {
+		if !AntigravityRequestSignaturesOwnedForModel(ctx, doc, scope, params.Model) {
 			if ctx.Err() != nil {
 				return nil, false, ctx.Err()
 			}
@@ -582,7 +588,7 @@ func docTrimmedString(doc *ojson.Doc, path string) string {
 	return strings.Clone(strings.TrimSpace(res.Str))
 }
 
-func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params AntigravityRelayPrepareParams, scope, scopeHash string) bool {
+func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params AntigravityRelayPrepareParams, scope, scopeHash string) (bool, bool) {
 	labelsPath := "labels"
 	sessionIDPath := "sessionId"
 	contentsPath := "contents"
@@ -634,7 +640,7 @@ func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params 
 
 	if cascadeKey == "" && rawRoot == "" && rawParent == "" && rawForkSource == "" && trajectoryKey == "" && rawLastExec == "" && rawSessionID == "" && reqIDCheckpointUID == "" {
 		isolateRelayAICodeHeaders(params.Header, scopeHash, params.CrossAccount, "", "")
-		return false
+		return false, false
 	}
 
 	signaturesOwnedChecked := false
@@ -879,5 +885,5 @@ func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params 
 		}
 	}
 
-	return mutated
+	return mutated, idConflict
 }

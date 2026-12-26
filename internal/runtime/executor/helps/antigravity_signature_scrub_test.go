@@ -756,3 +756,144 @@ func TestMergeAdjacentClaudeUserTurnsHandlesOmittedRole(t *testing.T) {
 		}
 	})
 }
+
+func TestScrubForeignAntigravityClaudeSplitAndUnsignedThoughtParts(t *testing.T) {
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+
+	foreignClaudeSig := signaturetest.AntigravityCAQSWithChannel(51)
+	ownedClaudeSig := signaturetest.AntigravityCAQSWithChannel(52)
+	sentinel := internalsignature.GeminiSkipThoughtSignatureValidator
+	cache.RecordAntigravityCredentialSignature("scope-b", ownedClaudeSig)
+
+	t.Run("non_failover_drops_split_thought_when_sibling_functionCall_signature_is_foreign", func(t *testing.T) {
+		raw := `{"model":"claude-sonnet-5-5-high","request":{"contents":[` +
+			`{"role":"user","parts":[{"text":"turn 1"}]},` +
+			`{"role":"model","parts":[` +
+			`{"thought":true,"text":"split foreign reasoning"},` +
+			`{"functionCall":{"id":"call-1","name":"run_command","args":{"cmd":"ls"}},"thoughtSignature":"` + foreignClaudeSig + `"}` +
+			`]},` +
+			`{"role":"user","parts":[{"functionResponse":{"id":"call-1","name":"run_command","response":{"ok":true}}}]}` +
+			`]}}`
+		doc := ojson.NewDocString(raw)
+		ScrubForeignAntigravityThoughtSignaturesForScopeDoc(context.Background(), doc, "scope-b", "claude-sonnet-5-5-high", false)
+		out := doc.String()
+		if strings.Contains(out, foreignClaudeSig) || strings.Contains(out, "split foreign reasoning") || strings.Contains(out, `"thought":true`) {
+			t.Fatalf("split foreign thought or signature survived non-failover scrub: %s", out)
+		}
+		if strings.Contains(out, sentinel) {
+			t.Fatalf("Claude scrub must not inject Gemini sentinel: %s", out)
+		}
+		parts := doc.Get("request.contents.1.parts").Array()
+		if len(parts) != 1 || parts[0].Get("functionCall.name").String() != "run_command" {
+			t.Fatalf("model turn parts = %s, want single surviving functionCall; body=%s", doc.Get("request.contents.1.parts").Raw, out)
+		}
+	})
+
+	t.Run("split_empty_text_carrier_drops_entire_emptied_turn_and_merges_users", func(t *testing.T) {
+		for _, forceFailover := range []bool{false, true} {
+			raw := `{"request":{"contents":[` +
+				`{"role":"user","parts":[{"text":"first"}]},` +
+				`{"role":"model","parts":[` +
+				`{"thought":true,"text":"only reasoning"},` +
+				`{"text":"","thoughtSignature":"` + foreignClaudeSig + `"}` +
+				`]},` +
+				`{"role":"user","parts":[{"text":"second"}]}` +
+				`]}}`
+			doc := ojson.NewDocString(raw)
+			ScrubForeignAntigravityThoughtSignaturesForScopeDoc(context.Background(), doc, "scope-b", "claude-sonnet-5-5-high", forceFailover)
+			out := doc.String()
+			if strings.Contains(out, foreignClaudeSig) || strings.Contains(out, "only reasoning") {
+				t.Fatalf("forceFailover=%v leaked foreign thought/sig: %s", forceFailover, out)
+			}
+			contents := doc.Get("request.contents").Array()
+			if len(contents) != 1 || contents[0].Get("role").String() != "user" {
+				t.Fatalf("forceFailover=%v contents = %s, want 1 merged user turn", forceFailover, out)
+			}
+			parts := contents[0].Get("parts").Array()
+			if len(parts) != 2 || parts[0].Get("text").String() != "first" || parts[1].Get("text").String() != "second" {
+				t.Fatalf("forceFailover=%v merged parts = %s, want [first, second]", contents[0].Get("parts").Raw, out)
+			}
+		}
+	})
+
+	t.Run("failover_preserves_owned_split_thought_and_drops_foreign_split_thought", func(t *testing.T) {
+		raw := `{"model":"claude-sonnet-5-5-high","request":{"contents":[` +
+			`{"role":"user","parts":[{"text":"u1"}]},` +
+			`{"role":"model","parts":[` +
+			`{"thought":true,"text":"account A thought"},` +
+			`{"functionCall":{"id":"c1","name":"read","args":{}},"thoughtSignature":"` + foreignClaudeSig + `"}` +
+			`]},` +
+			`{"role":"user","parts":[{"functionResponse":{"id":"c1","name":"read","response":{"ok":true}}}]},` +
+			`{"role":"model","parts":[` +
+			`{"thought":true,"text":"account B owned split thought"},` +
+			`{"functionCall":{"id":"c2","name":"write","args":{}},"thoughtSignature":"` + ownedClaudeSig + `"}` +
+			`]},` +
+			`{"role":"user","parts":[{"functionResponse":{"id":"c2","name":"write","response":{"ok":true}}}]}` +
+			`]}}`
+		doc := ojson.NewDocString(raw)
+		ScrubForeignAntigravityThoughtSignaturesForScopeDoc(context.Background(), doc, "scope-b", "claude-sonnet-5-5-high", true)
+		out := doc.String()
+		if strings.Contains(out, foreignClaudeSig) || strings.Contains(out, "account A thought") {
+			t.Fatalf("turn 1 foreign thought/sig survived: %s", out)
+		}
+		if got := len(doc.Get("request.contents.1.parts").Array()); got != 1 {
+			t.Fatalf("turn 1 parts len = %d, want 1 (functionCall only); body=%s", got, out)
+		}
+		turn3Parts := doc.Get("request.contents.3.parts").Array()
+		if len(turn3Parts) != 2 ||
+			!turn3Parts[0].Get("thought").Bool() ||
+			turn3Parts[0].Get("text").String() != "account B owned split thought" ||
+			turn3Parts[1].Get("thoughtSignature").String() != ownedClaudeSig {
+			t.Fatalf("turn 3 owned split thought was altered: %s", doc.Get("request.contents.3.parts").Raw)
+		}
+	})
+
+	t.Run("direct_foreign_thought_is_dropped_even_when_sibling_has_owned_signature", func(t *testing.T) {
+		raw := `{"request":{"contents":[` +
+			`{"role":"user","parts":[{"text":"u1"}]},` +
+			`{"role":"model","parts":[` +
+			`{"thought":true,"text":"foreign direct thought","thoughtSignature":"` + foreignClaudeSig + `"},` +
+			`{"text":"visible","thoughtSignature":"` + ownedClaudeSig + `"}` +
+			`]}` +
+			`]}}`
+		doc := ojson.NewDocString(raw)
+		ScrubForeignAntigravityThoughtSignaturesForScopeDoc(context.Background(), doc, "scope-b", "claude-sonnet-5-5-high", false)
+		out := doc.String()
+		if strings.Contains(out, foreignClaudeSig) || strings.Contains(out, "foreign direct thought") {
+			t.Fatalf("direct foreign thought survived alongside owned sibling: %s", out)
+		}
+		parts := doc.Get("request.contents.1.parts").Array()
+		if len(parts) != 1 || parts[0].Get("text").String() != "visible" || parts[0].Get("thoughtSignature").String() != ownedClaudeSig {
+			t.Fatalf("surviving parts = %s, want visible with owned sig", doc.Get("request.contents.1.parts").Raw)
+		}
+	})
+
+	t.Run("drops_unsigned_or_empty_sig_claude_thought_even_without_unowned_signatures", func(t *testing.T) {
+		raw := `{"model":"claude-sonnet-5-5-high","request":{"contents":[` +
+			`{"role":"user","parts":[{"text":"u1"}]},` +
+			`{"role":"model","parts":[{"thought":true,"text":"gemini thought"},{"text":"answer"}]},` +
+			`{"role":"user","parts":[{"text":"u2"}]},` +
+			`{"role":"model","parts":[{"thought":true,"text":"empty sig thought","thoughtSignature":""}]},` +
+			`{"role":"user","parts":[{"text":"u3"}]}` +
+			`]}}`
+		doc := ojson.NewDocString(raw)
+		// Deliberately pass empty fallback modelName to verify doc.model drives Claude detection.
+		ScrubForeignAntigravityThoughtSignaturesForScopeDoc(context.Background(), doc, "scope-b", "", false)
+		out := doc.String()
+		if strings.Contains(out, `"thought":true`) || strings.Contains(out, "gemini thought") || strings.Contains(out, "empty sig thought") {
+			t.Fatalf("unsigned Claude thought blocks survived scrubbing: %s", out)
+		}
+		contents := doc.Get("request.contents").Array()
+		if len(contents) != 3 {
+			t.Fatalf("contents len = %d, want 3 ([u1, answer, merged u2+u3]); body=%s", len(contents), out)
+		}
+		if got := contents[1].Get("parts.0.text").String(); got != "answer" {
+			t.Fatalf("turn 1 surviving text = %q, want answer; body=%s", got, out)
+		}
+		mergedParts := contents[2].Get("parts").Array()
+		if len(mergedParts) != 2 || mergedParts[0].Get("text").String() != "u2" || mergedParts[1].Get("text").String() != "u3" {
+			t.Fatalf("merged trailing user turn = %s, want [u2, u3]", contents[2].Get("parts").Raw)
+		}
+	})
+}
