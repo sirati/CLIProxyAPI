@@ -8,6 +8,11 @@
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Reusable systemd-nspawn Tailscale container primitive.
+    extra-tailscale = {
+      url = "github:sirati/nix-extra-tailscale";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -15,6 +20,7 @@
       self,
       nixpkgs,
       home-manager,
+      extra-tailscale,
       ...
     }:
     let
@@ -78,8 +84,8 @@
 
       # services.cliproxyapi-container: isolated systemd-nspawn container with dedicated Tailscale + cliproxyman CLI.
       nixosModules = {
-        default = import ./nix/nixos-module.nix { inherit self; };
-        container = import ./nix/nixos-module.nix { inherit self; };
+        default = import ./nix/nixos-module.nix { inherit self extra-tailscale; };
+        container = import ./nix/nixos-module.nix { inherit self extra-tailscale; };
         # programs.agy: sandboxed Antigravity CLI launcher (agy-namespace) and
         # optional `agy` wrapper for the Antigravity relay.
         agy = import ./nix/agy-module.nix;

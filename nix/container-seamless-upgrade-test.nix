@@ -139,6 +139,8 @@ pkgs.testers.runNixOSTest {
     # Seed the test config before starting so cliproxyapi uses our fake upstreams.
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("container@cliproxyapi.service")
+    # Using extra-tailscale's primitive must not expose the `extra-tailscale` CLI on host PATH.
+    machine.fail("command -v extra-tailscale")
     machine.wait_until_succeeds("nixos-container run cliproxyapi -- test -s /tmp/probe/ca.pem")
     machine.succeed("install -D -m 600 ${configYaml} /var/lib/cliproxyapi-container/config.yaml")
     in_container("systemctl restart cliproxyapi.service")
