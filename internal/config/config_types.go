@@ -697,7 +697,7 @@ type KVStoreConfig struct {
 	SyncMode string `yaml:"sync-mode,omitempty" json:"sync-mode,omitempty"`
 
 	// SyncInterval controls how frequently dirty writes are synced to disk when
-	// SyncMode is "periodic" (Go duration string, minimum "100ms", default "5s").
+	// SyncMode is "periodic" (Go duration string, minimum "100ms", default "30s").
 	SyncInterval string `yaml:"sync-interval,omitempty" json:"sync-interval,omitempty"`
 
 	// TTLRefreshThreshold skips redundant sliding-TTL rewrites in local bbolt
@@ -803,7 +803,7 @@ func (c KVStoreConfig) EffectiveSyncMode() string {
 }
 
 // EffectiveSyncInterval returns the configured periodic sync interval,
-// or DefaultKVStoreSyncInterval ("5s") when empty or invalid.
+// or DefaultKVStoreSyncInterval ("30s") when empty or invalid.
 func (c KVStoreConfig) EffectiveSyncInterval() time.Duration {
 	parsed, errParse := parseKVStoreSyncInterval(c.SyncInterval)
 	if errParse != nil || parsed < MinKVStoreSyncInterval {

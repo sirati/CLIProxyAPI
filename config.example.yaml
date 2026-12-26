@@ -121,8 +121,8 @@ server:
     # - "batch": coalesce concurrent writes via fsync'd db.Batch (crash-safe durability, fewer fsyncs under concurrency).
     # - "sync": commit each write via its own fsync'd db.Update (strictest durability, highest fsync rate).
     sync-mode: "periodic"
-    # Periodic db.Sync interval when sync-mode is "periodic" (Go duration string, minimum "100ms"; default: "5s").
-    sync-interval: "5s"
+    # Periodic db.Sync interval when sync-mode is "periodic" (Go duration string, minimum "100ms"; default: "30s").
+    sync-interval: "30s"
     # Skip redundant sliding-TTL rewrites (KVExpire and same-value CAS lease renewals) in local bbolt while
     # remaining TTL is at or above this fraction of the requested TTL.
     # Range: 0 (disabled, refresh on every hit) or (0, 1) (default: 0.5, skip rewrites until < 50% TTL remains).

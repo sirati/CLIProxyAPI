@@ -10,7 +10,7 @@ const (
 	DefaultKVStorePath                = "kv.db"
 	DefaultThoughtSignatureTTL        = 7 * 24 * time.Hour
 	DefaultKVStoreSyncMode            = KVStoreSyncModePeriodic
-	DefaultKVStoreSyncInterval        = 5 * time.Second
+	DefaultKVStoreSyncInterval        = 30 * time.Second
 	MinKVStoreSyncInterval            = 100 * time.Millisecond
 	DefaultKVStoreTTLRefreshThreshold = 0.5
 )

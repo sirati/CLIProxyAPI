@@ -278,6 +278,51 @@ func TestRequestLoggingMiddlewareCapturesLargeErrorRequestAndDeferredAPIRequest(
 	}
 }
 
+func TestRequestLoggingMiddlewareDoesNotSpoolLargeOKRequestBodyToDisk(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	logsDir := t.TempDir()
+	logger := logging.NewFileRequestLogger(false, logsDir, "", 10)
+	payload := bytes.Repeat([]byte("a"), int(maxErrorOnlyCapturedRequestBodyBytes*2))
+
+	router := gin.New()
+	router.Use(RequestLoggingMiddleware(logger))
+	router.POST("/v1/responses", func(c *gin.Context) {
+		body, errRead := io.ReadAll(c.Request.Body)
+		if errRead != nil {
+			t.Errorf("read body: %v", errRead)
+			c.Status(http.StatusInternalServerError)
+			return
+		}
+		if len(body) != len(payload) {
+			t.Errorf("body len = %d, want %d", len(body), len(payload))
+		}
+		entries, errReadDir := os.ReadDir(logsDir)
+		if errReadDir != nil {
+			t.Errorf("read logsDir in-flight: %v", errReadDir)
+		} else if len(entries) != 0 {
+			t.Errorf("large error-only request created disk entries in logsDir while in-flight: %v", entries)
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(payload))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("response status = %d, want %d", response.Code, http.StatusOK)
+	}
+	entries, errReadDir := os.ReadDir(logsDir)
+	if errReadDir != nil {
+		t.Fatalf("read logsDir after OK: %v", errReadDir)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("large OK request left files in logsDir: %v", entries)
+	}
+}
+
 func TestRequestLoggingMiddleware_StreamingResponsesUpstreamSections(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -1651,4 +1696,87 @@ func TestRequestLoggingMiddlewareIsolatesDeferredResponseAcrossStreamCancelAndGi
 			t.Fatalf("concurrent error log missing API RESPONSE 1:\n%s", logText)
 		}
 	})
+}
+
+func TestRequestLoggingMiddlewareReleasesMemoryOnStreaming200AndMarksMidStreamError(t *testing.T) {
+	logsDir := t.TempDir()
+	logger := logging.NewFileRequestLogger(false, logsDir, "", 10)
+	payload := bytes.Repeat([]byte("S"), 2<<20)
+
+	var (
+		capturedBeforeHeader int
+		capturedAfterHeader  int
+		capAfterHeader       int
+		completeAfterHeader  bool
+	)
+
+	router := gin.New()
+	router.Use(RequestLoggingMiddleware(logger))
+	router.POST("/v1/responses", func(c *gin.Context) {
+		if _, errRead := io.Copy(io.Discard, c.Request.Body); errRead != nil {
+			t.Errorf("read request body: %v", errRead)
+			return
+		}
+		capture, ok := c.Request.Body.(*deferredRequestBodyCapture)
+		if !ok || capture == nil {
+			t.Error("expected deferredRequestBodyCapture")
+			return
+		}
+		capturedBeforeHeader = capture.memBuf.Len()
+		c.Header("Content-Type", "text/event-stream")
+		c.Writer.WriteHeader(http.StatusOK)
+		capturedAfterHeader = capture.memBuf.Len()
+		capAfterHeader = capture.memBuf.Cap()
+		completeAfterHeader = capture.isComplete()
+		_, _ = c.Writer.Write([]byte("data: {\"type\":\"response.created\"}\n\n"))
+		c.Set("API_RESPONSE_ERROR", []*interfaces.ErrorMessage{
+			{
+				StatusCode: http.StatusBadGateway,
+				Error:      errors.New("mid-stream upstream disconnect"),
+			},
+		})
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if capturedBeforeHeader != len(payload) {
+		t.Fatalf("memBuf len before WriteHeader(200) = %d, want %d", capturedBeforeHeader, len(payload))
+	}
+	if capturedAfterHeader != 0 || capAfterHeader != 0 {
+		t.Fatalf("memBuf not released on streaming WriteHeader(200): len=%d cap=%d", capturedAfterHeader, capAfterHeader)
+	}
+	if !completeAfterHeader {
+		t.Fatal("expected capture.isComplete() to remain true after streaming memory release")
+	}
+
+	entries, errReadDir := os.ReadDir(logsDir)
+	if errReadDir != nil {
+		t.Fatalf("read logsDir: %v", errReadDir)
+	}
+	var errorLogPath string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "error-") && strings.HasSuffix(entry.Name(), ".log") {
+			errorLogPath = filepath.Join(logsDir, entry.Name())
+		}
+	}
+	if errorLogPath == "" {
+		t.Fatalf("expected error-*.log file, got entries=%v", entries)
+	}
+	content, errReadFile := os.ReadFile(errorLogPath)
+	if errReadFile != nil {
+		t.Fatalf("read error log: %v", errReadFile)
+	}
+	logText := string(content)
+	for _, want := range []string{
+		"[REQUEST BODY DROPPED: released after streaming 200 started]",
+		"=== API ERROR RESPONSE ===",
+		"mid-stream upstream disconnect",
+	} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("mid-stream error log missing %q:\n%s", want, logText)
+		}
+	}
 }
