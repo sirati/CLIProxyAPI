@@ -786,3 +786,189 @@ func TestWeeklyStarterRollbackOnFailureAndJitterCancel(t *testing.T) {
 		}
 	})
 }
+
+func TestWeeklyAGY3PUnstartedInitialDiscoveryAndStuckKVRecovery(t *testing.T) {
+	if err := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "state.db")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := kvstore.ShutdownLocal(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	var clockMu sync.Mutex
+	curNow := time.Date(2026, 12, 26, 19, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	advanceNow := func(d time.Duration) {
+		clockMu.Lock()
+		curNow = curNow.Add(d)
+		clockMu.Unlock()
+	}
+	restoreClock := antigravityrelay.SetQuotaClockForTest(getNow)
+	t.Cleanup(restoreClock)
+
+	cfg := &config.Config{}
+	cfg.Antigravity.Relay.Enabled = true
+	cfg.Routing.Agy3PWeeklyStarter = "claude-sonnet-5-5-low"
+
+	t.Run("starts_unstarted_3p_bucket_on_initial_discovery_and_deduplicates", func(t *testing.T) {
+		antigravityrelay.ResetQuotaForTest()
+		t.Cleanup(antigravityrelay.ResetQuotaForTest)
+
+		a := &Auth{ID: "agy-unstarted-new", Provider: "antigravity", Metadata: map[string]any{"email": "new3p@example.com"}}
+		m, _, g := newUsageGuardManager(t, "antigravity", "claude-sonnet-5-5-low", a)
+		m.SetConfig(cfg)
+		g.ctx = t.Context()
+		g.fiveHourNow = getNow
+		g.starterJitter = func() time.Duration { return 0 }
+		m.usageGuard = g
+
+		calls := make(chan string, 4)
+		m.SetWeeklyHarness(func(_ context.Context, authObj *Auth, model string) error {
+			calls <- authObj.ID + "/" + model
+			return nil
+		})
+		antigravityrelay.SetSummaryCallback(m.ObserveGeminiSummary)
+
+		// First-ever summary sees 3p-weekly at 100% with nil resetTime.
+		antigravityrelay.CaptureQuota(a.ID, antigravityrelay.MethodRetrieveUserQuotaSummary,
+			[]byte(`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":1},{"bucketId":"3p-5h","remainingFraction":1}]}]}`))
+		select {
+		case got := <-calls:
+			if got != "agy-unstarted-new/claude-sonnet-5-5-low" {
+				t.Fatalf("starter call = %q, want agy-unstarted-new/claude-sonnet-5-5-low", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("3p-weekly starter did not run on initial discovery of unstarted bucket")
+		}
+
+		// Subsequent unstarted poll 15 minutes later must not duplicate-trigger.
+		advanceNow(15 * time.Minute)
+		antigravityrelay.CaptureQuota(a.ID, antigravityrelay.MethodRetrieveUserQuotaSummary,
+			[]byte(`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":1},{"bucketId":"3p-5h","remainingFraction":1}]}]}`))
+		select {
+		case extra := <-calls:
+			t.Fatalf("unexpected duplicate starter within retry window: %s", extra)
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		// If the bucket is still unstarted 6 hours later, retry automatically.
+		advanceNow(weeklyUnstartedRetryInterval)
+		antigravityrelay.CaptureQuota(a.ID, antigravityrelay.MethodRetrieveUserQuotaSummary,
+			[]byte(`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":1},{"bucketId":"3p-5h","remainingFraction":1}]}]}`))
+		select {
+		case got := <-calls:
+			if got != "agy-unstarted-new/claude-sonnet-5-5-low" {
+				t.Fatalf("retry starter call = %q, want agy-unstarted-new/claude-sonnet-5-5-low", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("3p-weekly starter did not retry after weeklyUnstartedRetryInterval")
+		}
+	})
+
+	t.Run("recovers_from_legacy_stuck_zero_kv_entry_and_rolls_back_on_failure", func(t *testing.T) {
+		antigravityrelay.ResetQuotaForTest()
+		t.Cleanup(antigravityrelay.ResetQuotaForTest)
+
+		email := "stuck3p@example.com"
+		a := &Auth{ID: "agy-stuck-kv", Provider: "antigravity", Metadata: map[string]any{"email": email}}
+		m, _, g := newUsageGuardManager(t, "antigravity", "claude-sonnet-5-5-low", a)
+		m.SetConfig(cfg)
+		g.ctx = t.Context()
+		g.fiveHourNow = getNow
+		g.starterJitter = func() time.Duration { return 0 }
+		m.usageGuard = g
+
+		// Pre-seed the exact legacy KV value left behind by earlier builds when
+		// an account was discovered with 3p-weekly already unstarted.
+		client, ok := kvstore.LocalKVClient()
+		if !ok {
+			t.Fatal("expected local KV client")
+		}
+		kvKey := "weekly-starter:" + kvstore.HashKeyPart("antigravity/"+agy3PWeeklyChannel+"/"+email)
+		if _, err := client.KVSet(t.Context(), kvKey, []byte(`{"Used":0,"Reset":0}`), kvstore.KVSetOptions{}); err != nil {
+			t.Fatalf("KVSet seed failed: %v", err)
+		}
+
+		var attempts atomic.Int32
+		done := make(chan int32, 2)
+		m.SetWeeklyHarness(func(_ context.Context, _ *Auth, _ string) error {
+			n := attempts.Add(1)
+			done <- n
+			if n == 1 {
+				return errors.New("transient error on stuck recovery")
+			}
+			return nil
+		})
+		antigravityrelay.SetSummaryCallback(m.ObserveGeminiSummary)
+
+		antigravityrelay.CaptureQuota(a.ID, antigravityrelay.MethodRetrieveUserQuotaSummary,
+			[]byte(`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":1}]}]}`))
+		if got := <-done; got != 1 {
+			t.Fatalf("first attempt = %d, want 1", got)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, busy := g.jobs.Load(a.ID + "/claude-sonnet-5-5-low"); !busy {
+				break
+			}
+			runtime.Gosched()
+		}
+
+		// After rollback on failure, the next poll must retry immediately.
+		advanceNow(10 * time.Minute)
+		antigravityrelay.CaptureQuota(a.ID, antigravityrelay.MethodRetrieveUserQuotaSummary,
+			[]byte(`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":1}]}]}`))
+		select {
+		case got := <-done:
+			if got != 2 {
+				t.Fatalf("second attempt = %d, want 2", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("stuck 3p-weekly starter did not retry after transient failure rollback")
+		}
+	})
+
+	t.Run("skips_unsupported_catalog_and_already_running_zero_used_bucket", func(t *testing.T) {
+		antigravityrelay.ResetQuotaForTest()
+		t.Cleanup(antigravityrelay.ResetQuotaForTest)
+
+		freeAuth := &Auth{ID: "agy-free-no-claude", Provider: "antigravity", Metadata: map[string]any{"email": "free@example.com"}}
+		runningAuth := &Auth{ID: "agy-running-zero", Provider: "antigravity", Metadata: map[string]any{"email": "running0@example.com"}}
+		m, _, g := newUsageGuardManager(t, "antigravity", "claude-sonnet-5-5-low", freeAuth, runningAuth)
+		m.SetConfig(cfg)
+		g.ctx = t.Context()
+		g.fiveHourNow = getNow
+		g.starterJitter = func() time.Duration { return 0 }
+		m.usageGuard = g
+
+		calls := make(chan string, 2)
+		m.SetWeeklyHarness(func(_ context.Context, authObj *Auth, model string) error {
+			calls <- authObj.ID + "/" + model
+			return nil
+		})
+		antigravityrelay.SetSummaryCallback(m.ObserveGeminiSummary)
+
+		// freeAuth catalog only exposes Gemini models, not claude-sonnet-5-5-low.
+		antigravityrelay.CaptureQuota(freeAuth.ID, antigravityrelay.MethodFetchAvailableModels,
+			[]byte(`{"models":{"gemini-3-flash":{"quotaInfo":{"remainingFraction":1}}}}`))
+		antigravityrelay.CaptureQuota(freeAuth.ID, antigravityrelay.MethodRetrieveUserQuotaSummary,
+			[]byte(`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":1}]}]}`))
+
+		// runningAuth has a running future resetTime at 0% used on initial discovery.
+		futureReset := getNow().Add(48 * time.Hour).UTC().Format(time.RFC3339)
+		antigravityrelay.CaptureQuota(runningAuth.ID, antigravityrelay.MethodRetrieveUserQuotaSummary,
+			[]byte(`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":1,"resetTime":"`+futureReset+`"}]}]}`))
+
+		select {
+		case got := <-calls:
+			t.Fatalf("unexpected starter call for unsupported or already-running bucket: %s", got)
+		case <-time.After(100 * time.Millisecond):
+		}
+	})
+}

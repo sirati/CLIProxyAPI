@@ -28,6 +28,12 @@ const (
 	agy3PWeeklyChannel       = "3p-weekly"
 	weeklyStarterMaxJitterMS = 120_000
 	weeklyStarterMaxJitter   = time.Duration(weeklyStarterMaxJitterMS) * time.Millisecond
+
+	// weeklyUnstartedRetryInterval suppresses duplicate starts while waiting
+	// for a completed starter to appear in later quota polls, while still
+	// allowing automatic recovery if an Antigravity weekly bucket stays
+	// unstarted across a later cycle.
+	weeklyUnstartedRetryInterval = 6 * time.Hour
 )
 
 // weeklyStarterJitter returns a cryptographically random delay uniformly
@@ -66,8 +72,13 @@ func (m *Manager) agyUsageEnabled(a *Auth) bool {
 }
 
 type weeklyReading struct {
-	Used  float64
-	Reset int64
+	Used      float64
+	Reset     int64
+	StartedAt int64 `json:"StartedAt,omitempty"`
+}
+
+func isUnstartedAntigravityWeek(provider string, w weeklyReading) bool {
+	return provider == antigravityRelayProvider && w.Used == 0 && w.Reset == 0
 }
 
 func antigravitySummaryWeek(s antigravityrelay.SummaryQuota, bucketID string, now time.Time) *weeklyReading {
@@ -103,7 +114,7 @@ func (m *Manager) starterModel(a *Auth) string {
 
 func (m *Manager) starterModelForChannel(a *Auth, channel string) string {
 	cfg := m.runtimeConfigSnapshot()
-	if cfg == nil {
+	if cfg == nil || a == nil || RoutingStopped(a) {
 		return ""
 	}
 	if a.Provider == "codex" && channel == "" {
@@ -114,12 +125,19 @@ func (m *Manager) starterModelForChannel(a *Auth, channel string) string {
 		return model
 	}
 	if a.Provider == "antigravity" && m.agyUsageEnabled(a) {
+		var model string
 		if channel == agy3PWeeklyChannel {
-			return strings.TrimSpace(cfg.Routing.Agy3PWeeklyStarter)
+			model = strings.TrimSpace(cfg.Routing.Agy3PWeeklyStarter)
+		} else if channel == "" {
+			model = strings.TrimSpace(cfg.Routing.GeminiWeeklyStarter)
 		}
-		if channel == "" {
-			return strings.TrimSpace(cfg.Routing.GeminiWeeklyStarter)
+		if model == "" {
+			return ""
 		}
+		if supported, known := antigravityrelay.SupportsModel(a.ID, model); known && !supported {
+			return ""
+		}
+		return model
 	}
 	if a.Provider == "claude" && channel == "" {
 		return strings.TrimSpace(cfg.Routing.ClaudeWeeklyStarter)
@@ -187,7 +205,11 @@ func rollbackWeeklyClaim(claim weeklyClaim) {
 	}
 	rbCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if _, err := client.KVCompareAndSwap(rbCtx, claim.key, claim.savedRaw, true, claim.prevRaw, 0); err != nil {
+	restoreRaw := claim.prevRaw
+	if !claim.prevEx && len(restoreRaw) == 0 {
+		restoreRaw = []byte("{}")
+	}
+	if _, err := client.KVCompareAndSwap(rbCtx, claim.key, claim.savedRaw, true, restoreRaw, 0); err != nil {
 		log.WithError(err).Debug("weekly starter: failed to roll back claim")
 	}
 }
@@ -243,19 +265,58 @@ func (m *Manager) recordWeekChannelClaimAt(ctx context.Context, a *Auth, channel
 		return weeklyClaim{}, false
 	}
 	var old weeklyReading
-	if found && (json.Unmarshal(raw, &old) != nil || old == w) {
+	validOld := found && json.Unmarshal(raw, &old) == nil
+	unstartedAGY := isUnstartedAntigravityWeek(a.Provider, w)
+
+	var shouldStart bool
+	if validOld {
+		if weeklyReset(old, w, now) {
+			shouldStart = true
+		} else if unstartedAGY && old.Used == 0 && old.Reset == 0 {
+			// Start an already-recorded unstarted Antigravity weekly bucket
+			// (for example, added before starter support or discovered unstarted)
+			// once, with bounded retry if it still reads unstarted hours later.
+			shouldStart = old.StartedAt <= 0 || now.Sub(time.Unix(old.StartedAt, 0)) >= weeklyUnstartedRetryInterval
+		}
+	} else if unstartedAGY {
+		// Antigravity explicitly represents an unstarted weekly bucket with
+		// remainingFraction=1 and nil/elapsed resetTime (Used=0, Reset=0).
+		// Start it on initial discovery so it cannot deadlock behind
+		// running-first weekly routing.
+		shouldStart = true
+	}
+
+	stored := w
+	stored.StartedAt = 0
+	if unstartedAGY {
+		if shouldStart {
+			stored.StartedAt = now.Unix()
+			if stored.StartedAt <= 0 {
+				stored.StartedAt = 1
+			}
+		} else if validOld && old.Used == 0 && old.Reset == 0 && old.StartedAt > 0 {
+			stored.StartedAt = old.StartedAt
+		}
+	}
+	if validOld && old == stored {
 		return weeklyClaim{}, false
 	}
-	data, err := json.Marshal(w)
+	data, err := json.Marshal(stored)
 	if err != nil {
 		return weeklyClaim{}, false
 	}
 	// Claim the transition before launching, including across restart/handoff.
 	saved, err := client.KVCompareAndSwap(ctx, key, raw, found, data, 0)
-	if err != nil || !saved || !found || !weeklyReset(old, w, now) {
+	if err != nil || !saved || !shouldStart {
 		return weeklyClaim{}, false
 	}
-	return weeklyClaim{key: key, prevRaw: raw, prevEx: found, savedRaw: data}, true
+	prevRaw := raw
+	prevEx := found
+	if !validOld {
+		prevRaw = []byte(`{"Used":0,"Reset":0}`)
+		prevEx = true
+	}
+	return weeklyClaim{key: key, prevRaw: prevRaw, prevEx: prevEx, savedRaw: data}, true
 }
 
 func (m *Manager) runWeeklyHarness(ctx context.Context, g *usageGuard, a *Auth, usage bool) {
