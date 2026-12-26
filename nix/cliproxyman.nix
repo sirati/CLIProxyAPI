@@ -7,6 +7,7 @@
   hostPort ? 8317,
   peerPort ? 8318,
   stateDir ? "/var/lib/cliproxyapi-container",
+  logDir ? "",
   allowedUsers ? [ ],
   allowedGroups ? [ ],
   cliProxyPackage,
@@ -114,6 +115,7 @@ let
       pkgs.gnugrep
       pkgs.gnused
       pkgs.jq
+      pkgs.systemd
       pkgs.wl-clipboard
       pkgs.xclip
     ];
@@ -123,6 +125,7 @@ let
       HELPER=${lib.escapeShellArg (lib.getExe helper)}
       HOST_PORT=${toString hostPort}
       BASE_URL="http://127.0.0.1:$HOST_PORT"
+      LOG_DIR=${lib.escapeShellArg logDir}
       ALLOWED_USERS=(${allowedUsersStr})
       ALLOWED_GROUPS=(${allowedGroupsStr})
 
@@ -493,6 +496,7 @@ cliproxyman - manage the isolated CLIProxyAPI container and local harness config
 Usage:
   cliproxyman join-tailscale [tailscale up args...]   Join the container's dedicated Tailscale instance
   cliproxyman status                                  Show container, CLIProxyAPI, and Tailscale status
+  cliproxyman logs [journalctl args...]               Read mirrored container logs directly without sudo
   cliproxyman auto-configure [all|agy|claude|codex]   Interactively configure harnesses to use CLIProxy
   cliproxyman restore-configure [all|agy|claude|codex] Restore previous harness configurations
   cliproxyman guide-configure [all|agy|claude|codex]  Show manual setup steps and optionally deliver secrets
@@ -516,6 +520,21 @@ EOF
           ;;
         status)
           run_helper status
+          ;;
+        logs)
+          if [ -z "$LOG_DIR" ] || [ ! -d "$LOG_DIR" ]; then
+            echo "Container log mirror is not available at ''${LOG_DIR:-<unconfigured>}." >&2
+            echo "Enable services.cliproxyapi-container.logMirror.enable and list your user in allowedUsers/allowedGroups." >&2
+            exit 1
+          fi
+          if [ ! -r "$LOG_DIR" ]; then
+            echo "Permission denied reading $LOG_DIR. Ensure your user/group is listed in allowedUsers/allowedGroups." >&2
+            exit 1
+          fi
+          if [ "$#" -eq 0 ]; then
+            exec journalctl -D "$LOG_DIR" -u cliproxyapi.service -n 100 --no-pager
+          fi
+          exec journalctl -D "$LOG_DIR" "$@"
           ;;
         auto-configure)
           ensure_access
@@ -583,7 +602,7 @@ EOF
       cur="''${COMP_WORDS[COMP_CWORD]}"
       prev="''${COMP_WORDS[COMP_CWORD-1]}"
 
-      local subcommands="join-tailscale status auto-configure restore-configure guide-configure secrets login help"
+      local subcommands="join-tailscale status logs auto-configure restore-configure guide-configure secrets login help"
       if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$subcommands" -- "$cur") )
         return 0
@@ -632,6 +651,10 @@ EOF
           ;;
         join-tailscale)
           COMPREPLY=( $(compgen -W "--auth-key= --hostname= --accept-dns=false --accept-routes --reset --qr" -- "$cur") )
+          return 0
+          ;;
+        logs)
+          COMPREPLY=( $(compgen -W "-u -n -f --since --until -p -g -o --no-pager cliproxyapi.service cliproxyapi-bridge.service tailscaled.service" -- "$cur") )
           return 0
           ;;
       esac

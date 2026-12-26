@@ -28,6 +28,50 @@ let
   bridgeContainerDir = "/run/cliproxyapi-bridge";
   bridgeSocketContainer = "${bridgeContainerDir}/api.sock";
   handoffSocket = "/run/cliproxyapi/handoff.sock";
+  logMirrorCursorFile = "${cfg.stateDir}/.journal-export-cursor";
+  logDirACLs = lib.concatStringsSep "," (
+    (map (u: "u:${u}:r-x,d:u:${u}:r-X") cfg.allowedUsers)
+    ++ (map (g: "g:${g}:r-x,d:g:${g}:r-X") cfg.allowedGroups)
+  );
+  logFileACLs = lib.concatStringsSep "," (
+    (map (u: "u:${u}:r-X") cfg.allowedUsers) ++ (map (g: "g:${g}:r-X") cfg.allowedGroups)
+  );
+  logMirrorGetter = pkgs.writeShellApplication {
+    name = "cliproxyapi-log-mirror-getter-${cfg.containerName}";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.systemd
+    ];
+    text = ''
+      set -euo pipefail
+      container=${lib.escapeShellArg cfg.containerName}
+      cursor_file=${lib.escapeShellArg logMirrorCursorFile}
+
+      # Wait briefly if systemd-machined or the container journal is still initializing.
+      for _ in $(seq 1 30); do
+        if journalctl -M "$container" -n 0 >/dev/null 2>&1; then
+          break
+        fi
+        sleep 1
+      done
+
+      args=(-M "$container" -f -o export --cursor-file="$cursor_file")
+      if [ ! -s "$cursor_file" ]; then
+        args+=(--since=${lib.escapeShellArg cfg.logMirror.initialLookback})
+      fi
+      exec journalctl "''${args[@]}"
+    '';
+  };
+  logMirrorService = pkgs.writeShellScript "cliproxyapi-log-mirror-${cfg.containerName}" ''
+    exec ${pkgs.systemd}/lib/systemd/systemd-journal-remote \
+      --split-mode=none \
+      --compress=yes \
+      --max-use=${lib.escapeShellArg cfg.logMirror.maxUse} \
+      --max-file-size=${lib.escapeShellArg cfg.logMirror.maxFileSize} \
+      --max-files=${toString cfg.logMirror.maxFiles} \
+      --output=${lib.escapeShellArg "${cfg.logMirror.dir}/system.journal"} \
+      --getter=${lib.escapeShellArg (lib.getExe logMirrorGetter)}
+  '';
   cliArgs = lib.escapeShellArgs (
     [
       "-config"
@@ -148,6 +192,7 @@ let
       allowedUsers
       allowedGroups
       ;
+    logDir = if cfg.logMirror.enable then cfg.logMirror.dir else "";
     cliProxyPackage = cfg.package;
   };
 
@@ -316,6 +361,55 @@ in
       description = "Persistent host directory holding container config, auths, and root-only secrets.";
     };
 
+    logMirror = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = cfg.allowedUsers != [ ] || cfg.allowedGroups != [ ];
+        defaultText = lib.literalExpression "config.services.cliproxyapi-container.allowedUsers != [ ] || config.services.cliproxyapi-container.allowedGroups != [ ]";
+        description = ''
+          Mirror the container's systemd journal into a host directory readable
+          via POSIX ACLs by allowedUsers and allowedGroups without sudo or
+          host-wide systemd-journal access. Runs as a separate host service so
+          enabling it never restarts the container.
+        '';
+      };
+
+      dir = lib.mkOption {
+        type = lib.types.str;
+        default =
+          if cfg.containerName == "cliproxyapi" then
+            "/var/log/cliproxyapi"
+          else
+            "/var/log/cliproxyapi-${cfg.containerName}";
+        defaultText = lib.literalExpression ''"/var/log/cliproxyapi" (or "/var/log/cliproxyapi-<containerName>")'';
+        description = "Host directory holding the read-only mirrored container journal files.";
+      };
+
+      maxUse = lib.mkOption {
+        type = lib.types.str;
+        default = "256M";
+        description = "Maximum disk space used by the mirrored container journal.";
+      };
+
+      maxFileSize = lib.mkOption {
+        type = lib.types.str;
+        default = "32M";
+        description = "Maximum size of each individual mirrored journal file before rotation.";
+      };
+
+      maxFiles = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 16;
+        description = "Maximum number of rotated mirrored journal files to keep.";
+      };
+
+      initialLookback = lib.mkOption {
+        type = lib.types.str;
+        default = "7 days ago";
+        description = "Initial journalctl --since lookback when seeding a fresh mirror with no saved cursor.";
+      };
+    };
+
     tailscaleStateDir = lib.mkOption {
       type = lib.types.str;
       default = "/var/lib/cliproxyapi-container/tailscale";
@@ -419,12 +513,53 @@ in
       '';
     };
 
-    # Persistent host state directories (root-only) and Unix bridge runtime directory.
+    # Persistent host state directories (root-only), Unix bridge runtime
+    # directory, and optional unprivileged journal mirror directory with POSIX
+    # ACLs scoped strictly to allowedUsers / allowedGroups.
     systemd.tmpfiles.rules = [
       "d ${cfg.stateDir} 0700 root root -"
       "d ${cfg.tailscaleStateDir} 0700 root root -"
       "d ${bridgeHostDir} 0755 root root -"
-    ];
+    ]
+    ++ lib.optionals cfg.logMirror.enable (
+      [ "d ${cfg.logMirror.dir} 0750 root root -" ]
+      ++ lib.optionals (logDirACLs != "") [
+        "a+ ${cfg.logMirror.dir} - - - - ${logDirACLs}"
+        "A+ ${cfg.logMirror.dir} - - - - ${logFileACLs}"
+      ]
+    );
+
+    # Host-side unprivileged journal mirror for the container. Streams the
+    # container journal into cfg.logMirror.dir/system.journal (mode 0640,
+    # inheriting the directory's default POSIX ACLs) so allowedUsers can run
+    # `journalctl -D <dir>` or `cliproxyman logs` without sudo or host-wide
+    # systemd-journal membership, without restarting container@<name>.
+    systemd.services."cliproxyapi-log-mirror-${cfg.containerName}" = lib.mkIf cfg.logMirror.enable {
+      description = "Unprivileged journal mirror for CLIProxyAPI container (${cfg.containerName})";
+      wantedBy = [ "multi-user.target" ];
+      after = [
+        "container@${cfg.containerName}.service"
+        "systemd-machined.service"
+      ];
+      bindsTo = [ "container@${cfg.containerName}.service" ];
+      serviceConfig = {
+        Type = "simple";
+        ExecStart = "${logMirrorService}";
+        Restart = "always";
+        RestartSec = 5;
+        KillMode = "mixed";
+        TimeoutStopSec = 15;
+        # Must remain false so /var/log/journal/<machine-id> -> /tmp/nspawn-root-*
+        # symlinks resolve inside journalctl -M <container>.
+        PrivateTmp = false;
+        ProtectHome = true;
+        ProtectSystem = "strict";
+        ReadWritePaths = [
+          cfg.logMirror.dir
+          cfg.stateDir
+        ];
+      };
+    };
 
     # Provide internet egress for the container's private network namespace.
     networking.nat = lib.mkIf cfg.enableNat {
