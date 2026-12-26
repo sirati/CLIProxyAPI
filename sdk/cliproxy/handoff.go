@@ -50,6 +50,11 @@ type HandoffConfig struct {
 	Status *os.File
 }
 
+type earlyHandoffItem struct {
+	msg   sdkhandoff.Message
+	files []*os.File
+}
+
 type serviceHandoff struct {
 	cfg HandoffConfig
 
@@ -61,9 +66,17 @@ type serviceHandoff struct {
 	cooldown        []coreauth.CooldownStateRecord
 	usageQueue      []redisqueue.HandoffQueueItem
 	earlyEvents     []sdkhandoff.Message
+	earlyItems      []earlyHandoffItem
 
 	// Old side.
 	takeoverMu sync.Mutex
+}
+
+func (h *serviceHandoff) closeEarlyItems() {
+	for _, item := range h.earlyItems {
+		closeFiles(item.files)
+	}
+	h.earlyItems = nil
 }
 
 // EnableHandoff turns on seamless upgrades; call it before Run.
@@ -123,6 +136,7 @@ func (s *Service) beginHandoffTakeover() error {
 	for {
 		msg, files, errRecv := ctrl.Recv()
 		if errRecv != nil {
+			h.closeEarlyItems()
 			return fmt.Errorf("handoff: receiving state: %w", errRecv)
 		}
 		switch msg.Type {
@@ -134,9 +148,11 @@ func (s *Service) beginHandoffTakeover() error {
 		case sdkhandoff.TypeItem:
 		default:
 			closeFiles(files)
+			h.closeEarlyItems()
 			return fmt.Errorf("handoff: unexpected %s before the state ended", msg.Type)
 		}
 		if errItem := h.receiveStateItem(msg, files); errItem != nil {
+			h.closeEarlyItems()
 			return errItem
 		}
 	}
@@ -174,6 +190,9 @@ func (h *serviceHandoff) receiveStateItem(msg sdkhandoff.Message, files []*os.Fi
 	case sdkhandoff.KindStateUsageQueue:
 		closeFiles(files)
 		return msg.Decode(&h.usageQueue)
+	case sdkhandoff.KindConnHTTP1, sdkhandoff.KindConnWSResponses:
+		h.earlyItems = append(h.earlyItems, earlyHandoffItem{msg: msg, files: files})
+		return nil
 	default:
 		closeFiles(files)
 		log.Warnf("handoff: ignoring state item %s", msg.Kind)
@@ -220,6 +239,7 @@ func (s *Service) startHandoff(ctx context.Context) {
 	}
 	if h.ctrl != nil {
 		if errFault := handoffFault("before-ready"); errFault != nil {
+			h.closeEarlyItems()
 			s.reportTakeover(errFault)
 			_ = h.ctrl.Close()
 			os.Exit(1)
@@ -237,11 +257,23 @@ func (s *Service) startHandoff(ctx context.Context) {
 			log.Warnf("handoff: notify systemd: %v", errBarrier)
 		}
 		if errReady := h.ctrl.Send(sdkhandoff.Message{Type: sdkhandoff.TypeReady}); errReady != nil {
+			h.closeEarlyItems()
 			s.reportTakeover(fmt.Errorf("handoff: ready: %w", errReady))
 			return
 		}
 		log.Info("handoff: serving; the previous process is draining")
 		s.reportTakeover(nil)
+		earlyItems := h.earlyItems
+		h.earlyItems = nil
+		for _, item := range earlyItems {
+			if s.server == nil {
+				closeFiles(item.files)
+				continue
+			}
+			if errAdopt := s.server.AdoptHandoffItem(ctx, item.msg, item.files); errAdopt != nil {
+				log.Errorf("handoff: adopting early %s: %v", item.msg.Kind, errAdopt)
+			}
+		}
 		go s.adoptFromOldProcess(ctx, h.ctrl)
 	} else {
 		_ = handoff.Notify("READY=1")
@@ -258,6 +290,9 @@ func (s *Service) startHandoff(ctx context.Context) {
 }
 
 func (s *Service) reportTakeover(err error) {
+	if err != nil {
+		s.handoff.closeEarlyItems()
+	}
 	status := s.handoff.cfg.Status
 	if status == nil {
 		return
