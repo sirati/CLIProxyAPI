@@ -597,10 +597,14 @@ disable prompts.
 
 A fresh weekly reading going from used to entirely unused triggers two
 billable turns, "Hi" and then "How are you doing?" in the same conversation.
-The first reading only establishes a baseline. The local KV store records the
-transition before launch so restarts cannot repeat it. A confirmed Codex credit
-used for a waiting request suppresses the extra conversation. Five-hour,
-monthly and model-specific readings do not start a week.
+For Codex, the first reading only establishes a baseline; for Antigravity
+channels (`gemini-weekly` and `3p-weekly`), an explicitly unstarted full bucket
+(100% remaining with no active reset timestamp) also starts automatically on
+eligible accounts whose catalog supports the configured starter model. The local
+KV store records the claim before launch so restarts cannot repeat it. A
+confirmed Codex credit used for a waiting request suppresses the extra
+conversation. Five-hour, monthly and model-specific readings do not start a
+week.
 
 The server requires Codex on PATH and, for AGY, the NixOS
 `/run/wrappers/bin/agy-namespace` launcher and an enabled relay. Each CLI gets

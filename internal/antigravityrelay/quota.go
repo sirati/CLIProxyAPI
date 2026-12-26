@@ -639,11 +639,13 @@ func sameQuotaBucket(failed, candidate ModelQuota) bool {
 	return failed.RemainingFraction == nil && candidate.RemainingFraction == nil
 }
 
+var effortTierSuffixes = []string{"-low", "-medium", "-high", "-xhigh"}
+
 func effortSiblingModels(modelKey string) []string {
 	out := []string{modelKey}
-	for _, suffix := range []string{"-low", "-medium", "-high", "-xhigh"} {
+	for _, suffix := range effortTierSuffixes {
 		if stem, ok := strings.CutSuffix(modelKey, suffix); ok && stem != "" {
-			for _, siblingSuffix := range []string{"-low", "-medium", "-high", "-xhigh"} {
+			for _, siblingSuffix := range effortTierSuffixes {
 				cand := stem + siblingSuffix
 				if !slices.Contains(out, cand) {
 					out = append(out, cand)
@@ -653,6 +655,53 @@ func effortSiblingModels(modelKey string) []string {
 		}
 	}
 	return out
+}
+
+// SupportsModel reports whether the last observed fetchAvailableModels catalog
+// for authID exposes model (or an effort sibling / stem when appropriate).
+// When no catalog has been captured yet, known is false and supported is true.
+func SupportsModel(authID, model string) (supported bool, known bool) {
+	authID = strings.TrimSpace(authID)
+	modelKey := strings.ToLower(strings.TrimSpace(model))
+	if authID == "" || modelKey == "" {
+		return true, false
+	}
+	quotaMu.Lock()
+	snap := entryLocked(authID).snapshot
+	items := slices.Clone(snap.Models.Items)
+	quotaMu.Unlock()
+	if len(items) == 0 {
+		return true, false
+	}
+	hasExplicitEffort := false
+	stem := modelKey
+	for _, suffix := range effortTierSuffixes {
+		if cut, ok := strings.CutSuffix(modelKey, suffix); ok && cut != "" {
+			hasExplicitEffort = true
+			stem = cut
+			break
+		}
+	}
+	siblings := effortSiblingModels(modelKey)
+	for _, item := range items {
+		itemKey := strings.ToLower(strings.TrimSpace(item.Model))
+		if itemKey == "" {
+			continue
+		}
+		if itemKey == modelKey {
+			return true, true
+		}
+		if hasExplicitEffort {
+			if itemKey == stem {
+				return true, true
+			}
+			continue
+		}
+		if slices.Contains(siblings, itemKey) {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 func matchingSummaryBucket(summary SummaryQuota, resetAt time.Time, failedItem *ModelQuota) (string, *float64) {
