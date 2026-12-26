@@ -10,6 +10,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -306,6 +307,22 @@ func (m *Manager) observeAuthQuotaForScheduler(auth *Auth, model string, now tim
 	}
 	if cw := UnwrapClaudeWeeklyResetFirstSelector(m.Selector()); cw != nil {
 		cw.ObserveAuthQuota(auth, model, now)
+	}
+}
+
+// observeTurnForScheduler feeds a completed inference turn (including sticky
+// cache hits and preferred-account resumes) into the active weekly+5h
+// selector's sticky load tracker so projected burn tracks real traffic with
+// zero quota-poll lag.
+func (m *Manager) observeTurnForScheduler(auth *Auth, model string, opts cliproxyexecutor.Options, now time.Time) {
+	if m == nil || auth == nil || strings.TrimSpace(model) == "" {
+		return
+	}
+	if opts.Passthrough != nil && (opts.Passthrough.API == antigravityrelay.APIUserinfo || !antigravityrelay.GenerateMethod(opts.Passthrough.Call)) {
+		return
+	}
+	if cw := UnwrapClaudeWeeklyResetFirstSelector(m.Selector()); cw != nil {
+		cw.ObserveTurn(auth, model, canonicalSessionIDForTracking(opts), now)
 	}
 }
 

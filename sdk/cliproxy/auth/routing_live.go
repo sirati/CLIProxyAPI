@@ -132,30 +132,34 @@ type LiveRoutingMember struct {
 // LiveMemberQuotaState exposes the exact dual-window weekly + 5h inputs and
 // scoring breakdown used by ClaudeWeeklyResetFirstSelector.
 type LiveMemberQuotaState struct {
-	Bucket               string     `json:"bucket"`
-	ObservedAt           *time.Time `json:"observed_at,omitempty"`
-	Exhausted            bool       `json:"exhausted,omitempty"`
-	WeeklyRunning        bool       `json:"weekly_running"`
-	WeeklyResetAt        *time.Time `json:"weekly_reset_at,omitempty"`
-	WeeklyRemaining      *float64   `json:"weekly_remaining,omitempty"`
-	WeeklyDeltaHours     *float64   `json:"weekly_delta_hours,omitempty"`
-	InWeeklyCohort       bool       `json:"in_weekly_cohort"`
-	HasFiveHour          bool       `json:"has_five_hour"`
-	FiveHourRunning      bool       `json:"five_hour_running"`
-	FiveHourResetAt      *time.Time `json:"five_hour_reset_at,omitempty"`
-	FiveHourRemaining    *float64   `json:"five_hour_remaining,omitempty"`
-	BurnRatePerHour      *float64   `json:"burn_rate_per_hour,omitempty"`
-	TargetRatePerHour    *float64   `json:"target_rate_per_hour,omitempty"`
-	PacingRho            *float64   `json:"pacing_rho,omitempty"`
-	PendingStart         bool       `json:"pending_start,omitempty"`
-	UnstartedFiveHour    bool       `json:"unstarted_five_hour,omitempty"`
-	TinyHeadroomScaled   bool       `json:"tiny_headroom_scaled,omitempty"`
-	FinishingSoonBoosted bool       `json:"finishing_soon_boosted,omitempty"`
-	UDeadline            *float64   `json:"u_deadline,omitempty"`
-	M5h                  *float64   `json:"m_5h,omitempty"`
-	Score                *float64   `json:"score,omitempty"`
-	FableReserved        bool       `json:"fable_reserved,omitempty"`
-	FreeTier             bool       `json:"free_tier,omitempty"`
+	Bucket                   string     `json:"bucket"`
+	ObservedAt               *time.Time `json:"observed_at,omitempty"`
+	Exhausted                bool       `json:"exhausted,omitempty"`
+	WeeklyRunning            bool       `json:"weekly_running"`
+	WeeklyResetAt            *time.Time `json:"weekly_reset_at,omitempty"`
+	WeeklyRemaining          *float64   `json:"weekly_remaining,omitempty"`
+	WeeklyDeltaHours         *float64   `json:"weekly_delta_hours,omitempty"`
+	InWeeklyCohort           bool       `json:"in_weekly_cohort"`
+	HasFiveHour              bool       `json:"has_five_hour"`
+	FiveHourRunning          bool       `json:"five_hour_running"`
+	FiveHourResetAt          *time.Time `json:"five_hour_reset_at,omitempty"`
+	FiveHourRemaining        *float64   `json:"five_hour_remaining,omitempty"`
+	EffectiveFiveHourRem     *float64   `json:"effective_five_hour_remaining,omitempty"`
+	BurnRatePerHour          *float64   `json:"burn_rate_per_hour,omitempty"`
+	ObservedBurnRatePerHour  *float64   `json:"observed_burn_rate_per_hour,omitempty"`
+	CommittedBurnRatePerHour *float64   `json:"committed_burn_rate_per_hour,omitempty"`
+	EffectiveActiveSessions  *float64   `json:"effective_active_sessions,omitempty"`
+	TargetRatePerHour        *float64   `json:"target_rate_per_hour,omitempty"`
+	PacingRho                *float64   `json:"pacing_rho,omitempty"`
+	PendingStart             bool       `json:"pending_start,omitempty"`
+	UnstartedFiveHour        bool       `json:"unstarted_five_hour,omitempty"`
+	TinyHeadroomScaled       bool       `json:"tiny_headroom_scaled,omitempty"`
+	FinishingSoonBoosted     bool       `json:"finishing_soon_boosted,omitempty"`
+	UDeadline                *float64   `json:"u_deadline,omitempty"`
+	M5h                      *float64   `json:"m_5h,omitempty"`
+	Score                    *float64   `json:"score,omitempty"`
+	FableReserved            bool       `json:"fable_reserved,omitempty"`
+	FreeTier                 bool       `json:"free_tier,omitempty"`
 }
 
 const maxSessionsPerAuthInLiveSnapshot = 32
@@ -697,25 +701,69 @@ func (m *Manager) evaluateLivePool(
 				idx       int
 				breakdown weeklyScoreBreakdown
 			}
-			cohortItems := make([]scoredItem, 0, len(rankedIdx))
+			cohortCands := make([]scoredWeeklyCandidate, 0, len(rankedIdx))
+			cohortEvalIdxs := make([]int, 0, len(rankedIdx))
+			deferredEvalIdxs := make([]int, 0)
 			for _, idx := range rankedIdx {
 				ev := evals[idx]
-				bd := evaluateWeeklyCohortScore(tracker, ev.auth.ID, ev.snap, minReset, now)
 				if ev.snap.WeeklyResetAt.Sub(minReset) <= weeklyCohortMaxSpread {
-					cohortItems = append(cohortItems, scoredItem{idx: idx, breakdown: bd})
+					cohortCands = append(cohortCands, scoredWeeklyCandidate{auth: ev.auth, snap: ev.snap})
+					cohortEvalIdxs = append(cohortEvalIdxs, idx)
 				} else {
-					bdCopy := bd
-					outcomes[idx] = liveMemberOutcome{
-						state:     "deferred_cohort",
-						reason:    fmt.Sprintf("Resets +%.1fh after earliest (>12h cohort)", bd.WeeklyDeltaHours),
-						inCohort:  false,
-						breakdown: &bdCopy,
+					deferredEvalIdxs = append(deferredEvalIdxs, idx)
+				}
+			}
+
+			cal := tracker.CalibrateStickyPool(cohortCands, now)
+			cohortBreakdowns := make([]weeklyScoreBreakdown, len(cohortCands))
+			cohortItems := make([]scoredItem, len(cohortCands))
+			for pos, c := range cohortCands {
+				bd := evaluateWeeklyCohortScoreWithCalibration(tracker, c.auth.ID, c.snap, minReset, cal, now)
+				if len(cohortCands) == 1 {
+					bd.Score = 1
+				}
+				cohortBreakdowns[pos] = bd
+				cohortItems[pos] = scoredItem{idx: cohortEvalIdxs[pos], breakdown: bd}
+			}
+			for _, idx := range deferredEvalIdxs {
+				ev := evals[idx]
+				bd := evaluateWeeklyCohortScoreWithCalibration(tracker, ev.auth.ID, ev.snap, minReset, cal, now)
+				bdCopy := bd
+				outcomes[idx] = liveMemberOutcome{
+					state:     "deferred_cohort",
+					reason:    fmt.Sprintf("Resets +%.1fh after earliest (>12h cohort)", bd.WeeklyDeltaHours),
+					inCohort:  false,
+					breakdown: &bdCopy,
+				}
+			}
+
+			// Determine exact next new-session winner (read-only peek of gated deficit
+			// state) and compute expected new-session share across competitive peers.
+			winnerPos := selectCohortCandidateIndex(tracker, cohortCands, cohortBreakdowns, false)
+			winnerEvalIdx := cohortEvalIdxs[winnerPos]
+			_, activePos := competitiveDeficitIndices(cohortCands, cohortBreakdowns)
+			shareByEvalIdx := make(map[int]float64, len(activePos))
+			if len(activePos) > 1 {
+				totW := 0.0
+				for _, p := range activePos {
+					sc := max(1e-9, cohortBreakdowns[p].Score)
+					totW += sc * sc
+				}
+				if totW > 0 {
+					for _, p := range activePos {
+						sc := max(1e-9, cohortBreakdowns[p].Score)
+						shareByEvalIdx[cohortEvalIdxs[p]] = math.Round((sc*sc)/totW*1000) / 10
 					}
 				}
 			}
 
-			// Sort cohort in exact selection order (highest score, then earliest reset, then ID).
+			// Sort cohort with the predicted next winner first, then remaining by score,
+			// earliest weekly reset, and ID.
 			sort.Slice(cohortItems, func(i, j int) bool {
+				iWin, jWin := cohortItems[i].idx == winnerEvalIdx, cohortItems[j].idx == winnerEvalIdx
+				if iWin != jWin {
+					return iWin
+				}
 				si, sj := cohortItems[i].breakdown.Score, cohortItems[j].breakdown.Score
 				if si != sj {
 					return si > sj
@@ -731,6 +779,11 @@ func (m *Manager) evaluateLivePool(
 				bdCopy := item.breakdown
 				st := "cohort"
 				reason := fmt.Sprintf("In 12h cohort (score %.2f)", bdCopy.Score)
+				var sharePtr *float64
+				if pct, okShare := shareByEvalIdx[item.idx]; okShare {
+					p := pct
+					sharePtr = &p
+				}
 				if pos == 0 {
 					st = "next"
 					if usingReserved {
@@ -747,6 +800,7 @@ func (m *Manager) evaluateLivePool(
 					state:     st,
 					rank:      pos + 1,
 					reason:    reason,
+					share:     sharePtr,
 					inCohort:  true,
 					breakdown: &bdCopy,
 				}
@@ -1091,11 +1145,21 @@ func buildLiveMemberQuotaState(
 		qs.FinishingSoonBoosted = bd.FinishingSoonBoosted
 		if snap.HasFiveHour {
 			burn := roundFloat(bd.BurnRatePerHour, 4)
+			obsBurn := roundFloat(bd.ObservedBurnRatePerHour, 4)
+			commitBurn := roundFloat(bd.CommittedBurnRatePerHour, 4)
+			effSess := roundFloat(bd.EffectiveActiveSessions, 2)
 			target := roundFloat(bd.TargetRatePerHour, 4)
 			rho := roundFloat(bd.PacingRho, 3)
 			qs.BurnRatePerHour = &burn
+			qs.ObservedBurnRatePerHour = &obsBurn
+			qs.CommittedBurnRatePerHour = &commitBurn
+			qs.EffectiveActiveSessions = &effSess
 			qs.TargetRatePerHour = &target
 			qs.PacingRho = &rho
+			if snap.FiveHourRunning && !snap.FiveHourResetAt.IsZero() {
+				effRem := roundFloat(clamp01(bd.EffectiveFiveHourRem), 4)
+				qs.EffectiveFiveHourRem = &effRem
+			}
 		}
 	} else if snap.HasFiveHour && tracker != nil {
 		burn := roundFloat(tracker.EstimateBurnRatePerHour(authID, snap, now), 4)

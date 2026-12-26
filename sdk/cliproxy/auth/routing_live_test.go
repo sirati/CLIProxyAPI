@@ -145,9 +145,15 @@ func TestLiveRoutingSnapshot_ClaudeCohortFableAndSessions(t *testing.T) {
 		t.Fatalf("expected authFable fable_reserved for sonnet, got %+v", byID[authFable.ID])
 	}
 
-	// Verify Pick agrees with NextAuthID and inspection did not inject pending picks.
-	if st, ok := cw.ensureTracker().states[quotaBucketKey{provider: "claude", authID: authSoon.ID, bucket: "default"}]; ok && len(st.pendingPicks) > 0 {
-		t.Fatalf("expected zero pendingPicks after read-only snapshot, got %d", len(st.pendingPicks))
+	// Verify Pick agrees with NextAuthID and inspection did not inject pending picks,
+	// committed picks, or deficit mutations.
+	if st, ok := cw.ensureTracker().states[quotaBucketKey{provider: "claude", authID: authSoon.ID, bucket: "default"}]; ok {
+		if len(st.pendingPicks) > 0 || len(st.committedPicks) > 0 || st.deficit != 0 {
+			t.Fatalf("expected zero tracker mutations after read-only snapshot, got pending=%d committed=%d deficit=%v", len(st.pendingPicks), len(st.committedPicks), st.deficit)
+		}
+	}
+	if byID[authSoon.ID].Quota == nil || byID[authSoon.ID].Quota.EffectiveFiveHourRem == nil || byID[authSoon.ID].Quota.ObservedBurnRatePerHour == nil || byID[authSoon.ID].Quota.EffectiveActiveSessions == nil {
+		t.Fatalf("expected extended sticky breakdown fields on 5h member quota, got %+v", byID[authSoon.ID].Quota)
 	}
 	picked, errPick := cw.Pick(ctx, "claude", "claude-sonnet-4-6", cliproxyexecutor.Options{}, []*Auth{authSoon, authPeer, authLate, authFable})
 	if errPick != nil || picked == nil || picked.ID != snap.ModelRoute.NextAuthID {
