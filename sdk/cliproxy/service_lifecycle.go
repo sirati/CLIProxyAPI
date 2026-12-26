@@ -149,11 +149,20 @@ func (s *Service) Run(ctx context.Context) error {
 	s.server = api.NewServer(cfg, s.coreManager, s.accessManager, s.configPath, s.serverOptions...)
 	s.attachHandoffServer()
 	s.syncPluginRuntimeConfig(ctx)
+	s.configRuntimeMu.Lock()
 	if homeEnabled {
-		s.configRuntimeMu.Lock()
 		s.syncPluginModelRuntime(ctx)
-		s.configRuntimeMu.Unlock()
+	} else if s.coreManager != nil {
+		// Register loaded file and config API-key models before s.server.Start()
+		// begins accepting connections on a fresh or inherited handoff listener.
+		if s.pluginHost != nil {
+			s.syncPluginModelRuntime(ctx)
+		} else {
+			s.registerModelsForAuthBatch(ctx, s.coreManager.List())
+			s.coreManager.RefreshSchedulerAll()
+		}
 	}
+	s.configRuntimeMu.Unlock()
 
 	if s.authManager == nil {
 		s.authManager = newDefaultAuthManager()
