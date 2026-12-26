@@ -666,3 +666,382 @@ func TestWeekly5hScheduler_FreeTierAntigravityStillPreferred(t *testing.T) {
 		t.Fatalf("picked %q, want ag-free (free-tier preference must be preserved)", picked.ID)
 	}
 }
+
+func TestWeekly5hScheduler_StickyStartupBurstSpreadsAcrossCloseCohort(t *testing.T) {
+	antigravityrelay.ResetQuotaForTest()
+	antigravityrelay.ResetIsolationForTest()
+	t.Cleanup(func() {
+		antigravityrelay.ResetQuotaForTest()
+		antigravityrelay.ResetIsolationForTest()
+	})
+
+	curNow := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	restoreClock := antigravityrelay.SetQuotaClockForTest(func() time.Time { return curNow })
+	t.Cleanup(restoreClock)
+
+	// Two accounts in the same 12h cohort (36h vs 40h left, both running 5h with
+	// 90% remaining and 4h left) receive a rapid burst of 20 brand-new agy startup
+	// control-plane calls before any quota poll updates. Previously, startup calls
+	// passed recordPick=false and strict argmax sent 100% (20/20) to ag-36h.
+	r36 := curNow.Add(36 * time.Hour).Format(time.RFC3339)
+	r40 := curNow.Add(40 * time.Hour).Format(time.RFC3339)
+	r5h := curNow.Add(4 * time.Hour).Format(time.RFC3339)
+	antigravityrelay.CaptureQuota("ag-36h", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.80,"resetTime":"`+r36+`"},{"bucketId":"gemini-5h","remainingFraction":0.90,"resetTime":"`+r5h+`"}]}]}`,
+	))
+	antigravityrelay.CaptureQuota("ag-40h", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.80,"resetTime":"`+r40+`"},{"bucketId":"gemini-5h","remainingFraction":0.90,"resetTime":"`+r5h+`"}]}]}`,
+	))
+
+	weeklySel := NewClaudeWeeklyResetFirstSelector(&RoundRobinSelector{})
+	weeklySel.nowFunc = func() time.Time { return curNow }
+	sel := NewSessionAffinitySelector(weeklySel)
+	t.Cleanup(sel.Stop)
+
+	auths := []*Auth{
+		{ID: "ag-36h", Provider: "antigravity", Status: StatusActive},
+		{ID: "ag-40h", Provider: "antigravity", Status: StatusActive},
+	}
+
+	counts := map[string]int{}
+	for i := range 20 {
+		curNow = curNow.Add(5 * time.Second)
+		opts := cliproxyexecutor.Options{
+			Headers: http.Header{"X-Session-Id": {fmt.Sprintf("agy-relay:s:burst-inst-%d", i)}},
+			Metadata: map[string]any{
+				cliproxyexecutor.AntigravityStartupModelHintMetadataKey: "gemini-4-neon",
+			},
+			Passthrough: &cliproxyexecutor.PassthroughRequest{
+				API:  antigravityrelay.APICloudCode,
+				Call: antigravityrelay.MethodLoadCodeAssist,
+			},
+		}
+		picked, err := sel.Pick(context.Background(), "antigravity", "", opts, auths)
+		if err != nil {
+			t.Fatalf("burst startup %d Pick() error = %v", i, err)
+		}
+		counts[picked.ID]++
+	}
+
+	if counts["ag-36h"] == 0 || counts["ag-40h"] == 0 {
+		t.Fatalf("expected startup burst to spread across both cohort accounts, got %v", counts)
+	}
+	if counts["ag-36h"] > 15 || counts["ag-40h"] < 5 {
+		t.Fatalf("expected bounded spread (not single-account herd-in), got %v", counts)
+	}
+	if counts["ag-36h"] < counts["ag-40h"] {
+		t.Fatalf("expected earlier-deadline ag-36h to receive >= ag-40h share, got %v", counts)
+	}
+}
+
+func TestWeekly5hScheduler_CommittedStickyLoadSurvivesIntermediatePollAndLearnsTurnBurn(t *testing.T) {
+	t.Parallel()
+	curNow := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	sel := NewClaudeWeeklyResetFirstSelector(&FillFirstSelector{})
+	sel.nowFunc = func() time.Time { return curNow }
+
+	weeklyReset := curNow.Add(36 * time.Hour)
+	fiveReset := curNow.Add(4 * time.Hour)
+	authA := &Auth{ID: "claude-a", Provider: "claude", Quota: QuotaState{ObservedAt: curNow, Signals: claudeDualSignals(weeklyReset, 0.20, fiveReset, 0.10, true)}}
+	authB := &Auth{ID: "claude-b", Provider: "claude", Quota: QuotaState{ObservedAt: curNow, Signals: claudeDualSignals(weeklyReset, 0.20, fiveReset, 0.10, true)}}
+	sel.ObserveAuthQuota(authA, "claude-opus-5-5", curNow)
+	sel.ObserveAuthQuota(authB, "claude-opus-5-5", curNow)
+
+	// Bind 8 sticky sessions onto authA via preferred-account resumes (bypassing Pick)
+	// and advance 4 minutes with a fresh quota poll showing only a tiny initial dip.
+	for i := range 8 {
+		sel.RecordStickySessionBinding(authA, "claude-opus-5-5", fmt.Sprintf("sess-a-%d", i), curNow)
+	}
+	curNow = curNow.Add(4 * time.Minute)
+	// Deliver a quota poll at +4m that wipes legacy pendingPicks; committed sticky load
+	// on authA must still steer a brand-new session onto idle authB!
+	authA.Quota = QuotaState{ObservedAt: curNow, Signals: claudeDualSignals(weeklyReset, 0.205, fiveReset, 0.11, true)}
+	authB.Quota = QuotaState{ObservedAt: curNow, Signals: claudeDualSignals(weeklyReset, 0.20, fiveReset, 0.10, true)}
+	sel.ObserveAuthQuota(authA, "claude-opus-5-5", curNow)
+	sel.ObserveAuthQuota(authB, "claude-opus-5-5", curNow)
+
+	picked, err := sel.Pick(context.Background(), "claude", "claude-opus-5-5", cliproxyexecutor.Options{
+		Headers: http.Header{"X-Session-Id": {"new-sess-after-poll"}},
+	}, []*Auth{authA, authB})
+	if err != nil {
+		t.Fatalf("Pick() after intermediate poll error = %v", err)
+	}
+	if picked.ID != "claude-b" {
+		t.Fatalf("picked %q, want claude-b (authA carries 8 committed sticky sessions surviving poll)", picked.ID)
+	}
+
+	// Now verify zero-poll-lag turn-rate EWMA + learned burn-per-turn detection:
+	// feed 20 turns on authA while 5h usage increases by 0.10 -> learns bpt = 0.005/turn.
+	for i := range 20 {
+		curNow = curNow.Add(15 * time.Second)
+		sel.ObserveTurn(authA, "claude-opus-5-5", fmt.Sprintf("sess-a-%d", i%8), curNow)
+	}
+	authA.Quota = QuotaState{ObservedAt: curNow, Signals: claudeDualSignals(weeklyReset, 0.22, fiveReset, 0.21, true)}
+	sel.ObserveAuthQuota(authA, "claude-opus-5-5", curNow)
+
+	// Send 40 rapid turns on authA WITHOUT any new quota poll (simulating 10-min poll lag).
+	// The tracker's live turn-rate EWMA * learned_bpt must immediately project overheating on authA.
+	for i := range 40 {
+		curNow = curNow.Add(5 * time.Second)
+		sel.ObserveTurn(authA, "claude-opus-5-5", fmt.Sprintf("sess-a-%d", i%8), curNow)
+	}
+	snapA, _, _ := budgetWindowSnapshotForAuth(authA, "claude-opus-5-5", curNow)
+	snapB, _, _ := budgetWindowSnapshotForAuth(authB, "claude-opus-5-5", curNow)
+	cal := sel.ensureTracker().CalibrateStickyPool([]scoredWeeklyCandidate{{auth: authA, snap: snapA}, {auth: authB, snap: snapB}}, curNow)
+	if cal.burnPerTurn <= 0 {
+		t.Fatalf("expected positive learned burnPerTurn, got %v", cal.burnPerTurn)
+	}
+	bdA := evaluateWeeklyCohortScoreWithCalibration(sel.ensureTracker(), authA.ID, snapA, weeklyReset, cal, curNow)
+	bdB := evaluateWeeklyCohortScoreWithCalibration(sel.ensureTracker(), authB.ID, snapB, weeklyReset, cal, curNow)
+	if bdA.PacingRho <= 1.0 || bdA.Score >= bdB.Score {
+		t.Fatalf("expected authA to project overheat before next poll (rhoA=%.2f scoreA=%.3f vs rhoB=%.2f scoreB=%.3f)", bdA.PacingRho, bdA.Score, bdB.PacingRho, bdB.Score)
+	}
+}
+
+func TestWeekly5hScheduler_AuxiliaryFlashLiteDoesNotPingPongPreGenBinding(t *testing.T) {
+	antigravityrelay.ResetQuotaForTest()
+	antigravityrelay.ResetIsolationForTest()
+	t.Cleanup(func() {
+		antigravityrelay.ResetQuotaForTest()
+		antigravityrelay.ResetIsolationForTest()
+	})
+
+	curNow := time.Date(2026, 12, 26, 19, 11, 0, 0, time.UTC)
+	restoreClock := antigravityrelay.SetQuotaClockForTest(func() time.Time { return curNow })
+	t.Cleanup(restoreClock)
+
+	// Reproduces the exact Dec 26 19:11:01 empirical race:
+	// - ag-3p-soon: 3p-weekly resets in 12h (best for Claude), gemini-weekly resets in 120h
+	// - ag-gem-soon: gemini-weekly resets in 12h (best for Gemini), 3p-weekly resets in 120h
+	// A new Claude session starts with /model/claude-sonnet-5-5 hint -> startup binds to ag-3p-soon.
+	// Before Turn 1 completes (HasAnyGenerateBinding == false), agy fires a concurrent
+	// gemini-3.5-flash-lite title call alongside claude-sonnet-5-5-high Turn 1.
+	// Previously, flash-lite rebound the session to ag-gem-soon and then claude-sonnet-5-5-high
+	// rebound it right back to ag-3p-soon (cross-account ping-pong!).
+	r12 := curNow.Add(12 * time.Hour).Format(time.RFC3339)
+	r120 := curNow.Add(120 * time.Hour).Format(time.RFC3339)
+	antigravityrelay.CaptureQuota("ag-3p-soon", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.9,"resetTime":"`+r120+`"},{"bucketId":"gemini-5h","remainingFraction":1.0}]},{"displayName":"3P","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.8,"resetTime":"`+r12+`"},{"bucketId":"3p-5h","remainingFraction":1.0}]}]}`,
+	))
+	antigravityrelay.CaptureQuota("ag-gem-soon", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.8,"resetTime":"`+r12+`"},{"bucketId":"gemini-5h","remainingFraction":1.0}]},{"displayName":"3P","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.9,"resetTime":"`+r120+`"},{"bucketId":"3p-5h","remainingFraction":1.0}]}]}`,
+	))
+
+	weeklySel := NewClaudeWeeklyResetFirstSelector(&RoundRobinSelector{})
+	weeklySel.nowFunc = func() time.Time { return curNow }
+	sel := NewSessionAffinitySelector(weeklySel)
+	t.Cleanup(sel.Stop)
+
+	auths := []*Auth{
+		{ID: "ag-3p-soon", Provider: "antigravity", Status: StatusActive},
+		{ID: "ag-gem-soon", Provider: "antigravity", Status: StatusActive},
+	}
+	headers := http.Header{"X-Session-Id": {"agy-relay:s:inst-claude-title-race"}}
+
+	// 1. Startup with claude-sonnet-5-5 hint binds cleanly to ag-3p-soon.
+	startupOpts := cliproxyexecutor.Options{
+		Headers: headers,
+		Metadata: map[string]any{
+			cliproxyexecutor.AntigravityStartupModelHintMetadataKey: "claude-sonnet-5-5",
+		},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{
+			API:  antigravityrelay.APICloudCode,
+			Call: antigravityrelay.MethodLoadCodeAssist,
+		},
+	}
+	startupAuth, err := sel.Pick(context.Background(), "antigravity", "", startupOpts, auths)
+	if err != nil || startupAuth.ID != "ag-3p-soon" {
+		t.Fatalf("startup Pick() = (%v, %v), want ag-3p-soon", startupAuth, err)
+	}
+
+	// 2. Concurrent auxiliary gemini-3.5-flash-lite call arrives BEFORE HasAnyGenerateBinding:
+	// must stay on healthy ag-3p-soon without cross-account rebind!
+	titleOpts := cliproxyexecutor.Options{
+		Headers:  headers,
+		Metadata: map[string]any{},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{
+			API:  antigravityrelay.APICloudCode,
+			Call: "streamGenerateContent",
+			Body: []byte(`{"model":"gemini-3.5-flash-lite"}`),
+		},
+	}
+	titleAuth, err := sel.Pick(context.Background(), "antigravity", "gemini-3.5-flash-lite", titleOpts, auths)
+	if err != nil || titleAuth.ID != "ag-3p-soon" {
+		t.Fatalf("auxiliary flash-lite Pick() = (%v, %v), want sticky ag-3p-soon (no ping-pong rebind)", titleAuth, err)
+	}
+	if xa, _ := titleOpts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); xa {
+		t.Fatal("expected CrossAccountFailoverMetadataKey=false on auxiliary flash-lite call")
+	}
+
+	// 3. Primary claude-sonnet-5-5-high Turn 1 lands directly on ag-3p-soon without failover!
+	turn1Opts := cliproxyexecutor.Options{
+		Headers:  headers,
+		Metadata: map[string]any{},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{
+			API:  antigravityrelay.APICloudCode,
+			Call: "streamGenerateContent",
+			Body: []byte(`{"model":"claude-sonnet-5-5-high"}`),
+		},
+	}
+	turn1Auth, err := sel.Pick(context.Background(), "antigravity", "claude-sonnet-5-5-high", turn1Opts, auths)
+	if err != nil || turn1Auth.ID != "ag-3p-soon" {
+		t.Fatalf("primary Turn 1 Pick() = (%v, %v), want ag-3p-soon", turn1Auth, err)
+	}
+	if xa, _ := turn1Opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); xa {
+		t.Fatal("expected CrossAccountFailoverMetadataKey=false on primary Turn 1")
+	}
+}
+
+func TestWeekly5hScheduler_DeterministicMultiSessionSimulationPreventsSingleAccountHerdIn(t *testing.T) {
+	t.Parallel()
+	// Deterministic simulation-backed regression test reproducing a 2-account
+	// close-deadline cohort (36h vs 40h) with heavy-tailed sticky sessions
+	// (30..150 turns each), 12-minute quota poll lag, and bursty arrivals.
+	// Verifies that:
+	//   1. Both accounts share load smoothly with zero single-account 5h exhaustion.
+	//   2. Neither account takes >75% of total turns.
+	//   3. Gated deficit selection + sticky burn projection keep both accounts balanced
+	//      while strictly keeping a third >12h-later account (60h) untouched.
+	baseNow := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	curNow := baseNow
+	sel := NewClaudeWeeklyResetFirstSelector(&RoundRobinSelector{})
+	sel.nowFunc = func() time.Time { return curNow }
+
+	type simAcct struct {
+		auth       *Auth
+		weeklyRst  time.Time
+		fiveRst    time.Time
+		weeklyUsed float64
+		fiveUsed   float64
+		turns      int
+		exh5h      int
+		nextPoll   time.Time
+	}
+	accts := []*simAcct{
+		{
+			auth:      &Auth{ID: "acct-36h", Provider: "claude", Status: StatusActive},
+			weeklyRst: baseNow.Add(36 * time.Hour),
+			fiveRst:   baseNow.Add(4 * time.Hour),
+			nextPoll:  baseNow,
+		},
+		{
+			auth:      &Auth{ID: "acct-40h", Provider: "claude", Status: StatusActive},
+			weeklyRst: baseNow.Add(40 * time.Hour),
+			fiveRst:   baseNow.Add(4 * time.Hour),
+			nextPoll:  baseNow.Add(6 * time.Minute),
+		},
+		{
+			auth:      &Auth{ID: "acct-60h-outside", Provider: "claude", Status: StatusActive},
+			weeklyRst: baseNow.Add(60 * time.Hour),
+			fiveRst:   baseNow.Add(4 * time.Hour),
+			nextPoll:  baseNow,
+		},
+	}
+	syncObs := func(a *simAcct) {
+		a.auth.Quota = QuotaState{
+			ObservedAt: curNow,
+			Signals:    claudeDualSignals(a.weeklyRst, a.weeklyUsed, a.fiveRst, a.fiveUsed, true),
+		}
+		sel.ObserveAuthQuota(a.auth, "claude-opus-5-5", curNow)
+	}
+	for _, a := range accts {
+		syncObs(a)
+	}
+
+	type simSession struct {
+		id         string
+		acct       *simAcct
+		turnsLeft  int
+		turnsPerMt int
+	}
+	// Deterministic heavy-tailed session turn schedule (repeats across arrivals).
+	// 90 sessions * ~62.5 avg turns ~= 5625 total turns; with turnsPer5h=3500 each
+	// account has 3500 capacity (7000 combined), so single-account herd-in would
+	// crash 5h=0 while balanced sticky placement keeps both accounts well under 100%.
+	turnPattern := []int{25, 40, 35, 110, 30, 55, 180, 45, 30, 75}
+	var sessions []*simSession
+	nextSessID := 0
+
+	const (
+		simMinutes = 180 // 3 hours of bursty traffic
+		turnsPer5h = 3500.0
+	)
+	authSlice := []*Auth{accts[0].auth, accts[1].auth, accts[2].auth}
+
+	for m := range simMinutes {
+		curNow = baseNow.Add(time.Duration(m) * time.Minute)
+		// Deliver lagged quota polls every 12 minutes.
+		for _, a := range accts {
+			if !curNow.Before(a.nextPoll) {
+				syncObs(a)
+				a.nextPoll = curNow.Add(12 * time.Minute)
+			}
+		}
+
+		// Bursty arrivals: 2 sessions every 4 minutes (30/hr average).
+		if m%4 == 0 {
+			for range 2 {
+				sid := fmt.Sprintf("sim-sess-%d", nextSessID)
+				turns := turnPattern[nextSessID%len(turnPattern)]
+				nextSessID++
+				picked, errPick := sel.Pick(context.Background(), "claude", "claude-opus-5-5", cliproxyexecutor.Options{
+					Headers: http.Header{"X-Session-Id": {sid}},
+				}, authSlice)
+				if errPick != nil {
+					t.Fatalf("minute %d Pick() error = %v", m, errPick)
+				}
+				var target *simAcct
+				for _, a := range accts {
+					if a.auth.ID == picked.ID {
+						target = a
+						break
+					}
+				}
+				sessions = append(sessions, &simSession{
+					id:         sid,
+					acct:       target,
+					turnsLeft:  turns,
+					turnsPerMt: 2,
+				})
+			}
+		}
+
+		// Execute sticky turns on each active session.
+		alive := sessions[:0]
+		for _, s := range sessions {
+			n := min(s.turnsPerMt, s.turnsLeft)
+			for range n {
+				s.acct.turns++
+				s.acct.fiveUsed = min(1.0, s.acct.fiveUsed+1.0/turnsPer5h)
+				s.acct.weeklyUsed = min(1.0, s.acct.weeklyUsed+0.20/turnsPer5h)
+				if s.acct.fiveUsed >= 1.0 {
+					s.acct.exh5h++
+				}
+				sel.ObserveTurn(s.acct.auth, "claude-opus-5-5", s.id, curNow)
+			}
+			s.turnsLeft -= n
+			if s.turnsLeft > 0 {
+				alive = append(alive, s)
+			}
+		}
+		sessions = alive
+	}
+
+	if accts[2].turns != 0 {
+		t.Fatalf("outside-12h account acct-60h received %d turns while cohort was healthy, want 0", accts[2].turns)
+	}
+	if accts[0].exh5h > 0 || accts[1].exh5h > 0 {
+		t.Fatalf("unexpected 5h exhaustion in balanced 2-account simulation: exh=%d/%d turns=%d/%d",
+			accts[0].exh5h, accts[1].exh5h, accts[0].turns, accts[1].turns)
+	}
+	totalTurns := accts[0].turns + accts[1].turns
+	share0 := float64(accts[0].turns) / float64(totalTurns)
+	share1 := float64(accts[1].turns) / float64(totalTurns)
+	if share0 > 0.72 || share1 < 0.28 {
+		t.Fatalf("expected balanced sticky spread across 36h/40h cohort, got %.1f%%/%.1f%% (%d/%d turns)",
+			100*share0, 100*share1, accts[0].turns, accts[1].turns)
+	}
+	if share0 < share1 {
+		t.Fatalf("expected earlier-deadline acct-36h to carry >= acct-40h, got %.1f%%/%.1f%%", 100*share0, 100*share1)
+	}
+}
