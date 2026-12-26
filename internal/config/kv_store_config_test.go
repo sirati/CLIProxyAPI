@@ -212,23 +212,42 @@ func TestParseConfigBytes_ServerKVStoreThoughtSignatureTTL(t *testing.T) {
 }
 
 func TestParseConfigBytes_ServerKVStoreSyncAndTTLRefreshOptions(t *testing.T) {
-	// Default behavior remains unchanged when options are omitted.
+	// Default behavior uses periodic sync mode and 0.5 TTL refresh threshold when options are omitted.
 	omittedCfg, errOmitted := ParseConfigBytes([]byte("config-version: 8\nserver:\n  port: 8317\n"))
 	if errOmitted != nil {
 		t.Fatalf("ParseConfigBytes(omitted) error = %v", errOmitted)
 	}
-	if got := omittedCfg.EffectiveKVStoreSyncMode(); got != KVStoreSyncModeSync {
-		t.Fatalf("omitted EffectiveKVStoreSyncMode() = %q, want %q", got, KVStoreSyncModeSync)
+	if got := omittedCfg.EffectiveKVStoreSyncMode(); got != KVStoreSyncModePeriodic {
+		t.Fatalf("omitted EffectiveKVStoreSyncMode() = %q, want %q", got, KVStoreSyncModePeriodic)
 	}
 	if got := omittedCfg.EffectiveKVStoreSyncInterval(); got != DefaultKVStoreSyncInterval {
 		t.Fatalf("omitted EffectiveKVStoreSyncInterval() = %v, want %v", got, DefaultKVStoreSyncInterval)
 	}
-	if got := omittedCfg.EffectiveKVStoreTTLRefreshThreshold(); got != 0 {
-		t.Fatalf("omitted EffectiveKVStoreTTLRefreshThreshold() = %v, want 0", got)
+	if got := omittedCfg.EffectiveKVStoreTTLRefreshThreshold(); got != DefaultKVStoreTTLRefreshThreshold {
+		t.Fatalf("omitted EffectiveKVStoreTTLRefreshThreshold() = %v, want %v", got, DefaultKVStoreTTLRefreshThreshold)
+	}
+
+	// Explicit ttl-refresh-threshold: 0 disables sliding-TTL throttling.
+	disabledThresholdYAML := []byte("config-version: 8\nserver:\n  kv-store:\n    sync-mode: sync\n    ttl-refresh-threshold: 0\n")
+	if errValidate := ValidateV8Config(disabledThresholdYAML); errValidate != nil {
+		t.Fatalf("ValidateV8Config(sync+0) error = %v", errValidate)
+	}
+	disabledThresholdCfg, errDisabledThreshold := ParseConfigBytes(disabledThresholdYAML)
+	if errDisabledThreshold != nil {
+		t.Fatalf("ParseConfigBytes(sync+0) error = %v", errDisabledThreshold)
+	}
+	if got := disabledThresholdCfg.EffectiveKVStoreSyncMode(); got != KVStoreSyncModeSync {
+		t.Fatalf("explicit sync EffectiveKVStoreSyncMode() = %q, want %q", got, KVStoreSyncModeSync)
+	}
+	if disabledThresholdCfg.KVStore.TTLRefreshThreshold == nil || *disabledThresholdCfg.KVStore.TTLRefreshThreshold != 0 {
+		t.Fatalf("explicit zero TTLRefreshThreshold = %v, want pointer to 0", disabledThresholdCfg.KVStore.TTLRefreshThreshold)
+	}
+	if got := disabledThresholdCfg.EffectiveKVStoreTTLRefreshThreshold(); got != 0 {
+		t.Fatalf("explicit zero EffectiveKVStoreTTLRefreshThreshold() = %v, want 0", got)
 	}
 
 	// Explicit v8 options normalize whitespace and case.
-	v8YAML := []byte("config-version: 8\nserver:\n  kv-store:\n    sync-mode: \" Periodic \"\n    sync-interval: \" 10s \"\n    ttl-refresh-threshold: 0.5\n")
+	v8YAML := []byte("config-version: 8\nserver:\n  kv-store:\n    sync-mode: \" Periodic \"\n    sync-interval: \" 10s \"\n    ttl-refresh-threshold: 0.25\n")
 	if errValidate := ValidateV8Config(v8YAML); errValidate != nil {
 		t.Fatalf("ValidateV8Config(v8) error = %v", errValidate)
 	}
@@ -242,8 +261,8 @@ func TestParseConfigBytes_ServerKVStoreSyncAndTTLRefreshOptions(t *testing.T) {
 	if cfg.KVStore.SyncInterval != "10s" {
 		t.Fatalf("cfg.KVStore.SyncInterval = %q, want 10s", cfg.KVStore.SyncInterval)
 	}
-	if cfg.KVStore.TTLRefreshThreshold != 0.5 {
-		t.Fatalf("cfg.KVStore.TTLRefreshThreshold = %v, want 0.5", cfg.KVStore.TTLRefreshThreshold)
+	if cfg.KVStore.TTLRefreshThreshold == nil || *cfg.KVStore.TTLRefreshThreshold != 0.25 {
+		t.Fatalf("cfg.KVStore.TTLRefreshThreshold = %v, want 0.25", cfg.KVStore.TTLRefreshThreshold)
 	}
 	if got := cfg.EffectiveKVStoreSyncMode(); got != KVStoreSyncModePeriodic {
 		t.Fatalf("EffectiveKVStoreSyncMode() = %q, want %q", got, KVStoreSyncModePeriodic)
@@ -251,14 +270,18 @@ func TestParseConfigBytes_ServerKVStoreSyncAndTTLRefreshOptions(t *testing.T) {
 	if got := cfg.EffectiveKVStoreSyncInterval(); got != 10*time.Second {
 		t.Fatalf("EffectiveKVStoreSyncInterval() = %v, want 10s", got)
 	}
-	if got := cfg.EffectiveKVStoreTTLRefreshThreshold(); got != 0.5 {
-		t.Fatalf("EffectiveKVStoreTTLRefreshThreshold() = %v, want 0.5", got)
+	if got := cfg.EffectiveKVStoreTTLRefreshThreshold(); got != 0.25 {
+		t.Fatalf("EffectiveKVStoreTTLRefreshThreshold() = %v, want 0.25", got)
 	}
 	cloned := cfg.CloneForRuntime()
 	if cloned.EffectiveKVStoreSyncMode() != KVStoreSyncModePeriodic ||
 		cloned.EffectiveKVStoreSyncInterval() != 10*time.Second ||
-		cloned.EffectiveKVStoreTTLRefreshThreshold() != 0.5 {
+		cloned.EffectiveKVStoreTTLRefreshThreshold() != 0.25 {
 		t.Fatalf("cloned KVStore options mismatch: %+v", cloned.KVStore)
+	}
+	*cloned.KVStore.TTLRefreshThreshold = 0.75
+	if cfg.EffectiveKVStoreTTLRefreshThreshold() != 0.25 {
+		t.Fatalf("mutating cloned TTLRefreshThreshold mutated original config")
 	}
 
 	// Batch mode and minimum sync interval (100ms) are accepted.
@@ -322,7 +345,7 @@ func TestParseConfigBytes_ServerKVStoreSyncAndTTLRefreshOptions(t *testing.T) {
 	if got := nilCfg.EffectiveKVStoreSyncInterval(); got != DefaultKVStoreSyncInterval {
 		t.Fatalf("nilCfg.EffectiveKVStoreSyncInterval() = %v, want %v", got, DefaultKVStoreSyncInterval)
 	}
-	if got := nilCfg.EffectiveKVStoreTTLRefreshThreshold(); got != 0 {
-		t.Fatalf("nilCfg.EffectiveKVStoreTTLRefreshThreshold() = %v, want 0", got)
+	if got := nilCfg.EffectiveKVStoreTTLRefreshThreshold(); got != DefaultKVStoreTTLRefreshThreshold {
+		t.Fatalf("nilCfg.EffectiveKVStoreTTLRefreshThreshold() = %v, want %v", got, DefaultKVStoreTTLRefreshThreshold)
 	}
 }

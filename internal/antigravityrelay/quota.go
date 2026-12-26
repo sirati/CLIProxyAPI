@@ -1,6 +1,7 @@
 package antigravityrelay
 
 import (
+	"bytes"
 	"context"
 	"math"
 	"slices"
@@ -124,8 +125,10 @@ func (s QuotaSnapshot) normalized() QuotaSnapshot {
 }
 
 type quotaEntry struct {
-	snapshot QuotaSnapshot
-	loaded   bool // the persisted value was read
+	snapshot             QuotaSnapshot
+	loaded               bool // the persisted value was read
+	persistedContentJSON []byte
+	persistedAt          time.Time
 }
 
 var (
@@ -139,11 +142,12 @@ var (
 )
 
 const (
-	quotaKVPrefix             = "cpa:antigravity-relay:quota:"
-	exhaustedKVPrefix         = "cpa:antigravity-relay:exhausted:"
-	exhaustedClearMinFraction = 0.01
-	exhaustedClearDelta       = 0.005
-	exhaustedMaxHorizon       = 14 * 24 * time.Hour
+	quotaKVPrefix                 = "cpa:antigravity-relay:quota:"
+	quotaQueriedAtPersistInterval = 5 * time.Minute
+	exhaustedKVPrefix             = "cpa:antigravity-relay:exhausted:"
+	exhaustedClearMinFraction     = 0.01
+	exhaustedClearDelta           = 0.005
+	exhaustedMaxHorizon           = 14 * 24 * time.Hour
 )
 
 // ExhaustedModelRecord records that a model (and sibling models sharing its
@@ -232,6 +236,18 @@ func notifyAvailabilityChange() {
 
 func quotaKVKey(authID string) string { return quotaKVPrefix + kvstore.HashKeyPart(authID) }
 
+func quotaSnapshotContentBytes(s QuotaSnapshot) []byte {
+	normalized := s.clone().normalized()
+	normalized.Models.QueriedAt = nil
+	normalized.Summary.QueriedAt = nil
+	normalized.Credits.QueriedAt = nil
+	raw, err := json.Marshal(normalized)
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
 // entryLocked returns the entry of authID, reading the persisted snapshot the
 // first time.
 func entryLocked(authID string) *quotaEntry {
@@ -245,6 +261,7 @@ func entryLocked(authID string) *quotaEntry {
 		var persisted QuotaSnapshot
 		if _, found := kvstore.KVGetJSONBestEffort(context.Background(), quotaKVKey(authID), &persisted); found {
 			entry.snapshot = persisted
+			entry.persistedContentJSON = quotaSnapshotContentBytes(persisted)
 		}
 	}
 	return entry
@@ -313,8 +330,15 @@ func CaptureQuota(authID, method string, body []byte) bool {
 	quotaMu.Lock()
 	entry := entryLocked(authID)
 	apply(&entry.snapshot)
-	// Persist under the lock so an older snapshot never overwrites a newer one.
-	kvstore.KVSetJSONBestEffort(context.Background(), quotaKVKey(authID), entry.snapshot, 0)
+	// Persist under the lock so an older snapshot never overwrites a newer one,
+	// skipping redundant rewrites when only QueriedAt ticked within the refresh window.
+	contentJSON := quotaSnapshotContentBytes(entry.snapshot)
+	contentChanged := len(contentJSON) == 0 || len(entry.persistedContentJSON) == 0 || !bytes.Equal(contentJSON, entry.persistedContentJSON)
+	if contentChanged || entry.persistedAt.IsZero() || now.Sub(entry.persistedAt) >= quotaQueriedAtPersistInterval {
+		kvstore.KVSetJSONBestEffort(context.Background(), quotaKVKey(authID), entry.snapshot, 0)
+		entry.persistedContentJSON = contentJSON
+		entry.persistedAt = now
+	}
 	var recovered []string
 	var cb func(authID string, models []string)
 	if method == MethodFetchAvailableModels || method == MethodRetrieveUserQuotaSummary || method == MethodFetchQuotaStatus {

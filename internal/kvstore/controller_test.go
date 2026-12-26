@@ -231,16 +231,27 @@ func TestControllerConfigureLocalReconfiguresOnOptionsChange(t *testing.T) {
 		t.Fatalf("CurrentKVClient(1) = %v, %v", c1, err1)
 	}
 	b1 := c1.(*BoltStore)
-	if b1.SyncMode() != config.KVStoreSyncModeSync || b1.TTLRefreshThreshold() != 0 {
-		t.Fatalf("b1 config = mode:%q threshold:%v", b1.SyncMode(), b1.TTLRefreshThreshold())
+	if b1.SyncMode() != config.KVStoreSyncModePeriodic || b1.SyncInterval() != config.DefaultKVStoreSyncInterval || b1.TTLRefreshThreshold() != 0 {
+		t.Fatalf("b1 config = mode:%q interval:%v threshold:%v", b1.SyncMode(), b1.SyncInterval(), b1.TTLRefreshThreshold())
 	}
 
-	// Changing sync-interval while staying in sync mode reuses the same instance.
+	// Switching to explicit sync mode reopens with sync mode, and changing sync-interval while staying in sync mode reuses it.
+	if errSync := ConfigureLocal(true, dbPath, WithSyncMode(config.KVStoreSyncModeSync)); errSync != nil {
+		t.Fatalf("ConfigureLocal(sync) error = %v", errSync)
+	}
+	cSync, _, errSync := CurrentKVClient()
+	if errSync != nil || cSync == nil || cSync == b1 {
+		t.Fatalf("expected new *BoltStore in sync mode, got %v (err=%v)", cSync, errSync)
+	}
+	bSync := cSync.(*BoltStore)
+	if bSync.SyncMode() != config.KVStoreSyncModeSync || bSync.TTLRefreshThreshold() != 0 {
+		t.Fatalf("bSync config = mode:%q threshold:%v", bSync.SyncMode(), bSync.TTLRefreshThreshold())
+	}
 	if errSame := ConfigureLocal(true, dbPath, WithSyncMode(config.KVStoreSyncModeSync), WithSyncInterval(15*time.Second)); errSame != nil {
 		t.Fatalf("ConfigureLocal(same effective options) error = %v", errSame)
 	}
 	cSame, _, _ := CurrentKVClient()
-	if cSame != b1 {
+	if cSame != bSync {
 		t.Fatalf("expected same *BoltStore when sync-interval changed in sync mode")
 	}
 
@@ -249,7 +260,7 @@ func TestControllerConfigureLocalReconfiguresOnOptionsChange(t *testing.T) {
 		t.Fatalf("ConfigureLocal(periodic) error = %v", errPeriodic)
 	}
 	c2, _, err2 := CurrentKVClient()
-	if err2 != nil || c2 == nil || c2 == b1 {
+	if err2 != nil || c2 == nil || c2 == bSync {
 		t.Fatalf("expected new *BoltStore after mode change, got %v (err=%v)", c2, err2)
 	}
 	b2 := c2.(*BoltStore)

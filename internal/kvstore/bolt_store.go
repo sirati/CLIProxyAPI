@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -115,13 +116,24 @@ func WithTTLRefreshThreshold(threshold float64) BoltStoreOption {
 
 func normalizeSyncMode(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case config.KVStoreSyncModeSync:
+		return config.KVStoreSyncModeSync
 	case config.KVStoreSyncModeBatch:
 		return config.KVStoreSyncModeBatch
 	case config.KVStoreSyncModePeriodic:
 		return config.KVStoreSyncModePeriodic
 	default:
-		return config.KVStoreSyncModeSync
+		return config.DefaultKVStoreSyncMode
 	}
+}
+
+func isCorruptBoltError(err error) bool {
+	return errors.Is(err, bbolterrors.ErrInvalid) ||
+		errors.Is(err, bbolterrors.ErrChecksum) ||
+		errors.Is(err, bbolterrors.ErrVersionMismatch) ||
+		errors.Is(err, bbolterrors.ErrInvalidMapping) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 func normalizeTTLRefreshThreshold(threshold float64) float64 {
@@ -247,6 +259,17 @@ func openBoltStore(path string, lockTimeout time.Duration, opts ...BoltStoreOpti
 		NoFreelistSync: store.noSync,
 	}
 	db, errOpen := bbolt.Open(resolvedPath, 0o600, boltOpts)
+	if errOpen != nil && isCorruptBoltError(errOpen) {
+		if info, errStat := os.Stat(resolvedPath); errStat == nil && info.Mode().IsRegular() {
+			quarantinePath := fmt.Sprintf("%s.corrupt.%d", resolvedPath, store.now().UnixNano())
+			if errRename := os.Rename(resolvedPath, quarantinePath); errRename == nil {
+				log.Errorf("kvstore: local bolt db %s is corrupt (%v); quarantined to %s and recreating", resolvedPath, errOpen, quarantinePath)
+				db, errOpen = bbolt.Open(resolvedPath, 0o600, boltOpts)
+			} else {
+				log.Errorf("kvstore: local bolt db %s is corrupt (%v) and quarantine rename failed: %v", resolvedPath, errOpen, errRename)
+			}
+		}
+	}
 	if errOpen != nil {
 		return nil, fmt.Errorf("kvstore: open bolt db: %w", errOpen)
 	}
@@ -563,13 +586,13 @@ func (s *BoltStore) KVSet(ctx context.Context, key string, value []byte, opts KV
 			}
 		}
 		if opts.NX && exists {
-			if !mutated && s.noSync && !s.batchWrites {
+			if !mutated && !s.batchWrites {
 				return errNoMutation
 			}
 			return nil
 		}
 		if opts.XX && !exists {
-			if !mutated && s.noSync && !s.batchWrites {
+			if !mutated && !s.batchWrites {
 				return errNoMutation
 			}
 			return nil
@@ -690,7 +713,7 @@ func (s *BoltStore) KVCompareAndSwap(ctx context.Context, key string, expected [
 			}
 		}
 		if currentExists != expectedExists || (expectedExists && !bytes.Equal(currentPayload, expected)) {
-			if !mutated && s.noSync && !s.batchWrites {
+			if !mutated && !s.batchWrites {
 				return errNoMutation
 			}
 			return nil
@@ -726,6 +749,35 @@ func (s *BoltStore) KVDel(ctx context.Context, keys ...string) (int64, error) {
 	if len(keys) == 0 {
 		return 0, nil
 	}
+	targets := make([][]byte, 0, len(keys))
+	for _, rawKey := range keys {
+		if trimmed := strings.TrimSpace(rawKey); trimmed != "" {
+			targets = append(targets, []byte(trimmed))
+		}
+	}
+	if len(targets) == 0 {
+		return 0, nil
+	}
+	var anyExists bool
+	errView := s.view(func(tx *bbolt.Tx, _ time.Time) error {
+		b := tx.Bucket(boltKVBucket)
+		if b == nil {
+			return nil
+		}
+		for _, keyBytes := range targets {
+			if b.Get(keyBytes) != nil {
+				anyExists = true
+				return nil
+			}
+		}
+		return nil
+	})
+	if errView != nil {
+		return 0, errView
+	}
+	if !anyExists {
+		return 0, nil
+	}
 	var deleted int64
 	errUpdate := s.update(func(tx *bbolt.Tx, now time.Time) error {
 		deleted = 0
@@ -733,17 +785,12 @@ func (s *BoltStore) KVDel(ctx context.Context, keys ...string) (int64, error) {
 		nowNano := now.UnixNano()
 		b := tx.Bucket(boltKVBucket)
 		if b == nil {
-			if s.noSync && !s.batchWrites {
+			if !s.batchWrites {
 				return errNoMutation
 			}
 			return nil
 		}
-		for _, rawKey := range keys {
-			key := strings.TrimSpace(rawKey)
-			if key == "" {
-				continue
-			}
-			keyBytes := []byte(key)
+		for _, keyBytes := range targets {
 			raw := b.Get(keyBytes)
 			if raw == nil {
 				continue
@@ -757,7 +804,7 @@ func (s *BoltStore) KVDel(ctx context.Context, keys ...string) (int64, error) {
 			}
 			mutated = true
 		}
-		if !mutated && s.noSync && !s.batchWrites {
+		if !mutated && !s.batchWrites {
 			return errNoMutation
 		}
 		return nil
@@ -829,14 +876,14 @@ func (s *BoltStore) KVExpire(ctx context.Context, key string, ttl time.Duration)
 		nowNano := now.UnixNano()
 		b := tx.Bucket(boltKVBucket)
 		if b == nil {
-			if s.noSync && !s.batchWrites {
+			if !s.batchWrites {
 				return errNoMutation
 			}
 			return nil
 		}
 		raw := b.Get(keyBytes)
 		if raw == nil {
-			if s.noSync && !s.batchWrites {
+			if !s.batchWrites {
 				return errNoMutation
 			}
 			return nil
@@ -1164,7 +1211,7 @@ func (s *BoltStore) sweepExpired() error {
 			deleteNowNano := now.UnixNano()
 			b := tx.Bucket(boltKVBucket)
 			if b == nil {
-				if s.noSync && !s.batchWrites {
+				if !s.batchWrites {
 					return errNoMutation
 				}
 				return nil
@@ -1182,7 +1229,7 @@ func (s *BoltStore) sweepExpired() error {
 					mutated = true
 				}
 			}
-			if !mutated && s.noSync && !s.batchWrites {
+			if !mutated && !s.batchWrites {
 				return errNoMutation
 			}
 			return nil

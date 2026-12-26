@@ -262,8 +262,9 @@ func RecordRelayResponseThoughtSignatures(ctx context.Context, scope string, bod
 	if scope == "" || len(body) == 0 {
 		return
 	}
+	seen := make(map[string]struct{})
 	if !stream {
-		RecordAntigravityResponseThoughtSignaturesForScope(ctx, scope, body)
+		recordAntigravityResponseThoughtSignaturesForScopeSeen(ctx, scope, body, seen)
 		return
 	}
 	scanner := bufio.NewScanner(bytes.NewReader(body))
@@ -277,7 +278,7 @@ func RecordRelayResponseThoughtSignatures(ctx context.Context, scope string, bod
 		if len(payload) == 0 || !ojson.ValidBytes(payload) {
 			continue
 		}
-		RecordAntigravityResponseThoughtSignaturesForScope(ctx, scope, payload)
+		recordAntigravityResponseThoughtSignaturesForScopeSeen(ctx, scope, payload, seen)
 	}
 }
 
@@ -393,9 +394,11 @@ func PrepareAntigravityRelayRequest(ctx context.Context, body []byte, params Ant
 
 	// Stage 2: Conversation, trajectory, execution, request and session ID isolation.
 	idConflict := false
+	stage2SigsChecked := false
+	stage2SigsOwned := false
 	if scopeHash != "" {
 		var stage2Mutated bool
-		stage2Mutated, idConflict = isolateRelayConversationIDsDoc(ctx, doc, params, scope, scopeHash)
+		stage2Mutated, idConflict, stage2SigsChecked, stage2SigsOwned = isolateRelayConversationIDsDoc(ctx, doc, params, scope, scopeHash)
 		if stage2Mutated {
 			mutated = true
 		}
@@ -404,18 +407,23 @@ func PrepareAntigravityRelayRequest(ctx context.Context, body []byte, params Ant
 	// Stage 3: Thought-signature scrubbing and hard ownership verification.
 	if params.Generate && scope != "" {
 		effectiveCrossAccount := params.CrossAccount || idConflict
-		owned := AntigravityRequestSignaturesOwnedForModel(ctx, doc, scope, params.Model)
+		owned := stage2SigsOwned
+		if !stage2SigsChecked {
+			owned = AntigravityRequestSignaturesOwnedForModel(ctx, doc, scope, params.Model)
+		}
 		needsClaudeThoughtScrub := antigravityDocEffectiveTargetIsClaude(doc, params.Model) &&
 			antigravityDocHasUnsignedClaudeThought(doc)
 		if !owned || needsClaudeThoughtScrub || (effectiveCrossAccount && antigravityDocHasAnyThoughtSignature(doc)) {
 			ScrubForeignAntigravityThoughtSignaturesForScopeDoc(ctx, doc, scope, params.Model, effectiveCrossAccount)
 			mutated = true
-		}
-		if !AntigravityRequestSignaturesOwnedForModel(ctx, doc, scope, params.Model) {
-			if ctx.Err() != nil {
-				return nil, false, ctx.Err()
+			if !AntigravityRequestSignaturesOwnedForModel(ctx, doc, scope, params.Model) {
+				if ctx.Err() != nil {
+					return nil, false, ctx.Err()
+				}
+				return nil, false, ErrAntigravityRelayUnverifiedSignature
 			}
-			return nil, false, ErrAntigravityRelayUnverifiedSignature
+		} else if ctx.Err() != nil {
+			return nil, false, ctx.Err()
 		}
 	}
 
@@ -588,7 +596,7 @@ func docTrimmedString(doc *ojson.Doc, path string) string {
 	return strings.Clone(strings.TrimSpace(res.Str))
 }
 
-func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params AntigravityRelayPrepareParams, scope, scopeHash string) (bool, bool) {
+func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params AntigravityRelayPrepareParams, scope, scopeHash string) (bool, bool, bool, bool) {
 	labelsPath := "labels"
 	sessionIDPath := "sessionId"
 	contentsPath := "contents"
@@ -640,7 +648,7 @@ func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params 
 
 	if cascadeKey == "" && rawRoot == "" && rawParent == "" && rawForkSource == "" && trajectoryKey == "" && rawLastExec == "" && rawSessionID == "" && reqIDCheckpointUID == "" {
 		isolateRelayAICodeHeaders(params.Header, scopeHash, params.CrossAccount, "", "")
-		return false, false
+		return false, false, false, false
 	}
 
 	signaturesOwnedChecked := false
@@ -885,5 +893,5 @@ func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params 
 		}
 	}
 
-	return mutated, idConflict
+	return mutated, idConflict, signaturesOwnedChecked, signaturesOwned
 }
