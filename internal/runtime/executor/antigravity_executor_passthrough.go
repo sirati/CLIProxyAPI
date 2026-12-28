@@ -442,11 +442,12 @@ func (e *AntigravityExecutor) sendPassthrough(ctx context.Context, call *antigra
 			// mid-session), and the official agy CLI retries it immediately.
 			// Keep it request-scoped so it never imposes a 12-hour model
 			// cooldown or rotates the session off a healthy account — except
-			// when the selected account is a free-tier credential (which may
-			// genuinely lack a paid model before its catalog is observed).
+			// when the selected account is a free-tier credential or has not
+			// yet had its model catalog observed (which may genuinely lack a
+			// paid model).
 			se.requestScoped = true
 			se.retryAfter = nil
-			if isFree, knownFree := antigravityrelay.IsFreeTier(call.auth.ID); !knownFree || !isFree {
+			if isFree, knownFree := antigravityrelay.IsFreeTier(call.auth.ID); knownFree && !isFree && antigravityrelay.HasObservedCatalog(call.auth.ID) {
 				se.requestStop = true
 			}
 		}

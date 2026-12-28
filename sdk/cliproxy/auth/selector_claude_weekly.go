@@ -763,19 +763,51 @@ func claudeWindowReset(signals map[string]string, window string, now time.Time) 
 	return resetAt, resetAt.After(now)
 }
 
-// claudeWindowsRejected reports whether a window that applies to model was
-// rejected in the last observation and has not reset since. The Fable weekly
-// window (7d_oi) only applies to Fable models.
-func claudeWindowsRejected(signals map[string]string, model string, now time.Time) bool {
+// claudeApplicableWindows returns the Claude unified rate-limit windows that
+// govern model.
+func claudeApplicableWindows(model string) []string {
 	windows := []string{"5h", "7d"}
-	if isClaudeFableModel(model) {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	if strings.Contains(lower, "opus") {
+		windows = append(windows, "7d_opus")
+	}
+	if strings.Contains(lower, "sonnet") {
+		windows = append(windows, "7d_sonnet")
+	}
+	if isClaudeFableModel(lower) {
 		windows = append(windows, "7d_oi")
 	}
-	for _, window := range windows {
-		if !strings.EqualFold(signals[window+"-status"], "rejected") {
-			continue
+	return windows
+}
+
+// claudeWindowExhausted reports whether window is currently exhausted (rejected
+// or >=100% utilized) and has not yet passed its reset timestamp. A missing
+// reset timestamp fails closed as exhausted.
+func claudeWindowExhausted(signals map[string]string, window string, now time.Time) (bool, time.Time) {
+	if signals == nil {
+		return false, time.Time{}
+	}
+	resetAt, running := claudeWindowReset(signals, window, now)
+	hasReset := !resetAt.IsZero()
+	if hasReset && !running {
+		return false, time.Time{}
+	}
+	if strings.EqualFold(strings.TrimSpace(signals[window+"-status"]), "rejected") {
+		return true, resetAt
+	}
+	if raw, ok := signals[window+"-utilization"]; ok {
+		if used, errParse := strconv.ParseFloat(strings.TrimSpace(raw), 64); errParse == nil && used >= 1.0 {
+			return true, resetAt
 		}
-		if _, running := claudeWindowReset(signals, window, now); running {
+	}
+	return false, time.Time{}
+}
+
+// claudeWindowsRejected reports whether a window that applies to model was
+// rejected or fully utilized in the last observation and has not reset since.
+func claudeWindowsRejected(signals map[string]string, model string, now time.Time) bool {
+	for _, window := range claudeApplicableWindows(model) {
+		if exhausted, _ := claudeWindowExhausted(signals, window, now); exhausted {
 			return true
 		}
 	}

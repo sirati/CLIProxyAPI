@@ -72,19 +72,21 @@ func localRouteAvailabilityResponse(provider string, dm localmodels.DiscoveredMo
 	creds := 0
 	if dm.Reachable {
 		state = "available"
-		reason = ""
+		reason = "ready"
 		creds = 1
 	}
 	return RouteAvailabilityResponse{
 		RouteAvailabilityStatus: coreauth.RouteAvailabilityStatus{
-			Provider:             strings.ToLower(strings.TrimSpace(provider)),
-			Model:                dm.ID,
-			State:                state,
-			Available:            dm.Reachable,
-			Reason:               reason,
-			EligibleCredentials:  creds,
-			AvailableCredentials: creds,
-			CheckedAt:            now.UTC(),
+			Provider:                      strings.ToLower(strings.TrimSpace(provider)),
+			Model:                         dm.ID,
+			State:                         state,
+			Available:                     dm.Reachable,
+			BudgetConfirmed:               dm.Reachable,
+			Reason:                        reason,
+			EligibleCredentials:           creds,
+			AvailableCredentials:          creds,
+			ConfirmedAvailableCredentials: creds,
+			CheckedAt:                     now.UTC(),
 		},
 		IsLocal:       true,
 		LocalProvider: dm.Provider,
@@ -169,7 +171,7 @@ func (h *Handler) GetRouteAvailability(c *gin.Context) {
 		return true
 	}
 
-	if !send(status.State, status) || status.Available {
+	if !send(status.State, status) || (status.Available && status.BudgetConfirmed) {
 		return
 	}
 
@@ -180,6 +182,8 @@ func (h *Handler) GetRouteAvailability(c *gin.Context) {
 	lastReason := status.Reason
 	lastBucket := status.Bucket
 	lastServingState := status.ServingState
+	lastBudgetConfirmed := status.BudgetConfirmed
+	lastConfirmedCreds := status.ConfirmedAvailableCredentials
 	var lastRetryAt time.Time
 	if status.RetryAt != nil {
 		lastRetryAt = status.RetryAt.UTC()
@@ -187,7 +191,7 @@ func (h *Handler) GetRouteAvailability(c *gin.Context) {
 
 	recheck := func(now time.Time, fromTick bool) (done bool) {
 		nextStatus := h.evaluateRouteAvailability(c.Request.Context(), query, now)
-		if nextStatus.Available {
+		if nextStatus.Available && nextStatus.BudgetConfirmed {
 			send("available", nextStatus)
 			return true
 		}
@@ -198,12 +202,16 @@ func (h *Handler) GetRouteAvailability(c *gin.Context) {
 		changed := !nextRetryAt.Equal(lastRetryAt) ||
 			nextStatus.Reason != lastReason ||
 			nextStatus.Bucket != lastBucket ||
-			nextStatus.ServingState != lastServingState
+			nextStatus.ServingState != lastServingState ||
+			nextStatus.BudgetConfirmed != lastBudgetConfirmed ||
+			nextStatus.ConfirmedAvailableCredentials != lastConfirmedCreds
 		if changed {
 			lastRetryAt = nextRetryAt
 			lastReason = nextStatus.Reason
 			lastBucket = nextStatus.Bucket
 			lastServingState = nextStatus.ServingState
+			lastBudgetConfirmed = nextStatus.BudgetConfirmed
+			lastConfirmedCreds = nextStatus.ConfirmedAvailableCredentials
 			heartbeat = 0
 			return !send("waiting", nextStatus)
 		}

@@ -148,7 +148,7 @@ func TestUsageRetryAfter(t *testing.T) {
 
 func availableUsage(provider string) string {
 	if provider == "codex" {
-		return `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":2,"limit_window_seconds":18000},"secondary_window":{"used_percent":10,"limit_window_seconds":604800}}}`
+		return `{"plan_type":"pro","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":2,"limit_window_seconds":18000},"secondary_window":{"used_percent":10,"limit_window_seconds":604800}}}`
 	}
 	return `{"five_hour":{"utilization":2},"seven_day":{"utilization":10}}`
 }
@@ -455,5 +455,67 @@ func TestClaudeSubscriptionFailureFromRequestSuppressesFirstProbe(t *testing.T) 
 	m.checkUsageGuards(context.Background(), guard)
 	if e.calls[a.ID] != 0 {
 		t.Fatal("known subscription failure still queried usage")
+	}
+}
+
+func TestClaudeUsageSignalsPreserveFableAndHotAddProbeConfirmsBudget(t *testing.T) {
+	ctx := context.Background()
+	m, a, model, e, guard := usageRecoveryFixture(t, "claude")
+
+	// Seed a previously observed Fable 7d_oi window that /api/oauth/usage omits.
+	if err := m.mutateAuthAvailability(ctx, a.ID, func(auth *Auth, _ time.Time) bool {
+		auth.Quota.Signals = map[string]string{
+			"Anthropic-Ratelimit-Unified-7d_oi-Status":      "allowed",
+			"Anthropic-Ratelimit-Unified-7d_oi-Utilization": "0.25",
+		}
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.bodies[a.ID] = `{"five_hour":{"utilization":15,"resets_at":"2026-12-28T20:00:00Z"},"seven_day":{"utilization":30,"resets_at":"2027-01-03T00:00:00Z"},"seven_day_sonnet":{"utilization":40,"resets_at":"2027-01-03T00:00:00Z"}}`
+	m.checkUsageGuards(ctx, guard)
+
+	current, _ := m.GetByID(a.ID)
+	signals := claudeUnifiedSignals(current)
+	if signals["5h-utilization"] != "0.1500" || signals["5h-status"] != "allowed" ||
+		signals["7d-utilization"] != "0.3000" || signals["7d_sonnet-utilization"] != "0.4000" ||
+		signals["7d_oi-utilization"] != "0.25" {
+		t.Fatalf("unexpected merged claude unified signals: %+v", signals)
+	}
+
+	// Registering a brand-new unverified credential while usageGuard is running
+	// enqueues a prompt initial probe on probeNewAuth.
+	guard.probeNewAuth = make(chan string, 4)
+	m.mu.Lock()
+	m.usageGuard = guard
+	m.mu.Unlock()
+	fresh := &Auth{
+		ID:       "claude-hot-add",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{"access_token": "tok-fresh", "expired": time.Now().Add(time.Hour).Format(time.RFC3339)},
+	}
+	e.bodies[fresh.ID] = `{"five_hour":{"utilization":5,"resets_at":"2026-12-28T20:00:00Z"},"seven_day":{"utilization":10,"resets_at":"2027-01-03T00:00:00Z"}}`
+	if _, err := m.Register(ctx, fresh); err != nil {
+		t.Fatal(err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(fresh.ID, "claude", []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(fresh.ID) })
+
+	select {
+	case gotID := <-guard.probeNewAuth:
+		if gotID != fresh.ID {
+			t.Fatalf("probeNewAuth got %q, want %q", gotID, fresh.ID)
+		}
+		m.probeNewlyRegisteredAuth(ctx, guard, gotID, time.Now())
+	default:
+		t.Fatal("expected hot-added unverified credential to enqueue initial usage probe")
+	}
+	if e.calls[fresh.ID] != 1 {
+		t.Fatalf("initial probe calls for %s = %d, want 1", fresh.ID, e.calls[fresh.ID])
+	}
+	probed, _ := m.GetByID(fresh.ID)
+	if len(claudeUnifiedSignals(probed)) == 0 {
+		t.Fatal("expected initial probe to populate Claude unified signals")
 	}
 }

@@ -1234,6 +1234,10 @@ func codexBudgetWindowSnapshot(signals map[string]string, observedAt, now time.T
 	}
 
 	if weeklySlot.present {
+		if weeklySlot.hasUsed && weeklySlot.used >= 100 && (!weeklySlot.hasReset || weeklySlot.resetAt.After(now)) {
+			snap.Exhausted = true
+			return snap, true
+		}
 		if weeklySlot.hasReset && weeklySlot.resetAt.After(now) {
 			rem := 1.0
 			if weeklySlot.hasUsed {
@@ -1251,6 +1255,10 @@ func codexBudgetWindowSnapshot(signals map[string]string, observedAt, now time.T
 
 	if fiveHourSlot.present {
 		snap.HasFiveHour = true
+		if fiveHourSlot.hasUsed && fiveHourSlot.used >= 100 && (!fiveHourSlot.hasReset || fiveHourSlot.resetAt.After(now)) {
+			snap.Exhausted = true
+			return snap, true
+		}
 		refAt := observedAt
 		if refAt.IsZero() {
 			refAt = now

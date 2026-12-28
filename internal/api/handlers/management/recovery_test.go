@@ -20,7 +20,20 @@ func TestRecoveryPollingAndSSE(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	m := coreauth.NewManager(nil, nil, nil)
 	const model = "management-recovery-model"
-	a := &coreauth.Auth{ID: "recovery-management.json", Provider: "claude", Status: coreauth.StatusActive, Metadata: map[string]any{"use_once": true, "use_once_retired": "stopped"}}
+	a := &coreauth.Auth{
+		ID:       "recovery-management.json",
+		Provider: "claude",
+		Status:   coreauth.StatusActive,
+		Metadata: map[string]any{"use_once": true, "use_once_retired": "stopped"},
+		Quota: coreauth.QuotaState{
+			Signals: map[string]string{
+				"Anthropic-Ratelimit-Unified-5h-Status":      "allowed",
+				"Anthropic-Ratelimit-Unified-5h-Utilization": "0.10",
+				"Anthropic-Ratelimit-Unified-7d-Status":      "allowed",
+				"Anthropic-Ratelimit-Unified-7d-Utilization": "0.20",
+			},
+		},
+	}
 	if _, err := m.Register(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +47,7 @@ func TestRecoveryPollingAndSSE(t *testing.T) {
 	router.GET("/recovery/:id", h.GetRecovery)
 	poll := httptest.NewRecorder()
 	router.ServeHTTP(poll, httptest.NewRequest("GET", "/recovery/"+id, nil))
-	if poll.Code != 200 || !strings.Contains(poll.Body.String(), `"state":"waiting"`) {
+	if poll.Code != 200 || !strings.Contains(poll.Body.String(), `"state":"waiting"`) || !strings.Contains(poll.Body.String(), `"budget_confirmed":false`) {
 		t.Fatalf("poll: %d %s", poll.Code, poll.Body.String())
 	}
 	server := httptest.NewServer(router)
@@ -73,10 +86,10 @@ func TestRecoveryPollingAndSSE(t *testing.T) {
 	if event := readEvent(); event != "available" {
 		t.Fatalf("recovery event=%s", event)
 	}
-	// A reconnect after recovery immediately returns the current state.
+	// A reconnect after recovery immediately returns the current state with budget_confirmed=true.
 	poll = httptest.NewRecorder()
 	router.ServeHTTP(poll, httptest.NewRequest("GET", "/recovery/"+id+"?watch=true", nil))
-	if !strings.Contains(poll.Body.String(), "event: available") {
+	if !strings.Contains(poll.Body.String(), "event: available") || !strings.Contains(poll.Body.String(), `"budget_confirmed":true`) {
 		t.Fatalf("reconnect: %s", poll.Body.String())
 	}
 	for _, tc := range []struct {

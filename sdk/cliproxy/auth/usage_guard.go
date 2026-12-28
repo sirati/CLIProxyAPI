@@ -12,6 +12,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	log "github.com/sirupsen/logrus"
 )
@@ -235,6 +236,7 @@ type usageGuard struct {
 	starterWait   func(context.Context, time.Duration) bool
 	codexUsage    map[string]map[string]string
 	wake          chan string
+	probeNewAuth  chan string
 	probeFailures map[string]usageProbeFailure
 	// fiveHourPending, fiveHourAnchors, fiveHourOrganicStart, and fiveHourClaimed
 	// coordinate last-resort 5-hour window starts and organic cancellation per bucket.
@@ -292,7 +294,7 @@ func (m *Manager) StartUsageGuard(parent context.Context) {
 		parent = context.Background()
 	}
 	ctx, cancel := context.WithCancel(parent)
-	guard := &usageGuard{jitter: jitterUsage, starterJitter: weeklyStarterJitter, ctx: ctx, cancel: cancel, holds: make(map[string]time.Time), wake: make(chan string, 1)}
+	guard := &usageGuard{jitter: jitterUsage, starterJitter: weeklyStarterJitter, ctx: ctx, cancel: cancel, holds: make(map[string]time.Time), wake: make(chan string, 1), probeNewAuth: make(chan string, 64)}
 	m.mu.Lock()
 	previous := m.usageGuard
 	m.usageGuard = guard
@@ -313,9 +315,67 @@ func (m *Manager) StartUsageGuard(parent context.Context) {
 				m.pollUsageGuards(ctx, guard, now, false, "", false)
 			case source := <-guard.wake:
 				m.pollUsageGuards(ctx, guard, time.Now(), true, source, false)
+			case authID := <-guard.probeNewAuth:
+				m.probeNewlyRegisteredAuth(ctx, guard, authID, time.Now())
 			}
 		}
 	}()
+}
+
+// triggerInitialUsageProbe schedules a single non-blocking initial usage/catalog
+// probe for a hot-added unverified OAuth credential while the usage guard is
+// running, so newly added compatible accounts confirm budget promptly without
+// waking waiting routes prematurely.
+func (m *Manager) triggerInitialUsageProbe(auth *Auth) {
+	if m == nil || auth == nil {
+		return
+	}
+	m.mu.RLock()
+	guard := m.usageGuard
+	m.mu.RUnlock()
+	if guard == nil || guard.probeNewAuth == nil {
+		return
+	}
+	now := time.Now()
+	needsProbe := false
+	if strings.EqualFold(auth.Provider, antigravityRelayProvider) {
+		needsProbe = m.agyUsageEnabled(auth) && !antigravityrelay.HasObservedCatalog(auth.ID)
+	} else if automaticUsageEligible(auth, now) && len(auth.Quota.Signals) == 0 {
+		needsProbe = true
+	}
+	if !needsProbe {
+		return
+	}
+	select {
+	case guard.probeNewAuth <- auth.ID:
+	default:
+	}
+}
+
+func (m *Manager) probeNewlyRegisteredAuth(ctx context.Context, guard *usageGuard, authID string, now time.Time) {
+	if m == nil || guard == nil || authID == "" || ctx.Err() != nil {
+		return
+	}
+	auth, ok := m.GetByID(authID)
+	if !ok || auth == nil {
+		return
+	}
+	if strings.EqualFold(auth.Provider, antigravityRelayProvider) {
+		if m.agyUsageEnabled(auth) && !antigravityrelay.HasObservedCatalog(auth.ID) {
+			guard.recordUsageCheck(auth, now)
+			m.runWeeklyHarness(ctx, guard, auth, true)
+		}
+		return
+	}
+	if !automaticUsageEligible(auth, now) || len(auth.Quota.Signals) > 0 || ClaudeSubscriptionLapsed(auth) {
+		return
+	}
+	if !guard.usageProbeAllowed(auth, now) {
+		return
+	}
+	guard.recordUsageCheck(auth, now)
+	settings, _ := usageGuardSettingsOf(auth)
+	m.checkUsageGuard(ctx, guard, auth, settings, now)
 }
 
 // StopUsageGuard stops the poller started by StartUsageGuard.
