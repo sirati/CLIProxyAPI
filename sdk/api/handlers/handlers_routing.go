@@ -120,6 +120,15 @@ func isolateCrossFamilyProviders(entryProtocol string, providers []string) []str
 			providers = nonAG
 		}
 	}
+	// Never silently cross-failover between provider-independent local models
+	// and cloud/subscription providers when both register the same model ID.
+	// Callers targeting local explicitly use X-CLIProxy-Provider: local or /local/agy/*.
+	if has(Local) && len(providers) > 1 {
+		nonLocal := excludeExecutionProvider(providers, Local)
+		if len(nonLocal) > 0 {
+			providers = nonLocal
+		}
+	}
 	return providers
 }
 
@@ -273,7 +282,14 @@ func nativeInteractionsExecutionError() *interfaces.ErrorMessage {
 // router selected a built-in provider, it skips model->provider resolution and uses the router's
 // provider (with an optional target model); otherwise it falls back to the registry-based path.
 func (h *BaseAPIHandler) providersForExecution(modelName, originalRequestedModel string, allowImageModel bool, routeDecision modelRouteDecision, execOptions modelExecutionOptions, requestContexts ...context.Context) ([]string, string, *interfaces.ErrorMessage) {
+	var reqCtx context.Context
+	if len(requestContexts) > 0 {
+		reqCtx = requestContexts[0]
+	}
 	forcedProvider := strings.ToLower(strings.TrimSpace(execOptions.ForcedProvider))
+	if forcedProvider == "" {
+		forcedProvider = forcedProviderFromContext(reqCtx)
+	}
 	if forcedProvider != "" {
 		if routeDecision.ExecutorPluginID != "" {
 			return nil, "", nativeInteractionsExecutionError()
@@ -290,6 +306,23 @@ func (h *BaseAPIHandler) providersForExecution(modelName, originalRequestedModel
 		}
 		if errMsg := h.validateSpeechOnlyModel(normalizedModel, execOptions.AllowSpeechModel); errMsg != nil {
 			return nil, "", errMsg
+		}
+		if forcedProvider == Local {
+			baseModel := strings.TrimSpace(thinking.ParseSuffix(normalizedModel).ModelName)
+			registered := RegisteredModelProviders(normalizedModel, baseModel)
+			if !slices.ContainsFunc(registered, func(p string) bool {
+				return strings.EqualFold(strings.TrimSpace(p), Local)
+			}) {
+				body := `{"error":{"message":"","type":"invalid_request_error","code":"model_not_found","param":"model"}}`
+				body, errSet := ojson.Set(body, "error.message", "unknown local model "+normalizedModel)
+				if errSet != nil {
+					body = `{"error":{"message":"unknown local model","type":"invalid_request_error","code":"model_not_found","param":"model"}}`
+				}
+				return nil, "", &interfaces.ErrorMessage{
+					StatusCode: http.StatusBadRequest,
+					Error:      errors.New(body),
+				}
+			}
 		}
 		return []string{forcedProvider}, normalizedModel, nil
 	}
@@ -313,10 +346,6 @@ func (h *BaseAPIHandler) providersForExecution(modelName, originalRequestedModel
 	}
 	if errMsg != nil {
 		return providers, model, errMsg
-	}
-	var reqCtx context.Context
-	if len(requestContexts) > 0 {
-		reqCtx = requestContexts[0]
 	}
 	if headerProvider := ProviderHeaderFromContext(reqCtx, execOptions.Headers); headerProvider != "" {
 		return enforceStrictHeaderProvider(providers, model, headerProvider)

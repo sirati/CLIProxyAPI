@@ -8,18 +8,31 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/localmodels"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
 
 // Handler serves v8-only management operations.
 type Handler struct {
-	authManager *coreauth.Manager
+	authManager    *coreauth.Manager
+	localModels    *localmodels.Manager
+	gatewayTokenFn func() string
 }
 
 // NewHandler creates a v8 management handler bound to authManager.
 func NewHandler(authManager *coreauth.Manager) *Handler {
 	return &Handler{authManager: authManager}
+}
+
+// SetLocalModels attaches the local model manager and scoped gateway token provider
+// used to enrich provider catalogs and route availability with local LLM state.
+func (h *Handler) SetLocalModels(mgr *localmodels.Manager, gatewayTokenFn func() string) {
+	if h == nil {
+		return
+	}
+	h.localModels = mgr
+	h.gatewayTokenFn = gatewayTokenFn
 }
 
 func (h *Handler) lookupAuth(name, authIndex string) (*coreauth.Auth, bool) {

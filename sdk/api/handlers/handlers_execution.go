@@ -74,7 +74,12 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 		providers, errMsg = h.decisionsModelProviders(modelName, execOptions.ForcedProvider)
 	} else {
 		providers, normalizedModel, errMsg = h.providersForExecution(modelName, originalRequestedModel, allowImageModel, routeDecision, execOptions, ctx)
-		providers = adjustExecutionProvidersForEntryProtocol(entryProtocol, providers)
+		if errMsg == nil {
+			providers, errMsg = filterLocalProviderForHarness(ctx, entryProtocol, normalizedModel, providers)
+		}
+		if errMsg == nil {
+			providers = adjustExecutionProvidersForEntryProtocol(entryProtocol, providers)
+		}
 	}
 	if errMsg != nil {
 		return nil, nil, errMsg
@@ -175,6 +180,10 @@ func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handle
 		return h.countWithPluginExecutor(ctx, handlerType, modelName, originalRequestedModel, rawJSON, alt, routeDecision.ExecutorPluginID, execOptions)
 	}
 	providers, normalizedModel, errMsg := h.providersForExecution(modelName, originalRequestedModel, false, routeDecision, execOptions, ctx)
+	if errMsg != nil {
+		return nil, nil, errMsg
+	}
+	providers, errMsg = filterLocalProviderForHarness(ctx, handlerType, normalizedModel, providers)
 	if errMsg != nil {
 		return nil, nil, errMsg
 	}

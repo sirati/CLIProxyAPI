@@ -255,6 +255,9 @@ func (s *Service) applyConfigRuntime(ctx context.Context, commit configCommit, s
 	if s.peerManager != nil {
 		s.peerManager.ApplyConfig(cfg)
 	}
+	if s.localModels != nil {
+		s.localModels.ApplyConfig(cfg.LocalProviders)
+	}
 	if errContext := ctx.Err(); errContext != nil {
 		return false
 	}

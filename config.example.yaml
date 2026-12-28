@@ -1206,6 +1206,32 @@ upstream:
 
 # END API KEY EXAMPLES
 
+# Provider-independent local inference servers (such as NInfer behind gpu-arbiter,
+# Ollama, vLLM, or llama.cpp). Models and live serving states (serving, queued,
+# inactive) are discovered dynamically from each provider's catalog endpoint and
+# exposed only to the selected harnesses. Antigravity exposure uses the dedicated
+# local-only gateway endpoint (/local/agy/*) and never modifies the subscription relay.
+# local-providers:
+#   - name: "ninfer"
+#     base-url: "http://127.0.0.1:18080"
+#     # Optional override; defaults to "<base-url>/v1/models" (subscribes to SSE ?watch=true when supported)
+#     # catalog-url: "http://127.0.0.1:18080/v1/models"
+#     # Optional upstream wire format: "anthropic", "openai", or "gemini" (defaults from catalog api_formats or "anthropic")
+#     # api-format: "anthropic"
+#     # Optional upstream API key (defaults to "local")
+#     # api-key: "local"
+#     # Select which harnesses can see this provider's discovered models:
+#     # antigravity, claude-code, codex, openai, gemini, or "*"
+#     harnesses:
+#       - "antigravity"
+#       - "claude-code"
+#     # Fallback polling cadence when the provider does not support SSE ?watch=true (default: "10s")
+#     poll-interval: "10s"
+#     # Optional per-model overrides (never required when the provider serves a model catalog)
+#     # models:
+#     #   - name: "qwen3.8-27b-quasar"
+#     #     harnesses: ["antigravity", "claude-code", "codex"]
+
 # OAuth/file-backed credentials. Token material stays in the credential store.
 oauth:
   # Authentication directory (supports ~ for home directory)

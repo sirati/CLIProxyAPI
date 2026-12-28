@@ -1,6 +1,7 @@
 package managementv8
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
@@ -8,8 +9,108 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/localmodels"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
+
+// RouteAvailabilityResponse extends RouteAvailabilityStatus with optional
+// local-provider serving metadata when the queried route targets a local model.
+type RouteAvailabilityResponse struct {
+	coreauth.RouteAvailabilityStatus
+	IsLocal       bool                       `json:"is_local,omitempty"`
+	LocalProvider string                     `json:"local_provider,omitempty"`
+	ServingState  localmodels.ServingState   `json:"serving_state,omitempty"`
+	ServingDetail *localmodels.ServingDetail `json:"serving_detail,omitempty"`
+}
+
+// ProviderModelSummaryResponse extends ProviderModelSummary with optional
+// local-provider serving state and harness launch configuration.
+type ProviderModelSummaryResponse struct {
+	coreauth.ProviderModelSummary
+	IsLocal       bool                       `json:"is_local,omitempty"`
+	LocalProvider string                     `json:"local_provider,omitempty"`
+	ServingState  localmodels.ServingState   `json:"serving_state,omitempty"`
+	ServingDetail *localmodels.ServingDetail `json:"serving_detail,omitempty"`
+	Launch        *localmodels.LaunchConfig  `json:"launch,omitempty"`
+}
+
+// ProviderModelCatalogResponse is the JSON payload returned by
+// GET /v8/management/routing/providers/:provider/models.
+type ProviderModelCatalogResponse struct {
+	Provider           string                         `json:"provider"`
+	ObservedAt         time.Time                      `json:"observed_at"`
+	CredentialsTotal   int                            `json:"credentials_total"`
+	CredentialsEnabled int                            `json:"credentials_enabled"`
+	Tiers              []string                       `json:"tiers"`
+	Models             []ProviderModelSummaryResponse `json:"models"`
+}
+
+func localHarnessForProviderParam(provider string) (harness string, isLocalProvider bool, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case constant.Local:
+		return "", true, true
+	case "antigravity":
+		return config.LocalHarnessAntigravity, false, true
+	case "claude", "claude-code":
+		return config.LocalHarnessClaudeCode, false, true
+	case "codex":
+		return config.LocalHarnessCodex, false, true
+	case "openai":
+		return config.LocalHarnessOpenAI, false, true
+	case "gemini":
+		return config.LocalHarnessGemini, false, true
+	default:
+		return "", false, false
+	}
+}
+
+func localRouteAvailabilityResponse(provider string, dm localmodels.DiscoveredModel, now time.Time) RouteAvailabilityResponse {
+	state := "waiting"
+	reason := "local_provider_unreachable"
+	creds := 0
+	if dm.Reachable {
+		state = "available"
+		reason = ""
+		creds = 1
+	}
+	return RouteAvailabilityResponse{
+		RouteAvailabilityStatus: coreauth.RouteAvailabilityStatus{
+			Provider:             strings.ToLower(strings.TrimSpace(provider)),
+			Model:                dm.ID,
+			State:                state,
+			Available:            dm.Reachable,
+			Reason:               reason,
+			EligibleCredentials:  creds,
+			AvailableCredentials: creds,
+			CheckedAt:            now.UTC(),
+		},
+		IsLocal:       true,
+		LocalProvider: dm.Provider,
+		ServingState:  dm.ServingState,
+		ServingDetail: dm.ServingDetail,
+	}
+}
+
+func (h *Handler) evaluateRouteAvailability(ctx context.Context, query coreauth.RouteAvailabilityQuery, now time.Time) RouteAvailabilityResponse {
+	if h.localModels != nil {
+		if strings.EqualFold(strings.TrimSpace(query.Provider), constant.Local) {
+			if dm, found := h.localModels.FindModelForHarness(query.Model, ""); found {
+				return localRouteAvailabilityResponse(constant.Local, dm, now)
+			}
+		}
+	}
+	status := h.authManager.EvaluateRouteAvailability(ctx, query, now)
+	if h.localModels != nil && status.EligibleCredentials == 0 {
+		if harness, _, ok := localHarnessForProviderParam(query.Provider); ok && harness != "" {
+			if dm, found := h.localModels.FindModelForHarness(query.Model, harness); found {
+				return localRouteAvailabilityResponse(query.Provider, dm, now)
+			}
+		}
+	}
+	return RouteAvailabilityResponse{RouteAvailabilityStatus: status}
+}
 
 // GetRouteAvailability evaluates local scheduling availability and real next
 // retry_at ETA for a single-provider (provider, model) route without issuing
@@ -37,16 +138,26 @@ func (h *Handler) GetRouteAvailability(c *gin.Context) {
 		SessionID:        strings.TrimSpace(c.Query("session_id")),
 		PreferredAccount: strings.TrimSpace(c.Query("preferred_account")),
 	}
-	status := h.authManager.EvaluateRouteAvailability(c.Request.Context(), query, time.Now())
 	c.Header("Cache-Control", "no-store")
 	if c.Query("watch") != "true" {
+		status := h.evaluateRouteAvailability(c.Request.Context(), query, time.Now())
 		c.JSON(http.StatusOK, status)
 		return
 	}
 
+	changes, unwatch := h.authManager.WatchAvailabilityChanges()
+	defer unwatch()
+	var localChanges <-chan struct{}
+	unwatchLocal := func() {}
+	if h.localModels != nil {
+		localChanges, unwatchLocal = h.localModels.Watch()
+	}
+	defer unwatchLocal()
+
+	status := h.evaluateRouteAvailability(c.Request.Context(), query, time.Now())
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("X-Accel-Buffering", "no")
-	send := func(event string, value coreauth.RouteAvailabilityStatus) bool {
+	send := func(event string, value RouteAvailabilityResponse) bool {
 		body, errMarshal := json.Marshal(value)
 		if errMarshal != nil {
 			return false
@@ -62,21 +173,20 @@ func (h *Handler) GetRouteAvailability(c *gin.Context) {
 		return
 	}
 
-	changes, unwatch := h.authManager.WatchAvailabilityChanges()
-	defer unwatch()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
 	heartbeat := 0
 	lastReason := status.Reason
 	lastBucket := status.Bucket
+	lastServingState := status.ServingState
 	var lastRetryAt time.Time
 	if status.RetryAt != nil {
 		lastRetryAt = status.RetryAt.UTC()
 	}
 
 	recheck := func(now time.Time, fromTick bool) (done bool) {
-		nextStatus := h.authManager.EvaluateRouteAvailability(c.Request.Context(), query, now)
+		nextStatus := h.evaluateRouteAvailability(c.Request.Context(), query, now)
 		if nextStatus.Available {
 			send("available", nextStatus)
 			return true
@@ -85,11 +195,15 @@ func (h *Handler) GetRouteAvailability(c *gin.Context) {
 		if nextStatus.RetryAt != nil {
 			nextRetryAt = nextStatus.RetryAt.UTC()
 		}
-		changed := !nextRetryAt.Equal(lastRetryAt) || nextStatus.Reason != lastReason || nextStatus.Bucket != lastBucket
+		changed := !nextRetryAt.Equal(lastRetryAt) ||
+			nextStatus.Reason != lastReason ||
+			nextStatus.Bucket != lastBucket ||
+			nextStatus.ServingState != lastServingState
 		if changed {
 			lastRetryAt = nextRetryAt
 			lastReason = nextStatus.Reason
 			lastBucket = nextStatus.Bucket
+			lastServingState = nextStatus.ServingState
 			heartbeat = 0
 			return !send("waiting", nextStatus)
 		}
@@ -113,6 +227,14 @@ func (h *Handler) GetRouteAvailability(c *gin.Context) {
 			if recheck(time.Now(), false) {
 				return
 			}
+		case _, open := <-localChanges:
+			if !open {
+				localChanges = nil
+				continue
+			}
+			if recheck(time.Now(), false) {
+				return
+			}
 		case now := <-ticker.C:
 			if recheck(now, true) {
 				return
@@ -123,7 +245,8 @@ func (h *Handler) GetRouteAvailability(c *gin.Context) {
 
 // GetProviderModels returns the aggregated union of models supported across all
 // enabled credentials of one provider, including observed tiers, free-tier
-// support, and live local availability, without making any upstream call.
+// support, live local availability, and provider-independent local models
+// exposed to that harness, without making any upstream call.
 func (h *Handler) GetProviderModels(c *gin.Context) {
 	if h == nil || h.authManager == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "core auth manager unavailable"})
@@ -136,5 +259,67 @@ func (h *Handler) GetProviderModels(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	catalog := h.authManager.ProviderModelCatalog(c.Request.Context(), provider, time.Now())
-	c.JSON(http.StatusOK, catalog)
+
+	resp := ProviderModelCatalogResponse{
+		Provider:           catalog.Provider,
+		ObservedAt:         catalog.ObservedAt,
+		CredentialsTotal:   catalog.CredentialsTotal,
+		CredentialsEnabled: catalog.CredentialsEnabled,
+		Tiers:              catalog.Tiers,
+		Models:             make([]ProviderModelSummaryResponse, 0, len(catalog.Models)),
+	}
+	if resp.Tiers == nil {
+		resp.Tiers = []string{}
+	}
+
+	harness, isLocalProvider, matchesHarness := localHarnessForProviderParam(provider)
+	if !isLocalProvider {
+		for _, m := range catalog.Models {
+			resp.Models = append(resp.Models, ProviderModelSummaryResponse{ProviderModelSummary: m})
+		}
+	}
+
+	if h.localModels != nil && matchesHarness {
+		gatewayToken := ""
+		if h.gatewayTokenFn != nil {
+			gatewayToken = h.gatewayTokenFn()
+		}
+		snap := h.localModels.Snapshot(harness, gatewayToken)
+		seenIDs := make(map[string]struct{}, len(resp.Models))
+		for _, existing := range resp.Models {
+			seenIDs[strings.ToLower(strings.TrimSpace(existing.ID))] = struct{}{}
+		}
+		for _, dm := range snap.Models {
+			lowerID := strings.ToLower(strings.TrimSpace(dm.ID))
+			if lowerID == "" {
+				continue
+			}
+			if _, exists := seenIDs[lowerID]; exists {
+				continue
+			}
+			seenIDs[lowerID] = struct{}{}
+			creds := 0
+			if dm.Reachable {
+				creds = 1
+			}
+			launchCopy := dm.Launch.Clone()
+			resp.Models = append(resp.Models, ProviderModelSummaryResponse{
+				ProviderModelSummary: coreauth.ProviderModelSummary{
+					ID:                    dm.ID,
+					DisplayName:           dm.DisplayName,
+					Available:             dm.Reachable,
+					SupportingCredentials: creds,
+					AvailableCredentials:  creds,
+					Tiers:                 []string{"local"},
+				},
+				IsLocal:       true,
+				LocalProvider: dm.Provider,
+				ServingState:  dm.ServingState,
+				ServingDetail: dm.ServingDetail,
+				Launch:        &launchCopy,
+			})
+		}
+	}
+
+	c.JSON(http.StatusOK, resp)
 }

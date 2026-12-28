@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/localmodels"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/peer"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
@@ -28,6 +29,7 @@ type serverOptionConfig struct {
 	postAuthPersistHook   auth.PostAuthHook
 	pluginHost            *pluginhost.Host
 	peerManager           *peer.Manager
+	localModels           *localmodels.Manager
 	configReloadHook      func(context.Context, *config.Config)
 	exampleAPIKeySafeMode bool
 }
@@ -139,6 +141,13 @@ func WithPluginHost(host *pluginhost.Host) ServerOption {
 func WithPeerManager(mgr *peer.Manager) ServerOption {
 	return func(cfg *serverOptionConfig) {
 		cfg.peerManager = mgr
+	}
+}
+
+// WithLocalModelsManager attaches the provider-independent local models manager to the HTTP server.
+func WithLocalModelsManager(mgr *localmodels.Manager) ServerOption {
+	return func(cfg *serverOptionConfig) {
+		cfg.localModels = mgr
 	}
 }
 

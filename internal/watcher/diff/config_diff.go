@@ -651,6 +651,14 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 		}
 	}
 
+	// Local inference providers (summarized)
+	if localChanges := DiffLocalProviders(oldCfg.LocalProviders, newCfg.LocalProviders); len(localChanges) > 0 {
+		changes = append(changes, "local-providers:")
+		for _, c := range localChanges {
+			changes = append(changes, "  "+c)
+		}
+	}
+
 	// Vertex-compatible API keys
 	if len(oldCfg.VertexCompatAPIKey) != len(newCfg.VertexCompatAPIKey) {
 		changes = append(changes, fmt.Sprintf("vertex-api-key count: %d -> %d", len(oldCfg.VertexCompatAPIKey), len(newCfg.VertexCompatAPIKey)))
