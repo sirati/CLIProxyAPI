@@ -91,13 +91,13 @@ func TestEvaluateRouteAvailability_AntigravityBudgetsFreeTierSwitchoverAndQuaran
 	}
 
 	// Verify routeRecovery also does NOT falsely report ready because of free1.
-	ready, retry := mgr.routeRecovery(recoveryTicket{
+	ready, retry, reason := mgr.routeRecovery(recoveryTicket{
 		providers:   []string{"antigravity"},
 		model:       "gemini-4-neon-high",
 		passthrough: true,
 	}, now)
-	if ready || !retry.Equal(wantNeonRetry) {
-		t.Fatalf("routeRecovery(neon) = (%v, %v), want (false, %v)", ready, retry, wantNeonRetry)
+	if ready || !retry.Equal(wantNeonRetry) || reason != "quota_exhausted" {
+		t.Fatalf("routeRecovery(neon) = (%v, %v, %q), want (false, %v, quota_exhausted)", ready, retry, reason, wantNeonRetry)
 	}
 
 	// 2. Separate 3P budget: claude-opus-5-5-high is AVAILABLE on both paid accounts despite gemini-weekly being 0%!
@@ -105,8 +105,8 @@ func TestEvaluateRouteAvailability_AntigravityBudgetsFreeTierSwitchoverAndQuaran
 		Provider: "antigravity",
 		Model:    "claude-opus-5-5-high",
 	}, now)
-	if !stOpus.Available || stOpus.State != "available" || stOpus.Bucket != "3p-weekly" || stOpus.AvailableCredentials != 2 {
-		t.Fatalf("opus status = %+v, want available on 3p-weekly with 2 creds", stOpus)
+	if !stOpus.Available || !stOpus.BudgetConfirmed || stOpus.State != "available" || stOpus.Bucket != "3p-weekly" || stOpus.AvailableCredentials != 2 || stOpus.ConfirmedAvailableCredentials != 2 {
+		t.Fatalf("opus status = %+v, want available+confirmed on 3p-weekly with 2 creds", stOpus)
 	}
 
 	// 3. Free-supported model: gemini-3.5-flash-lite IS available via free1 even when both paid accounts have 0% Gemini quota!
@@ -114,8 +114,8 @@ func TestEvaluateRouteAvailability_AntigravityBudgetsFreeTierSwitchoverAndQuaran
 		Provider: "antigravity",
 		Model:    "gemini-3.5-flash-lite",
 	}, now)
-	if !stFlash.Available || stFlash.EligibleCredentials != 3 || stFlash.AvailableCredentials != 1 {
-		t.Fatalf("flash status = %+v, want available (eligible=3, available=1)", stFlash)
+	if !stFlash.Available || !stFlash.BudgetConfirmed || stFlash.EligibleCredentials != 3 || stFlash.AvailableCredentials != 1 || stFlash.ConfirmedAvailableCredentials != 1 {
+		t.Fatalf("flash status = %+v, want available+confirmed (eligible=3, available=1)", stFlash)
 	}
 
 	// 4. Soft session affinity + switchover cooldown:
@@ -190,9 +190,19 @@ func TestNativeFreeTierAntigravityRoutingAndProviderCatalog(t *testing.T) {
 	mgr := NewManager(nil, sel, nil)
 	paid := &Auth{ID: "ag-paid-cat", Provider: "antigravity", Status: StatusActive}
 	free := &Auth{ID: "ag-free-cat", Provider: "antigravity", Status: StatusActive}
-	codexFree := &Auth{ID: "codex-free-cat", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"plan_type": "free"}}
-	codexPro := &Auth{ID: "codex-pro-cat", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"plan_type": "pro"}}
-	for _, a := range []*Auth{paid, free, codexFree, codexPro} {
+	unprobedAG := &Auth{ID: "ag-unprobed-cat", Provider: "antigravity", Status: StatusActive}
+	codexSignals := map[string]string{
+		"X-Codex-Allowed":                  "true",
+		"X-Codex-Limit-Reached":            "false",
+		"X-Codex-Primary-Used-Percent":     "10",
+		"X-Codex-Primary-Window-Minutes":   "300",
+		"X-Codex-Secondary-Used-Percent":   "15",
+		"X-Codex-Secondary-Window-Minutes": "10080",
+	}
+	codexFree := &Auth{ID: "codex-free-cat", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"plan_type": "free"}, Quota: QuotaState{Signals: codexSignals, ObservedAt: now}}
+	codexPro := &Auth{ID: "codex-pro-cat", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"plan_type": "pro"}, Quota: QuotaState{Signals: codexSignals, ObservedAt: now}}
+	codexUnknown := &Auth{ID: "codex-unknown-cat", Provider: "codex", Status: StatusActive}
+	for _, a := range []*Auth{paid, free, unprobedAG, codexFree, codexPro, codexUnknown} {
 		if _, err := mgr.Register(WithSkipPersist(context.Background()), a); err != nil {
 			t.Fatal(err)
 		}
@@ -202,9 +212,14 @@ func TestNativeFreeTierAntigravityRoutingAndProviderCatalog(t *testing.T) {
 		{ID: "gpt-5-mini", DisplayName: "GPT 5 Mini", Type: "codex"},
 		{ID: "gpt-6.1-sol", DisplayName: "GPT 6.1 Sol", Type: "codex"},
 	})
+	reg.RegisterClient(codexUnknown.ID, "codex", []*registry.ModelInfo{
+		{ID: "gpt-5-mini", DisplayName: "GPT 5 Mini", Type: "codex"},
+		{ID: "gpt-6.1-sol", DisplayName: "GPT 6.1 Sol", Type: "codex"},
+	})
 	t.Cleanup(func() {
 		reg.UnregisterClient(codexFree.ID)
 		reg.UnregisterClient(codexPro.ID)
+		reg.UnregisterClient(codexUnknown.ID)
 	})
 
 	antigravityrelay.CaptureQuota(paid.ID, antigravityrelay.MethodLoadCodeAssist, []byte(`{"paidTier":{"id":"g1-pro-tier"}}`))
@@ -258,10 +273,11 @@ func TestNativeFreeTierAntigravityRoutingAndProviderCatalog(t *testing.T) {
 		t.Fatalf("free-exhausted fallback picked = %v (err=%v), want %s", flashFallback, errFB, paid.ID)
 	}
 
-	// 5. ProviderModelCatalog union for Antigravity includes paid-only Neon AND Flash Lite with accurate tiers and availability.
+	// 5. ProviderModelCatalog union for Antigravity includes paid-only Neon AND Flash Lite;
+	// unprobedAG must NOT inflate SupportingCredentials or AvailableCredentials!
 	agCat := mgr.ProviderModelCatalog(context.Background(), "antigravity", now)
-	if agCat.CredentialsTotal != 2 || agCat.CredentialsEnabled != 2 || len(agCat.Models) != 2 {
-		t.Fatalf("ag catalog = %+v, want 2 creds and 2 models", agCat)
+	if agCat.CredentialsTotal != 3 || agCat.CredentialsEnabled != 3 || len(agCat.Models) != 2 {
+		t.Fatalf("ag catalog = %+v, want 3 creds and 2 models", agCat)
 	}
 	byID := map[string]ProviderModelSummary{}
 	for _, m := range agCat.Models {
@@ -274,19 +290,254 @@ func TestNativeFreeTierAntigravityRoutingAndProviderCatalog(t *testing.T) {
 		t.Fatalf("ag catalog flash = %+v", flash)
 	}
 
-	// 6. ProviderModelCatalog union for Codex includes pro-only gpt-6.1-sol AND free+pro gpt-5-mini.
+	// 6. ProviderModelCatalog union for Codex includes pro-only gpt-6.1-sol AND free+pro gpt-5-mini;
+	// codexUnknown (no plan_type / no usage signals) must NOT inflate SupportingCredentials or AvailableCredentials!
 	codexCat := mgr.ProviderModelCatalog(context.Background(), "codex", now)
-	if codexCat.CredentialsEnabled != 2 || len(codexCat.Models) != 2 {
+	if codexCat.CredentialsEnabled != 3 || len(codexCat.Models) != 2 {
 		t.Fatalf("codex catalog = %+v", codexCat)
 	}
 	codexByID := map[string]ProviderModelSummary{}
 	for _, m := range codexCat.Models {
 		codexByID[m.ID] = m
 	}
-	if sol := codexByID["gpt-6.1-sol"]; sol.FreeTierSupported || sol.SupportingCredentials != 1 || !sol.Available {
+	if sol := codexByID["gpt-6.1-sol"]; sol.FreeTierSupported || sol.SupportingCredentials != 1 || sol.AvailableCredentials != 1 || !sol.Available {
 		t.Fatalf("codex catalog gpt-6.1-sol = %+v", sol)
 	}
-	if mini := codexByID["gpt-5-mini"]; !mini.FreeTierSupported || mini.SupportingCredentials != 2 || !mini.Available {
+	if mini := codexByID["gpt-5-mini"]; !mini.FreeTierSupported || mini.SupportingCredentials != 2 || mini.AvailableCredentials != 2 || !mini.Available {
 		t.Fatalf("codex catalog gpt-5-mini = %+v", mini)
+	}
+}
+
+func TestEvaluateRouteAvailability_FailClosedUnverifiedPlanMismatchAndProviderUsage(t *testing.T) {
+	antigravityrelay.ResetQuotaForTest()
+	t.Cleanup(antigravityrelay.ResetQuotaForTest)
+	reg := registry.GetGlobalRegistry()
+
+	now := time.Date(2026, 12, 28, 15, 47, 43, 0, time.UTC)
+	restoreAGClock := antigravityrelay.SetQuotaClockForTest(func() time.Time { return now })
+	defer restoreAGClock()
+
+	mgr := NewManager(nil, &FillFirstSelector{}, nil)
+	mgr.SetConfig(&config.Config{})
+
+	// 1. Reproduces the 2026-12-28 16:47 CET incident:
+	// Paid Antigravity credential exhausted until 18:44:35Z; brand-new unprobed credential joins.
+	paidExhaustedReset := time.Date(2026, 12, 28, 18, 44, 35, 0, time.UTC)
+	agPaid := &Auth{ID: "ag-paid-exhausted", Provider: "antigravity", Status: StatusActive}
+	if _, err := mgr.Register(WithSkipPersist(context.Background()), agPaid); err != nil {
+		t.Fatal(err)
+	}
+	antigravityrelay.CaptureQuota(agPaid.ID, antigravityrelay.MethodLoadCodeAssist, []byte(`{"paidTier":{"id":"g1-pro-tier"}}`))
+	antigravityrelay.CaptureQuota(agPaid.ID, antigravityrelay.MethodFetchAvailableModels, []byte(`{"models":{
+		"gemini-4-neon-xhigh":{"displayName":"Gemini 4 Neon (XHigh)","quotaInfo":{"remainingFraction":0,"resetTime":"2026-12-28T18:44:35Z"}}
+	}}`))
+	antigravityrelay.CaptureQuota(agPaid.ID, antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(`{"groups":[
+		{"displayName":"Gemini","buckets":[{"bucketId":"gemini-5h","window":"5H","remainingFraction":0,"resetTime":"2026-12-28T18:44:35Z"}]}
+	]}`))
+
+	// Register brand-new unprobed Antigravity credential before fetchAvailableModels runs.
+	agNew := &Auth{ID: "ag-8091f336-new", Provider: "antigravity", Status: StatusActive}
+	if _, err := mgr.Register(WithSkipPersist(context.Background()), agNew); err != nil {
+		t.Fatal(err)
+	}
+
+	st := mgr.EvaluateRouteAvailability(context.Background(), RouteAvailabilityQuery{
+		Provider: "antigravity",
+		Model:    "gemini-4-neon-xhigh",
+	}, now)
+	if st.Available || st.BudgetConfirmed || st.State != "waiting" || st.ConfirmedAvailableCredentials != 0 || st.EligibleCredentials != 1 {
+		t.Fatalf("new unprobed cred falsely woke neon route: %+v", st)
+	}
+	if st.Reason != "quota_exhausted" || st.RetryAt == nil || !st.RetryAt.Equal(paidExhaustedReset) {
+		t.Fatalf("expected quota_exhausted with paid retry_at %v, got %+v", paidExhaustedReset, st)
+	}
+	if ready, retry, reason := mgr.routeRecovery(recoveryTicket{
+		providers:   []string{"antigravity"},
+		model:       "gemini-4-neon-xhigh",
+		passthrough: true,
+	}, now); ready || reason != "quota_exhausted" || !retry.Equal(paidExhaustedReset) {
+		t.Fatalf("routeRecovery woke on unprobed cred: (%v, %v, %q)", ready, retry, reason)
+	}
+
+	// Once agNew is probed as free-tier (gemini-helium only), neon stays waiting and helium confirms!
+	antigravityrelay.CaptureQuota(agNew.ID, antigravityrelay.MethodLoadCodeAssist, []byte(`{"currentTier":{"id":"free-tier"}}`))
+	antigravityrelay.CaptureQuota(agNew.ID, antigravityrelay.MethodFetchAvailableModels, []byte(`{"models":{
+		"gemini-helium":{"displayName":"Gemini Helium","quotaInfo":{"remainingFraction":1.0}}
+	}}`))
+	stStillWaiting := mgr.EvaluateRouteAvailability(context.Background(), RouteAvailabilityQuery{
+		Provider: "antigravity",
+		Model:    "gemini-4-neon-xhigh",
+	}, now)
+	if stStillWaiting.Available || stStillWaiting.BudgetConfirmed || stStillWaiting.Reason != "quota_exhausted" {
+		t.Fatalf("free-tier probe woke neon: %+v", stStillWaiting)
+	}
+	stHelium := mgr.EvaluateRouteAvailability(context.Background(), RouteAvailabilityQuery{
+		Provider: "antigravity",
+		Model:    "gemini-helium",
+	}, now)
+	if !stHelium.Available || !stHelium.BudgetConfirmed || stHelium.ConfirmedAvailableCredentials != 1 {
+		t.Fatalf("free-tier helium should confirm available: %+v", stHelium)
+	}
+
+	// 2. Sole unprobed Antigravity credential reports unverified_credentials;
+	// sole free-tier credential reports model_not_supported_by_plan for neon.
+	mgrSolo := NewManager(nil, &FillFirstSelector{}, nil)
+	mgrSolo.SetConfig(&config.Config{})
+	solo := &Auth{ID: "ag-solo-unprobed", Provider: "antigravity", Status: StatusActive}
+	if _, err := mgrSolo.Register(WithSkipPersist(context.Background()), solo); err != nil {
+		t.Fatal(err)
+	}
+	stUnverified := mgrSolo.EvaluateRouteAvailability(context.Background(), RouteAvailabilityQuery{
+		Provider: "antigravity",
+		Model:    "gemini-4-neon-xhigh",
+	}, now)
+	if stUnverified.Available || stUnverified.BudgetConfirmed || stUnverified.Reason != "unverified_credentials" {
+		t.Fatalf("solo unprobed = %+v, want waiting/unverified_credentials", stUnverified)
+	}
+	antigravityrelay.CaptureQuota(solo.ID, antigravityrelay.MethodFetchAvailableModels, []byte(`{"models":{
+		"gemini-helium":{"displayName":"Gemini Helium","quotaInfo":{"remainingFraction":1.0}}
+	}}`))
+	stUnsupported := mgrSolo.EvaluateRouteAvailability(context.Background(), RouteAvailabilityQuery{
+		Provider: "antigravity",
+		Model:    "gemini-4-neon-xhigh",
+	}, now)
+	if stUnsupported.Available || stUnsupported.BudgetConfirmed || stUnsupported.Reason != "model_not_supported_by_plan" {
+		t.Fatalf("solo free-tier neon = %+v, want waiting/model_not_supported_by_plan", stUnsupported)
+	}
+
+	// 3. Claude OAuth: unverified without signals, real retry_at/bucket when rejected (prefix bug regression),
+	// and confirmed after parseUsageObservation populates unified signals.
+	mgrClaude := NewManager(nil, &FillFirstSelector{}, nil)
+	mgrClaude.SetConfig(&config.Config{})
+	claudeAuth := &Auth{ID: "claude-oauth-strict", Provider: "claude", Status: StatusActive}
+	if _, err := mgrClaude.Register(WithSkipPersist(context.Background()), claudeAuth); err != nil {
+		t.Fatal(err)
+	}
+	reg.RegisterClient(claudeAuth.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-4-6"}})
+	t.Cleanup(func() { reg.UnregisterClient(claudeAuth.ID) })
+
+	stClaudeUnverified := mgrClaude.EvaluateRouteAvailability(context.Background(), RouteAvailabilityQuery{
+		Provider: "claude",
+		Model:    "claude-opus-4-6",
+	}, now)
+	if stClaudeUnverified.Available || stClaudeUnverified.BudgetConfirmed || stClaudeUnverified.Reason != "unverified_credentials" {
+		t.Fatalf("claude unverified = %+v, want waiting/unverified_credentials", stClaudeUnverified)
+	}
+
+	claudeReset := now.Add(2 * time.Hour)
+	if err := mgrClaude.mutateAuthAvailability(context.Background(), claudeAuth.ID, func(a *Auth, _ time.Time) bool {
+		a.Quota.Signals = map[string]string{
+			"Anthropic-Ratelimit-Unified-5h-Status":      "rejected",
+			"Anthropic-Ratelimit-Unified-5h-Utilization": "1.0",
+			"Anthropic-Ratelimit-Unified-5h-Reset":       "1798480063",
+			"Anthropic-Ratelimit-Unified-7d-Status":      "allowed",
+			"Anthropic-Ratelimit-Unified-7d-Utilization": "0.4",
+		}
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Verify claudeReset == unix 1798480063.
+	if claudeReset.Unix() != 1798480063 {
+		t.Fatalf("test fixture clock mismatch: %d", claudeReset.Unix())
+	}
+	stClaudeRejected := mgrClaude.EvaluateRouteAvailability(context.Background(), RouteAvailabilityQuery{
+		Provider: "claude",
+		Model:    "claude-opus-4-6",
+	}, now)
+	if stClaudeRejected.Available || stClaudeRejected.BudgetConfirmed || stClaudeRejected.Reason != "quota_exhausted" || stClaudeRejected.Bucket != "five_hour" || stClaudeRejected.RetryAt == nil || !stClaudeRejected.RetryAt.Equal(claudeReset) {
+		t.Fatalf("claude rejected = %+v, want waiting/quota_exhausted/five_hour/%v", stClaudeRejected, claudeReset)
+	}
+
+	obsClaude, errParseClaude := parseUsageObservation("claude", []byte(`{
+		"five_hour":{"utilization":12,"resets_at":"2026-12-28T20:00:00Z"},
+		"seven_day":{"utilization":34,"resets_at":"2027-01-03T00:00:00Z"},
+		"seven_day_opus":{"utilization":15,"resets_at":"2027-01-03T00:00:00Z"}
+	}`))
+	if errParseClaude != nil || len(obsClaude.signals) == 0 {
+		t.Fatalf("parseUsageObservation(claude) = (%+v, %v), want populated signals", obsClaude, errParseClaude)
+	}
+	beforeClaude, _ := mgrClaude.GetByID(claudeAuth.ID)
+	mgrClaude.applyUsageObservation(context.Background(), beforeClaude, obsClaude)
+	stClaudeReady := mgrClaude.EvaluateRouteAvailability(context.Background(), RouteAvailabilityQuery{
+		Provider: "claude",
+		Model:    "claude-opus-4-6",
+	}, now)
+	if !stClaudeReady.Available || !stClaudeReady.BudgetConfirmed || stClaudeReady.ConfirmedAvailableCredentials != 1 {
+		t.Fatalf("claude after usage observation = %+v, want available+confirmed", stClaudeReady)
+	}
+
+	// 4. Codex OAuth: unknown plan_type fails closed; used_percent=100 without reset_at fails closed as quota_exhausted;
+	// model_not_found with disable_cooling=true still excludes credential as model_not_supported_by_plan.
+	mgrCodex := NewManager(nil, &FillFirstSelector{}, nil)
+	mgrCodex.SetConfig(&config.Config{})
+	codexAuth := &Auth{
+		ID:       "codex-oauth-strict",
+		Provider: "codex",
+		Status:   StatusActive,
+		Metadata: map[string]any{"disable_cooling": true},
+	}
+	if _, err := mgrCodex.Register(WithSkipPersist(context.Background()), codexAuth); err != nil {
+		t.Fatal(err)
+	}
+	reg.RegisterClient(codexAuth.ID, "codex", []*registry.ModelInfo{{ID: "gpt-6.3-astra"}})
+	t.Cleanup(func() { reg.UnregisterClient(codexAuth.ID) })
+
+	stCodexNoPlan := mgrCodex.EvaluateRouteAvailability(context.Background(), RouteAvailabilityQuery{
+		Provider: "codex",
+		Model:    "gpt-6.3-astra",
+	}, now)
+	if stCodexNoPlan.Available || stCodexNoPlan.BudgetConfirmed || stCodexNoPlan.Reason != "unverified_credentials" {
+		t.Fatalf("codex unknown plan = %+v, want waiting/unverified_credentials", stCodexNoPlan)
+	}
+
+	obsCodexFull, errParseCodexFull := parseUsageObservation("codex", []byte(`{
+		"plan_type":"pro",
+		"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":100,"limit_window_seconds":18000},"secondary_window":{"used_percent":20,"limit_window_seconds":604800}}
+	}`))
+	if errParseCodexFull != nil || obsCodexFull.planType != "pro" {
+		t.Fatalf("parseUsageObservation(codex full) = (%+v, %v)", obsCodexFull, errParseCodexFull)
+	}
+	beforeCodex, _ := mgrCodex.GetByID(codexAuth.ID)
+	mgrCodex.applyUsageObservation(context.Background(), beforeCodex, obsCodexFull)
+	stCodexFull := mgrCodex.EvaluateRouteAvailability(context.Background(), RouteAvailabilityQuery{
+		Provider: "codex",
+		Model:    "gpt-6.3-astra",
+	}, now)
+	if stCodexFull.Available || stCodexFull.BudgetConfirmed || stCodexFull.Reason != "quota_exhausted" || stCodexFull.Bucket != "five_hour" {
+		t.Fatalf("codex 100%% without reset = %+v, want waiting/quota_exhausted/five_hour", stCodexFull)
+	}
+
+	obsCodexReady, errParseCodexReady := parseUsageObservation("codex", []byte(`{
+		"plan_type":"pro",
+		"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":10,"limit_window_seconds":18000},"secondary_window":{"used_percent":20,"limit_window_seconds":604800}}
+	}`))
+	if errParseCodexReady != nil {
+		t.Fatal(errParseCodexReady)
+	}
+	beforeCodex, _ = mgrCodex.GetByID(codexAuth.ID)
+	mgrCodex.applyUsageObservation(context.Background(), beforeCodex, obsCodexReady)
+	stCodexReady := mgrCodex.EvaluateRouteAvailability(context.Background(), RouteAvailabilityQuery{
+		Provider: "codex",
+		Model:    "gpt-6.3-astra",
+	}, now)
+	if !stCodexReady.Available || !stCodexReady.BudgetConfirmed || stCodexReady.ConfirmedAvailableCredentials != 1 {
+		t.Fatalf("codex ready = %+v, want available+confirmed", stCodexReady)
+	}
+
+	// Upstream model_not_found even with disable_cooling=true excludes gpt-6.3-astra for this credential!
+	mgrCodex.MarkResult(context.Background(), Result{
+		AuthID:   codexAuth.ID,
+		Provider: "codex",
+		Model:    "gpt-6.3-astra",
+		Success:  false,
+		Error:    &Error{Code: "model_not_found", HTTPStatus: http.StatusBadRequest, Message: "The model gpt-6.3-astra is not available for your plan"},
+	})
+	stCodexUnsupported := mgrCodex.EvaluateRouteAvailability(context.Background(), RouteAvailabilityQuery{
+		Provider: "codex",
+		Model:    "gpt-6.3-astra",
+	}, now)
+	if stCodexUnsupported.Available || stCodexUnsupported.BudgetConfirmed || stCodexUnsupported.Reason != "model_not_supported_by_plan" {
+		t.Fatalf("codex model_not_found with disable_cooling = %+v, want waiting/model_not_supported_by_plan", stCodexUnsupported)
 	}
 }

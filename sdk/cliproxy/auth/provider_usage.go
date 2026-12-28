@@ -37,6 +37,7 @@ type usageObservation struct {
 	weeklyUsed float64
 	available  bool
 	signals    map[string]string
+	planType   string
 }
 
 type usageEndpointError struct {
@@ -312,6 +313,49 @@ func (m *Manager) fetchUsageObservation(ctx context.Context, auth *Auth) (usageO
 	return parseUsageObservation(auth.Provider, body)
 }
 
+func parseClaudeUsageWindowSignals(body []byte) map[string]string {
+	root := ojson.ParseBytes(body)
+	if !root.IsObject() {
+		return nil
+	}
+	signals := make(map[string]string)
+	for _, entry := range []struct {
+		jsonKey string
+		winKey  string
+	}{
+		{"five_hour", "5h"},
+		{"seven_day", "7d"},
+		{"seven_day_sonnet", "7d_sonnet"},
+		{"seven_day_opus", "7d_opus"},
+		{"seven_day_overage_included", "7d_oi"},
+	} {
+		window := root.Get(entry.jsonKey)
+		if !window.IsObject() {
+			continue
+		}
+		used := window.Get("utilization")
+		if used.Type == ojson.Number {
+			pct := min(max(used.Float(), 0), 100)
+			frac := pct / 100.0
+			signals[http.CanonicalHeaderKey("anthropic-ratelimit-unified-"+entry.winKey+"-utilization")] = strconv.FormatFloat(frac, 'f', 4, 64)
+			if pct >= 100 {
+				signals[http.CanonicalHeaderKey("anthropic-ratelimit-unified-"+entry.winKey+"-status")] = "rejected"
+			} else {
+				signals[http.CanonicalHeaderKey("anthropic-ratelimit-unified-"+entry.winKey+"-status")] = "allowed"
+			}
+		}
+		if resetsAt := strings.TrimSpace(window.Get("resets_at").String()); resetsAt != "" {
+			if parsed, errParse := time.Parse(time.RFC3339Nano, resetsAt); errParse == nil && parsed.Unix() > 0 {
+				signals[http.CanonicalHeaderKey("anthropic-ratelimit-unified-"+entry.winKey+"-reset")] = strconv.FormatInt(parsed.Unix(), 10)
+			}
+		}
+	}
+	if len(signals) == 0 {
+		return nil
+	}
+	return signals
+}
+
 func parseUsageObservation(provider string, body []byte) (usageObservation, error) {
 	observation := usageObservation{}
 	var err error
@@ -325,16 +369,24 @@ func parseUsageObservation(provider string, body []byte) (usageObservation, erro
 		long := ojson.GetBytes(body, "seven_day.utilization")
 		observation.exhausted = short.Type == ojson.Number && long.Type == ojson.Number && (short.Float() >= 100 || long.Float() >= 100)
 		observation.available = short.Type == ojson.Number && short.Float() >= 0 && short.Float() < 100 && long.Type == ojson.Number && long.Float() >= 0 && long.Float() < 100
+		observation.signals = parseClaudeUsageWindowSignals(body)
 		return observation, nil
 	}
 	observation.weeklyUsed, err = parseCodexWeeklyUsage(body)
 	if err != nil {
 		return observation, err
 	}
-	rate := firstGJSON(ojson.ParseBytes(body), "rate_limit", "rateLimit")
+	root := ojson.ParseBytes(body)
+	rate := firstGJSON(root, "rate_limit", "rateLimit")
 	observation.exhausted = observation.weeklyUsed >= 100
 	observation.signals = make(map[string]string)
 	observation.available = true
+	if plan := firstGJSON(root, "plan_type", "planType"); plan.Type == ojson.String {
+		if text := strings.TrimSpace(plan.String()); validQuotaSignalValue(text) {
+			observation.planType = text
+			observation.signals["X-Codex-Plan-Type"] = text
+		}
+	}
 	// Some Codex accounts have just a weekly primary window.
 	primary := firstGJSON(rate, "primary_window", "primaryWindow")
 	weeklyOnly := firstGJSON(primary, "limit_window_seconds", "limitWindowSeconds").Int() == codexWeekSeconds &&
@@ -366,7 +418,7 @@ func parseUsageObservation(provider string, body []byte) (usageObservation, erro
 	}
 	// The credit balance feeds the credit gate like the x-codex-credits-*
 	// response headers do.
-	if credits := ojson.ParseBytes(body).Get("credits"); credits.IsObject() {
+	if credits := root.Get("credits"); credits.IsObject() {
 		for _, entry := range []struct {
 			header string
 			keys   []string
@@ -382,11 +434,17 @@ func parseUsageObservation(provider string, body []byte) (usageObservation, erro
 			}
 		}
 	}
-	if allowed := firstGJSON(rate, "allowed"); allowed.Type == ojson.False {
-		observation.available = false
+	if allowed := firstGJSON(rate, "allowed"); allowed.Type == ojson.True || allowed.Type == ojson.False {
+		observation.signals["X-Codex-Allowed"] = allowed.Raw
+		if allowed.Type == ojson.False {
+			observation.available = false
+		}
 	}
-	if reached := firstGJSON(rate, "limit_reached", "limitReached"); reached.Type == ojson.True {
-		observation.available = false
+	if reached := firstGJSON(rate, "limit_reached", "limitReached"); reached.Type == ojson.True || reached.Type == ojson.False {
+		observation.signals["X-Codex-Limit-Reached"] = reached.Raw
+		if reached.Type == ojson.True {
+			observation.available = false
+		}
 	}
 	return observation, nil
 }
@@ -489,9 +547,40 @@ func (m *Manager) applyUsageObservation(ctx context.Context, before *Auth, obser
 		}
 		changed := false
 		if len(observation.signals) > 0 {
-			auth.Quota.Signals = observation.signals
+			merged := make(map[string]string, len(observation.signals)+4)
+			for k, v := range observation.signals {
+				merged[k] = v
+			}
+			// Preserve previously observed Claude 7d_oi (Fable) signals if
+			// /api/oauth/usage did not include them and they have not expired.
+			if strings.EqualFold(auth.Provider, "claude") && len(auth.Quota.Signals) > 0 {
+				hasOI := false
+				for k := range merged {
+					if strings.HasPrefix(strings.ToLower(k), claudeUnifiedSignalPrefix+"7d_oi-") {
+						hasOI = true
+						break
+					}
+				}
+				if !hasOI {
+					for k, v := range auth.Quota.Signals {
+						if strings.HasPrefix(strings.ToLower(k), claudeUnifiedSignalPrefix+"7d_oi-") {
+							merged[k] = v
+						}
+					}
+				}
+			}
+			auth.Quota.Signals = merged
 			auth.Quota.ObservedAt = now
 			changed = true
+		}
+		if strings.EqualFold(auth.Provider, "codex") && observation.planType != "" {
+			if auth.Attributes == nil {
+				auth.Attributes = make(map[string]string)
+			}
+			if strings.TrimSpace(auth.Attributes["plan_type"]) == "" {
+				auth.Attributes["plan_type"] = observation.planType
+				changed = true
+			}
 		}
 		if !observation.available || hasUnauthorizedAuthFailure(auth) || strings.HasPrefix(auth.StatusMessage, "usage guard: ") {
 			return changed

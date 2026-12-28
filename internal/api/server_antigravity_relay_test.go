@@ -1200,7 +1200,7 @@ func TestAntigravityRelayCapturesQuotaForTheManagementEndpoint(t *testing.T) {
 	}
 	used := map[string]string{"token-1": "ag-1", "token-2": "ag-2"}[upstream.tokens()[0]]
 	wantCaptured := `{"auth_index":"` + rt.credential(t, used).EnsureIndex() + `","auth_name":"` + used + `.json","email":"` + map[string]string{"ag-1": "one@example.com", "ag-2": "two@example.com"}[used] + `",` +
-		`"models":{"queried_at":"2026-11-29T12:00:00Z","items":[{"model":"gemini-3-flash","display_name":"Gemini 3 Flash","remaining_fraction":0.25,"reset_time":"2026-11-30T01:02:03Z"}]},` +
+		`"models":{"queried_at":"2026-11-29T12:00:00Z","items":[{"model":"gemini-3-flash","display_name":"Gemini 3 Flash","remaining_fraction":0.25,"reset_time":"2026-11-30T01:02:04Z"}]},` +
 		`"summary":{"queried_at":"2026-11-29T12:00:00Z","groups":[{"display_name":"Gemini","description":"Gemini models","buckets":[{"bucket_id":"gemini-5h","display_name":"5 hours","window":"FIVE_HOURS","remaining_fraction":0.5,"remaining_amount":{"value":"12"},"reset_time":"2026-11-30T05:00:00Z","disabled":false}]}]},` +
 		`"credits":{"queried_at":"2026-11-29T12:00:00Z","tier":"g1-pro-tier","available_credits":[{"creditType":"GOOGLE_ONE_AI","creditAmount":"7"}]}}`
 	waitForRelay(t, "the quota capture", func() bool {
@@ -1340,6 +1340,9 @@ func TestAntigravityRelayRecoveryNotificationsOnExhaustion(t *testing.T) {
 			cfg.Routing.RecoveryNotifications = true
 		},
 	})
+	for _, cred := range rt.manager.List() {
+		antigravityrelay.CaptureQuota(cred.ID, antigravityrelay.MethodFetchAvailableModels, []byte(`{"models":{"`+relayModel+`":{"displayName":"Relay Model","quotaInfo":{"remainingFraction":0.8}}}}`))
+	}
 	extractID := func(body string) string {
 		t.Helper()
 		var parsed struct {
@@ -1442,6 +1445,9 @@ func TestAntigravityRelaySwitchoverCooldownReportsSwitchoverTimeAndSwitches(t *t
 			cfg.Antigravity.Relay.SwitchoverCooldown = "5m"
 		},
 	})
+	for _, cred := range rt.manager.List() {
+		antigravityrelay.CaptureQuota(cred.ID, antigravityrelay.MethodFetchAvailableModels, []byte(`{"models":{"`+relayModel+`":{"displayName":"Relay Model","quotaInfo":{"remainingFraction":0.8}}}}`))
+	}
 
 	now := time.Now().UTC().Truncate(time.Second)
 	var clockMu sync.Mutex

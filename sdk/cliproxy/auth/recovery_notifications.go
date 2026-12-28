@@ -1,15 +1,14 @@
 package auth
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
@@ -29,10 +28,12 @@ type recoveryTicket struct {
 // RecoveryStatus describes scheduling availability, not a successful upstream probe.
 // It deliberately exposes no credential identity or secrets.
 type RecoveryStatus struct {
-	ID        string     `json:"id"`
-	State     string     `json:"state"`
-	ExpiresAt time.Time  `json:"expires_at"`
-	RetryAt   *time.Time `json:"retry_at,omitempty"`
+	ID              string     `json:"id"`
+	State           string     `json:"state"`
+	BudgetConfirmed bool       `json:"budget_confirmed"`
+	Reason          string     `json:"reason,omitempty"`
+	ExpiresAt       time.Time  `json:"expires_at"`
+	RetryAt         *time.Time `json:"retry_at,omitempty"`
 }
 
 type recoveryError struct {
@@ -143,7 +144,7 @@ func (m *Manager) trackRecovery(err error, providers []string, model string, pas
 		fromAuthID:  recoverySourceAuthID(err),
 		expires:     now.Add(recoveryTicketTTL),
 	}
-	if ready, _ := m.routeRecovery(ticket, now); ready {
+	if ready, _, _ := m.routeRecovery(ticket, now); ready {
 		return err
 	}
 	var bytes [12]byte
@@ -180,10 +181,18 @@ func (m *Manager) Recovery(id string, now time.Time) (RecoveryStatus, bool) {
 	if !ok || !ticket.expires.After(now) {
 		return RecoveryStatus{}, false
 	}
-	ready, retry := m.routeRecovery(ticket, now)
-	status := RecoveryStatus{ID: id, State: "waiting", ExpiresAt: ticket.expires}
+	ready, retry, reason := m.routeRecovery(ticket, now)
+	status := RecoveryStatus{
+		ID:              id,
+		State:           "waiting",
+		BudgetConfirmed: false,
+		Reason:          reason,
+		ExpiresAt:       ticket.expires,
+	}
 	if ready {
 		status.State = "available"
+		status.BudgetConfirmed = true
+		status.Reason = "ready"
 	} else if !retry.IsZero() {
 		status.RetryAt = &retry
 	}
@@ -197,7 +206,7 @@ func (m *Manager) EarliestPassthroughRecovery(providers []string, model string, 
 	if m == nil || len(providers) == 0 {
 		return time.Time{}, false
 	}
-	ready, retry := m.routeRecovery(recoveryTicket{
+	ready, retry, _ := m.routeRecovery(recoveryTicket{
 		providers:   providers,
 		model:       model,
 		passthrough: true,
@@ -208,21 +217,25 @@ func (m *Manager) EarliestPassthroughRecovery(providers []string, model string, 
 	return retry, true
 }
 
-func (m *Manager) routeRecovery(ticket recoveryTicket, now time.Time) (bool, time.Time) {
+func (m *Manager) routeRecovery(ticket recoveryTicket, now time.Time) (bool, time.Time, string) {
 	var (
-		earliest    time.Time
-		sourceRetry time.Time
-		anyReady    bool
-		sourceReady bool
+		anyProviderAuth        bool
+		allDisabledOrStopped   bool = true
+		eligibleCount          int
+		unverifiedCount        int
+		unsupportedByPlanCount int
+		earliest               time.Time
+		earliestReason         string
+		sourceRetry            time.Time
+		anyReady               bool
+		sourceReady            bool
 	)
 	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
 	cfg, _ := m.runtimeConfig.Load().(*config.Config)
 	reg := registry.GetGlobalRegistry()
+	ctx := context.Background()
 	for _, auth := range m.List() {
-		if isAuthDisabled(auth) {
-			continue
-		}
-		if excludeZeroWeight && authWeight(auth) <= 0 {
+		if auth == nil {
 			continue
 		}
 		match := false
@@ -236,71 +249,85 @@ func (m *Manager) routeRecovery(ticket recoveryTicket, now time.Time) (bool, tim
 		if !match {
 			continue
 		}
-		isAntigravity := normAuthProv == antigravityRelayProvider
-		if ticket.passthrough {
-			if isAntigravity && strings.TrimSpace(ticket.model) != "" {
-				if supported, known := antigravityrelay.SupportsModel(auth.ID, ticket.model); known && !supported {
-					continue
-				}
-			}
-		} else if !m.authSupportsRouteModel(reg, auth, ticket.model) {
+		anyProviderAuth = true
+		if isAuthDisabled(auth) {
 			continue
 		}
-		if isAntigravity {
-			if qUntil, quarantined := antigravityAuthQuarantineUntil(auth, cfg, now); quarantined {
-				if qUntil.After(now) && (earliest.IsZero() || qUntil.Before(earliest)) {
-					earliest = qUntil
-				}
-				if ticket.fromAuthID != "" && auth.ID == ticket.fromAuthID {
-					sourceRetry = qUntil
-				}
-				continue
-			}
+		if excludeZeroWeight && authWeight(auth) <= 0 {
+			continue
 		}
-		selectionModel := ticket.model
-		if !ticket.passthrough {
-			selectionModel = m.selectionModelForAuth(auth, ticket.model)
-		}
-		blocked, _, retry := isAuthBlockedForModel(auth, selectionModel, now)
-		if !blocked && isAntigravity && strings.TrimSpace(selectionModel) != "" {
-			if until, exhausted := antigravityrelay.ModelQuotaExhaustedUntil(auth.ID, selectionModel, now); exhausted {
-				blocked = true
-				retry = until
-			}
-		}
-		if !blocked {
+		allDisabledOrStopped = false
+
+		eval := m.evaluateStrictModelBudgetForCredential(ctx, cfg, reg, auth, normAuthProv, ticket.model, ticket.passthrough, now)
+		switch eval.status {
+		case credBudgetUnsupportedByPlan:
+			unsupportedByPlanCount++
+			continue
+		case credBudgetUnverified:
+			unverifiedCount++
+			continue
+		case credBudgetConfirmed:
+			eligibleCount++
 			anyReady = true
 			if ticket.fromAuthID != "" && auth.ID == ticket.fromAuthID {
 				sourceReady = true
 			}
 			continue
-		}
-		if retry.After(now) {
-			if earliest.IsZero() || retry.Before(earliest) {
-				earliest = retry
-			}
-			if ticket.fromAuthID != "" && auth.ID == ticket.fromAuthID {
-				sourceRetry = retry
+		case credBudgetBlocked:
+			eligibleCount++
+			if !eval.retryAt.IsZero() && eval.retryAt.After(now) {
+				if earliest.IsZero() || eval.retryAt.Before(earliest) {
+					earliest = eval.retryAt
+					earliestReason = eval.reason
+				}
+				if ticket.fromAuthID != "" && auth.ID == ticket.fromAuthID {
+					sourceRetry = eval.retryAt
+				}
+			} else if earliestReason == "" {
+				earliestReason = eval.reason
 			}
 		}
 	}
 	if ticket.notBefore.After(now) {
 		if sourceReady {
-			return true, time.Time{}
+			return true, time.Time{}, "ready"
 		}
 		waitUntil := ticket.notBefore
+		waitReason := "switchover_cooldown"
 		if !anyReady && earliest.After(waitUntil) {
 			waitUntil = earliest
+			if earliestReason != "" {
+				waitReason = earliestReason
+			}
 		}
 		if !sourceRetry.IsZero() && sourceRetry.After(now) && sourceRetry.Before(waitUntil) {
 			waitUntil = sourceRetry
 		}
-		return false, waitUntil
+		return false, waitUntil, waitReason
 	}
 	if anyReady {
-		return true, time.Time{}
+		return true, time.Time{}, "ready"
 	}
-	return false, earliest
+	if !anyProviderAuth {
+		return false, time.Time{}, "no_eligible_credentials"
+	}
+	if allDisabledOrStopped {
+		return false, time.Time{}, "all_disabled"
+	}
+	if eligibleCount == 0 {
+		switch {
+		case unverifiedCount > 0:
+			return false, time.Time{}, "unverified_credentials"
+		case unsupportedByPlanCount > 0:
+			return false, time.Time{}, "model_not_supported_by_plan"
+		default:
+			return false, time.Time{}, "no_eligible_credentials"
+		}
+	}
+	if earliestReason == "" {
+		earliestReason = "cooldown"
+	}
+	return false, earliest, earliestReason
 }
 
 // RecoveryNotificationsEnabled is false by default and on Home-managed instances,

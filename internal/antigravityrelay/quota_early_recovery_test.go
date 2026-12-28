@@ -119,3 +119,77 @@ func TestSupportsModelAndIsFreeTier(t *testing.T) {
 		}
 	}
 }
+
+func TestModelBudgetConfirmed_FailClosedAndNilResetTime(t *testing.T) {
+	ResetQuotaForTest()
+	t.Cleanup(ResetQuotaForTest)
+
+	baseNow := time.Date(2026, 12, 28, 18, 0, 0, 0, time.UTC)
+	restore := SetQuotaClockForTest(func() time.Time { return baseNow })
+	defer restore()
+
+	// 1. Unobserved credential fails closed as unverified_credentials.
+	if HasObservedCatalog("ag-unprobed") {
+		t.Fatal("expected HasObservedCatalog=false for unprobed credential")
+	}
+	if confirmed, reason, _, _ := ModelBudgetConfirmed("ag-unprobed", "gemini-4-neon-xhigh", baseNow); confirmed || reason != "unverified_credentials" {
+		t.Fatalf("unprobed ModelBudgetConfirmed = (%v, %q), want (false, unverified_credentials)", confirmed, reason)
+	}
+
+	// 2. Catalog listing model with empty quotaInfo (no remainingFraction) and no summary fails closed as unverified_credentials.
+	CaptureQuota("ag-no-frac", MethodFetchAvailableModels, []byte(`{"models":{"gemini-4-neon-xhigh":{"displayName":"Neon","quotaInfo":{}}}}`))
+	if !HasObservedCatalog("ag-no-frac") {
+		t.Fatal("expected HasObservedCatalog=true after fetchAvailableModels")
+	}
+	if confirmed, reason, _, _ := ModelBudgetConfirmed("ag-no-frac", "gemini-4-neon-xhigh", baseNow); confirmed || reason != "unverified_credentials" {
+		t.Fatalf("no-fraction ModelBudgetConfirmed = (%v, %q), want (false, unverified_credentials)", confirmed, reason)
+	}
+
+	// 3. Zero remainingFraction with nil resetTime fails closed as quota_exhausted (both model and summary).
+	CaptureQuota("ag-zero-nil-model", MethodFetchAvailableModels, []byte(`{"models":{
+		"gemini-4-neon-xhigh":{"displayName":"Neon","quotaInfo":{"remainingFraction":0}}
+	}}`))
+	if _, exhausted := ModelQuotaExhaustedUntil("ag-zero-nil-model", "gemini-4-neon-xhigh", baseNow); !exhausted {
+		t.Fatal("expected model remainingFraction=0 with nil resetTime to be exhausted")
+	}
+	if confirmed, reason, _, _ := ModelBudgetConfirmed("ag-zero-nil-model", "gemini-4-neon-xhigh", baseNow); confirmed || reason != "quota_exhausted" {
+		t.Fatalf("zero-nil-model ModelBudgetConfirmed = (%v, %q), want (false, quota_exhausted)", confirmed, reason)
+	}
+
+	CaptureQuota("ag-zero-nil-summary", MethodFetchAvailableModels, []byte(`{"models":{
+		"gemini-4-neon-xhigh":{"displayName":"Neon","quotaInfo":{"remainingFraction":0.5}}
+	}}`))
+	CaptureQuota("ag-zero-nil-summary", MethodRetrieveUserQuotaSummary, []byte(`{"groups":[
+		{"displayName":"Gemini","buckets":[{"bucketId":"gemini-5h","window":"5H","remainingFraction":0}]}
+	]}`))
+	if _, exhausted := ModelQuotaExhaustedUntil("ag-zero-nil-summary", "gemini-4-neon-xhigh", baseNow); !exhausted {
+		t.Fatal("expected summary remainingFraction=0 with nil resetTime to be exhausted")
+	}
+	if confirmed, reason, _, bucket := ModelBudgetConfirmed("ag-zero-nil-summary", "gemini-4-neon-xhigh", baseNow); confirmed || reason != "quota_exhausted" || bucket != "gemini-5h" {
+		t.Fatalf("zero-nil-summary ModelBudgetConfirmed = (%v, %q, bucket=%q), want (false, quota_exhausted, gemini-5h)", confirmed, reason, bucket)
+	}
+
+	// 4. Fractional resetTime stays exhausted until CeilTimeToSecond(resetTime), then confirms.
+	CaptureQuota("ag-frac-reset", MethodFetchAvailableModels, []byte(`{"models":{
+		"gemini-4-neon-xhigh":{"displayName":"Neon","quotaInfo":{"remainingFraction":0,"resetTime":"2026-12-28T18:00:05.300Z"}}
+	}}`))
+	wantCeiled := time.Date(2026, 12, 28, 18, 0, 6, 0, time.UTC)
+	beforeCeil := time.Date(2026, 12, 28, 18, 0, 5, 500_000_000, time.UTC)
+	if confirmed, reason, until, _ := ModelBudgetConfirmed("ag-frac-reset", "gemini-4-neon-xhigh", beforeCeil); confirmed || reason != "quota_exhausted" || !until.Equal(wantCeiled) {
+		t.Fatalf("before ceiled reset = (%v, %q, %v), want (false, quota_exhausted, %v)", confirmed, reason, until, wantCeiled)
+	}
+	if confirmed, reason, _, _ := ModelBudgetConfirmed("ag-frac-reset", "gemini-4-neon-xhigh", wantCeiled); !confirmed || reason != "ready" {
+		t.Fatalf("at ceiled reset = (%v, %q), want (true, ready)", confirmed, reason)
+	}
+
+	// 5. Free-tier catalog explicitly returns model_not_supported_by_plan for paid models and ready for free models.
+	CaptureQuota("ag-free-check", MethodFetchAvailableModels, []byte(`{"models":{
+		"gemini-helium":{"displayName":"Gemini Helium","quotaInfo":{"remainingFraction":1.0}}
+	}}`))
+	if confirmed, reason, _, _ := ModelBudgetConfirmed("ag-free-check", "gemini-4-neon-xhigh", baseNow); confirmed || reason != "model_not_supported_by_plan" {
+		t.Fatalf("free-tier paid model = (%v, %q), want (false, model_not_supported_by_plan)", confirmed, reason)
+	}
+	if confirmed, reason, _, _ := ModelBudgetConfirmed("ag-free-check", "gemini-helium", baseNow); !confirmed || reason != "ready" {
+		t.Fatalf("free-tier free model = (%v, %q), want (true, ready)", confirmed, reason)
+	}
+}

@@ -806,7 +806,7 @@ func TestWeekly5hScheduler_AuxiliaryFlashLiteDoesNotPingPongPreGenBinding(t *tes
 		antigravityrelay.ResetIsolationForTest()
 	})
 
-	curNow := time.Date(2026, 12, 26, 19, 11, 0, 0, time.UTC)
+	curNow := time.Now().UTC().Truncate(time.Second)
 	restoreClock := antigravityrelay.SetQuotaClockForTest(func() time.Time { return curNow })
 	t.Cleanup(restoreClock)
 

@@ -140,8 +140,8 @@ func TestGetRouteAvailabilityAndWatchSSE_EarlyRefreshPush(t *testing.T) {
 	]}`))
 
 	ev2, st2 := readEvent()
-	if ev2 != "available" || !st2.Available || st2.State != "available" || st2.AvailableCredentials != 1 {
-		t.Fatalf("second SSE event = (%q, %+v), want available", ev2, st2)
+	if ev2 != "available" || !st2.Available || !st2.BudgetConfirmed || st2.State != "available" || st2.AvailableCredentials != 1 || st2.ConfirmedAvailableCredentials != 1 {
+		t.Fatalf("second SSE event = (%q, %+v), want available+confirmed", ev2, st2)
 	}
 
 	// Aggregated provider models endpoint returns union across paid + free credentials!
@@ -158,5 +158,129 @@ func TestGetRouteAvailabilityAndWatchSSE_EarlyRefreshPush(t *testing.T) {
 	}
 	if catalog.Provider != "antigravity" || catalog.CredentialsEnabled != 2 || len(catalog.Models) != 3 {
 		t.Fatalf("unexpected catalog: %+v", catalog)
+	}
+}
+
+func TestGetRouteAvailabilitySSE_DoesNotWakeOnNewUnprobedOrFreeTierCredential(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	antigravityrelay.ResetQuotaForTest()
+	t.Cleanup(antigravityrelay.ResetQuotaForTest)
+
+	baseNow := time.Now().UTC().Truncate(time.Second)
+	curNow := baseNow
+	restoreClock := antigravityrelay.SetQuotaClockForTest(func() time.Time { return curNow })
+	defer restoreClock()
+
+	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+	manager.SetConfig(&config.Config{})
+	antigravityrelay.SetAvailabilityChangeCallback(manager.NotifyAvailabilityChanged)
+
+	paid := &coreauth.Auth{ID: "ag-paid-exhausted.json", FileName: "ag-paid-exhausted.json", Provider: "antigravity", Status: coreauth.StatusActive}
+	if _, errReg := manager.Register(coreauth.WithSkipPersist(context.Background()), paid); errReg != nil {
+		t.Fatal(errReg)
+	}
+	resetLater := baseNow.Add(3 * time.Hour).Format(time.RFC3339)
+	antigravityrelay.CaptureQuota(paid.ID, antigravityrelay.MethodLoadCodeAssist, []byte(`{"paidTier":{"id":"g1-pro-tier"}}`))
+	antigravityrelay.CaptureQuota(paid.ID, antigravityrelay.MethodFetchAvailableModels, []byte(`{"models":{
+		"gemini-4-neon-xhigh":{"displayName":"Gemini 4 Neon (XHigh)","quotaInfo":{"remainingFraction":0,"resetTime":"`+resetLater+`"}}
+	}}`))
+
+	h := NewHandler(manager)
+	engine := gin.New()
+	engine.GET("/v8/management/routing/availability", h.GetRouteAvailability)
+	srv := httptest.NewServer(engine)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, errReq := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/v8/management/routing/availability?provider=antigravity&model=gemini-4-neon-xhigh&watch=true", nil)
+	if errReq != nil {
+		t.Fatal(errReq)
+	}
+	resp, errDo := http.DefaultClient.Do(req)
+	if errDo != nil {
+		t.Fatalf("watch SSE connect: %v", errDo)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	type sseMsg struct {
+		event string
+		st    coreauth.RouteAvailabilityStatus
+		err   error
+	}
+	events := make(chan sseMsg, 8)
+	go func() {
+		reader := bufio.NewReader(resp.Body)
+		for {
+			var eventName, dataLine string
+			for {
+				line, errRead := reader.ReadString('\n')
+				if errRead != nil {
+					events <- sseMsg{err: errRead}
+					return
+				}
+				line = strings.TrimRight(line, "\r\n")
+				if line == "" {
+					if eventName != "" || dataLine != "" {
+						break
+					}
+					continue
+				}
+				if v, ok := strings.CutPrefix(line, "event: "); ok {
+					eventName = v
+				} else if v, ok := strings.CutPrefix(line, "data: "); ok {
+					dataLine = v
+				}
+			}
+			var st coreauth.RouteAvailabilityStatus
+			if errUnmarshal := json.Unmarshal([]byte(dataLine), &st); errUnmarshal != nil {
+				events <- sseMsg{err: errUnmarshal}
+				return
+			}
+			events <- sseMsg{event: eventName, st: st}
+		}
+	}()
+
+	first := <-events
+	if first.err != nil || first.event != "waiting" || first.st.Available || first.st.BudgetConfirmed || first.st.ConfirmedAvailableCredentials != 0 || first.st.Reason != "quota_exhausted" {
+		t.Fatalf("initial SSE event = %+v, want waiting/quota_exhausted/budget_confirmed=false", first)
+	}
+
+	// Register brand-new unprobed credential (fires NotifyAvailabilityChanged immediately).
+	newFree := &coreauth.Auth{ID: "ag-8091f336.json", FileName: "ag-8091f336.json", Provider: "antigravity", Status: coreauth.StatusActive}
+	if _, errReg := manager.Register(coreauth.WithSkipPersist(context.Background()), newFree); errReg != nil {
+		t.Fatal(errReg)
+	}
+	// Then probe it as free-tier without gemini-4-neon-xhigh.
+	antigravityrelay.CaptureQuota(newFree.ID, antigravityrelay.MethodLoadCodeAssist, []byte(`{"currentTier":{"id":"free-tier"}}`))
+	antigravityrelay.CaptureQuota(newFree.ID, antigravityrelay.MethodFetchAvailableModels, []byte(`{"models":{
+		"gemini-helium":{"displayName":"Gemini Helium","quotaInfo":{"remainingFraction":1.0}}
+	}}`))
+
+	// Synchronous JSON poll MUST still report waiting/budget_confirmed=false.
+	recCheck := httptest.NewRecorder()
+	engine.ServeHTTP(recCheck, httptest.NewRequest(http.MethodGet, "/v8/management/routing/availability?provider=antigravity&model=gemini-4-neon-xhigh", nil))
+	var checkStatus coreauth.RouteAvailabilityStatus
+	if errUnmarshal := json.Unmarshal(recCheck.Body.Bytes(), &checkStatus); errUnmarshal != nil {
+		t.Fatal(errUnmarshal)
+	}
+	if checkStatus.Available || checkStatus.BudgetConfirmed || checkStatus.ConfirmedAvailableCredentials != 0 || checkStatus.Reason != "quota_exhausted" {
+		t.Fatalf("JSON check after unprobed+free cred = %+v, want waiting/quota_exhausted", checkStatus)
+	}
+
+	// Register a second brand-new paid credential and confirm positive budget for gemini-4-neon-xhigh.
+	newPaid := &coreauth.Auth{ID: "ag-paid-new.json", FileName: "ag-paid-new.json", Provider: "antigravity", Status: coreauth.StatusActive}
+	if _, errReg := manager.Register(coreauth.WithSkipPersist(context.Background()), newPaid); errReg != nil {
+		t.Fatal(errReg)
+	}
+	antigravityrelay.CaptureQuota(newPaid.ID, antigravityrelay.MethodLoadCodeAssist, []byte(`{"paidTier":{"id":"g1-pro-tier"}}`))
+	antigravityrelay.CaptureQuota(newPaid.ID, antigravityrelay.MethodFetchAvailableModels, []byte(`{"models":{
+		"gemini-4-neon-xhigh":{"displayName":"Gemini 4 Neon (XHigh)","quotaInfo":{"remainingFraction":0.95,"resetTime":"`+resetLater+`"}}
+	}}`))
+
+	// The VERY NEXT SSE event must be available with budget_confirmed=true (no premature wakes before this).
+	second := <-events
+	if second.err != nil || second.event != "available" || !second.st.Available || !second.st.BudgetConfirmed || second.st.ConfirmedAvailableCredentials != 1 {
+		t.Fatalf("wake SSE event = %+v, want available/budget_confirmed=true/confirmed=1", second)
 	}
 }

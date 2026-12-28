@@ -366,6 +366,7 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	m.codexThrottle().clearAuth(auth.ID)
 	m.queueRefreshReschedule(auth.ID)
 	m.hook.OnAuthRegistered(ctx, auth.Clone())
+	m.triggerInitialUsageProbe(authClone)
 	if cooldownStateChanged {
 		m.persistCooldownStates(context.Background())
 	}

@@ -524,7 +524,9 @@ func optionalTime(v ojson.Result) *string {
 	if err != nil {
 		return nil
 	}
-	s := parsed.UTC().Format(time.RFC3339)
+	// Ceil sub-second reset timestamps upward so availability never reports a
+	// bucket recovered up to 999ms before Google's actual reset instant.
+	s := CeilTimeToSecond(parsed).UTC().Format(time.RFC3339)
 	return &s
 }
 
@@ -718,53 +720,6 @@ func EffortSiblingModels(modelKey string) []string {
 		}
 	}
 	return out
-}
-
-// SupportsModel reports whether the last observed fetchAvailableModels catalog
-// for authID exposes model (or an effort sibling / stem when appropriate).
-// When no catalog has been captured yet, known is false and supported is true.
-func SupportsModel(authID, model string) (supported bool, known bool) {
-	authID = strings.TrimSpace(authID)
-	modelKey := strings.ToLower(strings.TrimSpace(model))
-	if authID == "" || modelKey == "" {
-		return true, false
-	}
-	quotaMu.Lock()
-	snap := entryLocked(authID).snapshot
-	items := slices.Clone(snap.Models.Items)
-	quotaMu.Unlock()
-	if len(items) == 0 {
-		return true, false
-	}
-	hasExplicitEffort := false
-	stem := modelKey
-	for _, suffix := range effortTierSuffixes {
-		if cut, ok := strings.CutSuffix(modelKey, suffix); ok && cut != "" {
-			hasExplicitEffort = true
-			stem = cut
-			break
-		}
-	}
-	siblings := EffortSiblingModels(modelKey)
-	for _, item := range items {
-		itemKey := strings.ToLower(strings.TrimSpace(item.Model))
-		if itemKey == "" {
-			continue
-		}
-		if itemKey == modelKey {
-			return true, true
-		}
-		if hasExplicitEffort {
-			if itemKey == stem {
-				return true, true
-			}
-			continue
-		}
-		if slices.Contains(siblings, itemKey) {
-			return true, true
-		}
-	}
-	return false, true
 }
 
 func matchingSummaryBucket(summary SummaryQuota, resetAt time.Time, failedItem *ModelQuota) (string, *float64) {
@@ -1173,7 +1128,7 @@ func summaryOverridesStaleModelItem(snap QuotaSnapshot, modelKey string, now tim
 			}
 			seen = true
 			if *bucket.RemainingFraction <= exhaustedClearMinFraction {
-				if rt, ok := parseRFC3339Ptr(bucket.ResetTime); !ok || rt.After(now) {
+				if rt, ok := parseRFC3339Ptr(bucket.ResetTime); !ok || CeilTimeToSecond(rt).After(now) {
 					return false
 				}
 			}
@@ -1204,33 +1159,18 @@ func modelsOverrideStaleSummaryBucket(snap QuotaSnapshot, modelKey string, now t
 	return false
 }
 
-// ModelQuotaExhaustedUntil reports whether (authID, model) is currently marked
-// exhausted (either from a prior 429 QUOTA_EXHAUSTED on that model/bucket or
-// from an explicit zero remaining_fraction with a future reset_time in the
-// passive quota snapshot).
-func ModelQuotaExhaustedUntil(authID, model string, now time.Time) (time.Time, bool) {
-	authID = strings.TrimSpace(authID)
-	modelKey := strings.ToLower(strings.TrimSpace(model))
-	if authID == "" || modelKey == "" {
-		return time.Time{}, false
-	}
-	if now.IsZero() {
-		now = quotaNow().UTC()
-	}
-	quotaMu.Lock()
-	defer quotaMu.Unlock()
-
+func modelQuotaExhaustedUntilLocked(authID, modelKey string, now time.Time) (time.Time, bool) {
 	ex := exhaustedEntryLocked(authID)
-	if rec, ok := ex.models[modelKey]; ok && rec.ExhaustedUntil.After(now) {
-		return rec.ExhaustedUntil, true
+	if rec, ok := ex.models[modelKey]; ok && CeilTimeToSecond(rec.ExhaustedUntil).After(now) {
+		return CeilTimeToSecond(rec.ExhaustedUntil), true
 	}
 	siblings := EffortSiblingModels(modelKey)
 	for _, sibling := range siblings {
 		if sibling == modelKey {
 			continue
 		}
-		if rec, ok := ex.models[sibling]; ok && rec.ExhaustedUntil.After(now) {
-			return rec.ExhaustedUntil, true
+		if rec, ok := ex.models[sibling]; ok && CeilTimeToSecond(rec.ExhaustedUntil).After(now) {
+			return CeilTimeToSecond(rec.ExhaustedUntil), true
 		}
 	}
 	snap := entryLocked(authID).snapshot
@@ -1242,8 +1182,14 @@ func ModelQuotaExhaustedUntil(authID, model string, now time.Time) (time.Time, b
 			}
 			matchedExact = true
 			if item.RemainingFraction != nil && *item.RemainingFraction <= 0 {
-				if resetAt, ok := parseRFC3339Ptr(item.ResetTime); ok && resetAt.After(now) {
-					return resetAt, true
+				if resetAt, ok := parseRFC3339Ptr(item.ResetTime); ok {
+					if ceiled := CeilTimeToSecond(resetAt); ceiled.After(now) {
+						return ceiled, true
+					}
+				} else {
+					// Zero remaining fraction with missing/unparseable resetTime
+					// must fail closed as exhausted rather than available.
+					return time.Time{}, true
 				}
 			}
 			break
@@ -1255,8 +1201,12 @@ func ModelQuotaExhaustedUntil(authID, model string, now time.Time) (time.Time, b
 					continue
 				}
 				if item.RemainingFraction != nil && *item.RemainingFraction <= 0 {
-					if resetAt, ok := parseRFC3339Ptr(item.ResetTime); ok && resetAt.After(now) {
-						return resetAt, true
+					if resetAt, ok := parseRFC3339Ptr(item.ResetTime); ok {
+						if ceiled := CeilTimeToSecond(resetAt); ceiled.After(now) {
+							return ceiled, true
+						}
+					} else {
+						return time.Time{}, true
 					}
 				}
 			}
@@ -1265,6 +1215,7 @@ func ModelQuotaExhaustedUntil(authID, model string, now time.Time) (time.Time, b
 	if !modelsOverrideStaleSummaryBucket(snap, modelKey, now) {
 		if weeklyID, fiveHourID := WeeklyBucketIDForModel(modelKey); weeklyID != "" {
 			var latest time.Time
+			exhausted := false
 			for _, group := range snap.Summary.Groups {
 				for _, bucket := range group.Buckets {
 					id := strings.TrimSpace(bucket.BucketID)
@@ -1274,14 +1225,19 @@ func ModelQuotaExhaustedUntil(authID, model string, now time.Time) (time.Time, b
 					if bucket.Disabled || bucket.RemainingFraction == nil || *bucket.RemainingFraction > 0 {
 						continue
 					}
-					if resetAt, ok := parseRFC3339Ptr(bucket.ResetTime); ok && resetAt.After(now) {
-						if resetAt.After(latest) {
-							latest = resetAt
+					if resetAt, ok := parseRFC3339Ptr(bucket.ResetTime); ok {
+						if ceiled := CeilTimeToSecond(resetAt); ceiled.After(now) {
+							exhausted = true
+							if ceiled.After(latest) {
+								latest = ceiled
+							}
 						}
+					} else {
+						exhausted = true
 					}
 				}
 			}
-			if !latest.IsZero() {
+			if exhausted {
 				return latest, true
 			}
 		}
@@ -1289,24 +1245,29 @@ func ModelQuotaExhaustedUntil(authID, model string, now time.Time) (time.Time, b
 	return time.Time{}, false
 }
 
-// ExhaustedBucketForModel returns the specific Antigravity quota bucket ID
-// (e.g. "gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly") currently
-// exhausting model for authID, falling back to WeeklyBucketIDForModel.
-func ExhaustedBucketForModel(authID, model string, now time.Time) string {
+// ModelQuotaExhaustedUntil reports whether (authID, model) is currently marked
+// exhausted (either from a prior 429 QUOTA_EXHAUSTED on that model/bucket or
+// from an explicit zero remaining_fraction with a future or missing reset_time
+// in the passive quota snapshot).
+func ModelQuotaExhaustedUntil(authID, model string, now time.Time) (time.Time, bool) {
 	authID = strings.TrimSpace(authID)
 	modelKey := strings.ToLower(strings.TrimSpace(model))
-	weeklyID, fiveHourID := WeeklyBucketIDForModel(modelKey)
 	if authID == "" || modelKey == "" {
-		return weeklyID
+		return time.Time{}, false
 	}
 	if now.IsZero() {
 		now = quotaNow().UTC()
 	}
 	quotaMu.Lock()
 	defer quotaMu.Unlock()
+	return modelQuotaExhaustedUntilLocked(authID, modelKey, now)
+}
+
+func exhaustedBucketForModelLocked(authID, modelKey string, now time.Time) string {
+	weeklyID, fiveHourID := WeeklyBucketIDForModel(modelKey)
 	ex := exhaustedEntryLocked(authID)
 	for _, key := range append([]string{modelKey}, EffortSiblingModels(modelKey)...) {
-		if rec, ok := ex.models[key]; ok && rec.ExhaustedUntil.After(now) && strings.TrimSpace(rec.BucketID) != "" {
+		if rec, ok := ex.models[key]; ok && CeilTimeToSecond(rec.ExhaustedUntil).After(now) && strings.TrimSpace(rec.BucketID) != "" {
 			return strings.TrimSpace(rec.BucketID)
 		}
 	}
@@ -1321,13 +1282,157 @@ func ExhaustedBucketForModel(authID, model string, now time.Time) string {
 				if bucket.Disabled || bucket.RemainingFraction == nil || *bucket.RemainingFraction > 0 {
 					continue
 				}
-				if resetAt, ok := parseRFC3339Ptr(bucket.ResetTime); ok && resetAt.After(now) {
+				if resetAt, ok := parseRFC3339Ptr(bucket.ResetTime); !ok || CeilTimeToSecond(resetAt).After(now) {
 					return id
 				}
 			}
 		}
 	}
 	return weeklyID
+}
+
+// ExhaustedBucketForModel returns the specific Antigravity quota bucket ID
+// (e.g. "gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly") currently
+// exhausting model for authID, falling back to WeeklyBucketIDForModel.
+func ExhaustedBucketForModel(authID, model string, now time.Time) string {
+	authID = strings.TrimSpace(authID)
+	modelKey := strings.ToLower(strings.TrimSpace(model))
+	weeklyID, _ := WeeklyBucketIDForModel(modelKey)
+	if authID == "" || modelKey == "" {
+		return weeklyID
+	}
+	if now.IsZero() {
+		now = quotaNow().UTC()
+	}
+	quotaMu.Lock()
+	defer quotaMu.Unlock()
+	return exhaustedBucketForModelLocked(authID, modelKey, now)
+}
+
+// HasObservedCatalog reports whether authID has a non-empty observed
+// fetchAvailableModels catalog.
+func HasObservedCatalog(authID string) bool {
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return false
+	}
+	quotaMu.Lock()
+	hasItems := len(entryLocked(authID).snapshot.Models.Items) > 0
+	quotaMu.Unlock()
+	return hasItems
+}
+
+func supportsModelItems(items []ModelQuota, modelKey string) (supported bool, matchedHasFraction bool) {
+	if len(items) == 0 {
+		return false, false
+	}
+	hasExplicitEffort := false
+	stem := modelKey
+	for _, suffix := range effortTierSuffixes {
+		if cut, ok := strings.CutSuffix(modelKey, suffix); ok && cut != "" {
+			hasExplicitEffort = true
+			stem = cut
+			break
+		}
+	}
+	siblings := EffortSiblingModels(modelKey)
+	for _, item := range items {
+		itemKey := strings.ToLower(strings.TrimSpace(item.Model))
+		if itemKey == "" {
+			continue
+		}
+		if itemKey == modelKey {
+			return true, item.RemainingFraction != nil
+		}
+		if hasExplicitEffort {
+			if itemKey == stem {
+				return true, item.RemainingFraction != nil
+			}
+			continue
+		}
+		if slices.Contains(siblings, itemKey) {
+			supported = true
+			if item.RemainingFraction != nil {
+				matchedHasFraction = true
+			}
+		}
+	}
+	return supported, matchedHasFraction
+}
+
+// SupportsModel reports whether authID's observed fetchAvailableModels catalog
+// includes model. known is false when no non-empty model catalog has been
+// observed yet for authID (callers treat unknown accounts as eligible so fresh
+// credentials can complete their initial calls).
+func SupportsModel(authID, model string) (supported bool, known bool) {
+	authID = strings.TrimSpace(authID)
+	modelKey := strings.ToLower(strings.TrimSpace(model))
+	if authID == "" || modelKey == "" {
+		return true, false
+	}
+	quotaMu.Lock()
+	snap := entryLocked(authID).snapshot
+	items := slices.Clone(snap.Models.Items)
+	quotaMu.Unlock()
+	if len(items) == 0 {
+		return true, false
+	}
+	sup, _ := supportsModelItems(items, modelKey)
+	return sup, true
+}
+
+// ModelBudgetConfirmed evaluates strict fail-closed budget confirmation for
+// (authID, model) at now. It returns confirmed=true ONLY when:
+//  1. authID has a non-empty observed fetchAvailableModels catalog that
+//     explicitly includes model;
+//  2. neither durable 429 exhaustion records nor observed model/summary quota
+//     snapshots mark model (or its quota buckets) exhausted at now; and
+//  3. at least one matching model item or non-disabled matching summary bucket
+//     carries an observed remaining_fraction (confirming positive budget or an
+//     elapsed ceiled reset on a previously verified bucket).
+func ModelBudgetConfirmed(authID, model string, now time.Time) (confirmed bool, reason string, retryAt time.Time, bucket string) {
+	authID = strings.TrimSpace(authID)
+	modelKey := strings.ToLower(strings.TrimSpace(model))
+	weeklyID, fiveHourID := WeeklyBucketIDForModel(modelKey)
+	if authID == "" || modelKey == "" {
+		return false, "unverified_credentials", time.Time{}, weeklyID
+	}
+	if now.IsZero() {
+		now = quotaNow().UTC()
+	}
+	quotaMu.Lock()
+	defer quotaMu.Unlock()
+
+	snap := entryLocked(authID).snapshot
+	if len(snap.Models.Items) == 0 {
+		return false, "unverified_credentials", time.Time{}, weeklyID
+	}
+	supported, matchedHasFraction := supportsModelItems(snap.Models.Items, modelKey)
+	if !supported {
+		return false, "model_not_supported_by_plan", time.Time{}, weeklyID
+	}
+	if until, exhausted := modelQuotaExhaustedUntilLocked(authID, modelKey, now); exhausted {
+		return false, "quota_exhausted", until, exhaustedBucketForModelLocked(authID, modelKey, now)
+	}
+	observedBudget := matchedHasFraction
+	if !observedBudget && weeklyID != "" {
+		for _, group := range snap.Summary.Groups {
+			for _, b := range group.Buckets {
+				id := strings.TrimSpace(b.BucketID)
+				if (id == weeklyID || id == fiveHourID) && !b.Disabled && b.RemainingFraction != nil {
+					observedBudget = true
+					break
+				}
+			}
+			if observedBudget {
+				break
+			}
+		}
+	}
+	if !observedBudget {
+		return false, "unverified_credentials", time.Time{}, weeklyID
+	}
+	return true, "ready", time.Time{}, weeklyID
 }
 
 // Tier returns the last observed subscription tier string for authID (such as

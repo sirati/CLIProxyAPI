@@ -23,22 +23,334 @@ type RouteAvailabilityQuery struct {
 // RouteAvailabilityStatus reports local scheduling availability and ETA for a
 // (provider, model) route, accounting for separate provider quota buckets,
 // free-tier model eligibility, cooldowns, network quarantine, outage backoff,
-// and soft session affinity / switchover cooldowns.
+// strict fail-closed budget verification, and soft session affinity /
+// switchover cooldowns.
 type RouteAvailabilityStatus struct {
-	Provider             string     `json:"provider"`
-	Model                string     `json:"model"`
-	State                string     `json:"state"`
-	Available            bool       `json:"available"`
-	RetryAt              *time.Time `json:"retry_at,omitempty"`
-	RetryAfterSeconds    int64      `json:"retry_after_seconds,omitempty"`
-	Reason               string     `json:"reason"`
-	Bucket               string     `json:"bucket,omitempty"`
-	Switchover           bool       `json:"switchover"`
-	EligibleCredentials  int        `json:"eligible_credentials"`
-	AvailableCredentials int        `json:"available_credentials"`
-	BoundAuthID          string     `json:"bound_auth_id,omitempty"`
-	BoundAvailable       *bool      `json:"bound_available,omitempty"`
-	CheckedAt            time.Time  `json:"checked_at"`
+	Provider                      string     `json:"provider"`
+	Model                         string     `json:"model"`
+	State                         string     `json:"state"`
+	Available                     bool       `json:"available"`
+	BudgetConfirmed               bool       `json:"budget_confirmed"`
+	RetryAt                       *time.Time `json:"retry_at,omitempty"`
+	RetryAfterSeconds             int64      `json:"retry_after_seconds,omitempty"`
+	Reason                        string     `json:"reason"`
+	Bucket                        string     `json:"bucket,omitempty"`
+	Switchover                    bool       `json:"switchover"`
+	EligibleCredentials           int        `json:"eligible_credentials"`
+	AvailableCredentials          int        `json:"available_credentials"`
+	ConfirmedAvailableCredentials int        `json:"confirmed_available_credentials"`
+	BoundAuthID                   string     `json:"bound_auth_id,omitempty"`
+	BoundAvailable                *bool      `json:"bound_available,omitempty"`
+	CheckedAt                     time.Time  `json:"checked_at"`
+}
+
+const modelSupportExclusionTTL = 12 * time.Hour
+
+// isAuthModelUnsupportedByPlan reports whether auth recently received an
+// upstream model-support failure (for example model_not_found or "not available
+// for your plan") for model. This remains active for up to 12 hours even when
+// disable_cooling clears NextRetryAfter.
+func isAuthModelUnsupportedByPlan(auth *Auth, model string, now time.Time) bool {
+	if auth == nil || len(auth.ModelStates) == 0 || strings.TrimSpace(model) == "" {
+		return false
+	}
+	key := modelStateLookupKey(auth, model)
+	for sm, state := range auth.ModelStates {
+		if state == nil || state.LastError == nil || !isModelSupportResultError(state.LastError) {
+			continue
+		}
+		if modelStateLookupKey(auth, sm) != key {
+			continue
+		}
+		if !state.NextRetryAfter.IsZero() {
+			if state.NextRetryAfter.After(now) {
+				return true
+			}
+			continue
+		}
+		if (state.Unavailable || state.Status == StatusError) && (state.UpdatedAt.IsZero() || now.Sub(state.UpdatedAt) < modelSupportExclusionTTL) {
+			return true
+		}
+	}
+	return false
+}
+
+func codexAuthPlanType(auth *Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if plan := authAttribute(auth, "plan_type"); plan != "" {
+		return plan
+	}
+	if plan := authMetadataString(auth, "plan_type"); plan != "" {
+		return plan
+	}
+	if len(auth.Quota.Signals) > 0 {
+		if plan := strings.TrimSpace(usageSignal(auth.Quota.Signals, "X-Codex-Plan-Type")); plan != "" {
+			return plan
+		}
+	}
+	return ""
+}
+
+func codexExhaustedRetryAtAndBucket(auth *Auth, now time.Time) (time.Time, string) {
+	if auth == nil || len(auth.Quota.Signals) == 0 {
+		return time.Time{}, ""
+	}
+	primary := parseCodexWindowSlot(auth.Quota.Signals, "x-codex-primary-", auth.Quota.ObservedAt, now)
+	secondary := parseCodexWindowSlot(auth.Quota.Signals, "x-codex-secondary-", auth.Quota.ObservedAt, now)
+
+	slotBucket := func(slot codexWindowSlot, isPrimary bool, otherPresent bool) string {
+		if slot.hasWindow {
+			if isCodexLongWindowMinutes(slot.windowMins) {
+				return "seven_day"
+			}
+			if slot.windowMins == codexFiveHourWindowMinutes {
+				return "five_hour"
+			}
+		}
+		if !isPrimary {
+			return "seven_day"
+		}
+		if !otherPresent && slot.hasReset {
+			anchor := auth.Quota.ObservedAt
+			if anchor.IsZero() {
+				anchor = now
+			}
+			if slot.resetAt.Sub(anchor) > 6*time.Hour {
+				return "seven_day"
+			}
+		}
+		return "five_hour"
+	}
+
+	var latest time.Time
+	bucket := ""
+	checkSlot := func(slot codexWindowSlot, isPrimary bool, otherPresent bool) {
+		if !slot.present || !slot.hasUsed || slot.used < 100 {
+			return
+		}
+		if slot.hasReset && !slot.resetAt.After(now) {
+			return
+		}
+		if slot.hasReset && slot.resetAt.After(latest) {
+			latest = slot.resetAt
+			bucket = slotBucket(slot, isPrimary, otherPresent)
+		} else if bucket == "" {
+			bucket = slotBucket(slot, isPrimary, otherPresent)
+		}
+	}
+	checkSlot(primary, true, secondary.present)
+	checkSlot(secondary, false, primary.present)
+
+	if latest.IsZero() {
+		allowedRaw := strings.TrimSpace(usageSignal(auth.Quota.Signals, "x-codex-allowed"))
+		reachedRaw := strings.TrimSpace(usageSignal(auth.Quota.Signals, "x-codex-limit-reached"))
+		if strings.EqualFold(allowedRaw, "false") || strings.EqualFold(reachedRaw, "true") {
+			for _, item := range []struct {
+				slot      codexWindowSlot
+				isPrimary bool
+				other     bool
+			}{{primary, true, secondary.present}, {secondary, false, primary.present}} {
+				if item.slot.present && item.slot.hasReset && item.slot.resetAt.After(now) {
+					if item.slot.resetAt.After(latest) {
+						latest = item.slot.resetAt
+						bucket = slotBucket(item.slot, item.isPrimary, item.other)
+					}
+				}
+			}
+		}
+	}
+	return latest, bucket
+}
+
+func claudeWindowBucketName(window string) string {
+	switch window {
+	case "5h":
+		return "five_hour"
+	case "7d":
+		return "seven_day"
+	case "7d_sonnet":
+		return "seven_day_sonnet"
+	case "7d_opus":
+		return "seven_day_opus"
+	case "7d_oi":
+		return "seven_day_overage_included"
+	default:
+		return window
+	}
+}
+
+func claudeSignalsHaveObservedBudget(signals map[string]string) bool {
+	if len(signals) == 0 {
+		return false
+	}
+	for _, window := range []string{"5h", "7d"} {
+		if strings.TrimSpace(signals[window+"-utilization"]) != "" ||
+			strings.TrimSpace(signals[window+"-status"]) != "" ||
+			strings.TrimSpace(signals[window+"-reset"]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func claudeModelExhaustedInfo(signals map[string]string, model string, now time.Time) (exhausted bool, retryAt time.Time, bucket string) {
+	if len(signals) == 0 {
+		return false, time.Time{}, ""
+	}
+	for _, window := range claudeApplicableWindows(model) {
+		ex, resetAt := claudeWindowExhausted(signals, window, now)
+		if !ex {
+			continue
+		}
+		exhausted = true
+		if !resetAt.IsZero() && resetAt.After(now) {
+			if resetAt.After(retryAt) {
+				retryAt = resetAt
+				bucket = claudeWindowBucketName(window)
+			}
+		} else if bucket == "" {
+			bucket = claudeWindowBucketName(window)
+		}
+	}
+	return exhausted, retryAt, bucket
+}
+
+type strictCredentialBudgetStatus int
+
+const (
+	credBudgetConfirmed strictCredentialBudgetStatus = iota
+	credBudgetUnsupportedByPlan
+	credBudgetUnverified
+	credBudgetBlocked
+)
+
+type strictCredentialBudgetResult struct {
+	status  strictCredentialBudgetStatus
+	reason  string
+	retryAt time.Time
+	bucket  string
+}
+
+// evaluateStrictModelBudgetForCredential enforces fail-closed model support and
+// budget confirmation for one enabled credential on normProvider at now.
+func (m *Manager) evaluateStrictModelBudgetForCredential(
+	ctx context.Context,
+	cfg *config.Config,
+	reg *registry.ModelRegistry,
+	auth *Auth,
+	normProvider string,
+	model string,
+	passthrough bool,
+	now time.Time,
+) strictCredentialBudgetResult {
+	if auth == nil {
+		return strictCredentialBudgetResult{status: credBudgetBlocked, reason: "all_disabled"}
+	}
+	isAntigravity := normProvider == antigravityRelayProvider
+	checkModel := model
+	if !isAntigravity && !passthrough && m != nil {
+		checkModel = m.selectionModelForAuth(auth, model)
+	}
+
+	// 1. Model support and catalog/plan verification.
+	unverifiedModelOrPlan := false
+	if isAuthModelUnsupportedByPlan(auth, checkModel, now) || (checkModel != model && isAuthModelUnsupportedByPlan(auth, model, now)) {
+		return strictCredentialBudgetResult{status: credBudgetUnsupportedByPlan, reason: "model_not_supported_by_plan"}
+	}
+	if isAntigravity {
+		if strings.TrimSpace(model) == "" {
+			return strictCredentialBudgetResult{status: credBudgetUnverified, reason: "unverified_credentials"}
+		}
+		supported, known := antigravityrelay.SupportsModel(auth.ID, model)
+		if !known {
+			unverifiedModelOrPlan = true
+		} else if !supported {
+			weeklyBucket, _ := antigravityrelay.WeeklyBucketIDForModel(model)
+			return strictCredentialBudgetResult{status: credBudgetUnsupportedByPlan, reason: "model_not_supported_by_plan", bucket: weeklyBucket}
+		}
+	} else {
+		if normProvider == "codex" && auth.AuthKind() != AuthKindAPIKey && codexAuthPlanType(auth) == "" {
+			unverifiedModelOrPlan = true
+		}
+		if !passthrough && !m.authSupportsRouteModel(reg, auth, model) {
+			return strictCredentialBudgetResult{status: credBudgetUnsupportedByPlan, reason: "model_not_supported_by_plan"}
+		}
+	}
+
+	// 2. Runtime blocks (quarantine, cooldowns, exhausted quota, outage gate).
+	// If an unprobed credential already incurred an active timed cooldown for
+	// model (e.g. a 429 before its first catalog probe), keep reporting that
+	// real cooldown ETA while cooling, but still fail closed as unverified once
+	// the cooldown expires.
+	if blocked, reason, next := m.evaluateCredentialAvailabilityForModel(ctx, cfg, auth, normProvider, model, now); blocked {
+		if unverifiedModelOrPlan && (next.IsZero() || !next.After(now)) {
+			weeklyBucket := ""
+			if isAntigravity {
+				weeklyBucket, _ = antigravityrelay.WeeklyBucketIDForModel(model)
+			}
+			return strictCredentialBudgetResult{status: credBudgetUnverified, reason: "unverified_credentials", bucket: weeklyBucket}
+		}
+		bucket := ""
+		if isAntigravity {
+			bucket = antigravityrelay.ExhaustedBucketForModel(auth.ID, model, now)
+		} else {
+			bucket = claudeOrCodexBucketHint(auth, normProvider, checkModel, now)
+		}
+		return strictCredentialBudgetResult{status: credBudgetBlocked, reason: reason, retryAt: next, bucket: bucket}
+	}
+	if unverifiedModelOrPlan {
+		weeklyBucket := ""
+		if isAntigravity {
+			weeklyBucket, _ = antigravityrelay.WeeklyBucketIDForModel(model)
+		}
+		return strictCredentialBudgetResult{status: credBudgetUnverified, reason: "unverified_credentials", bucket: weeklyBucket}
+	}
+
+	// 3. Strict positive budget verification for quota-tracked OAuth providers.
+	switch {
+	case isAntigravity:
+		confirmed, reason, retryAt, bucket := antigravityrelay.ModelBudgetConfirmed(auth.ID, model, now)
+		if !confirmed {
+			switch reason {
+			case "model_not_supported_by_plan":
+				return strictCredentialBudgetResult{status: credBudgetUnsupportedByPlan, reason: reason, bucket: bucket}
+			case "unverified_credentials":
+				return strictCredentialBudgetResult{status: credBudgetUnverified, reason: reason, bucket: bucket}
+			default:
+				return strictCredentialBudgetResult{status: credBudgetBlocked, reason: reason, retryAt: retryAt, bucket: bucket}
+			}
+		}
+		return strictCredentialBudgetResult{status: credBudgetConfirmed, reason: "ready", bucket: bucket}
+
+	case normProvider == "codex" && auth.AuthKind() != AuthKindAPIKey:
+		snap, ok := codexBudgetWindowSnapshot(auth.Quota.Signals, auth.Quota.ObservedAt, now)
+		if !ok {
+			return strictCredentialBudgetResult{status: credBudgetUnverified, reason: "unverified_credentials"}
+		}
+		if snap.Exhausted {
+			retryAt, bucket := codexExhaustedRetryAtAndBucket(auth, now)
+			if bucket == "" {
+				bucket = claudeOrCodexBucketHint(auth, normProvider, checkModel, now)
+			}
+			return strictCredentialBudgetResult{status: credBudgetBlocked, reason: "quota_exhausted", retryAt: retryAt, bucket: bucket}
+		}
+		return strictCredentialBudgetResult{status: credBudgetConfirmed, reason: "ready"}
+
+	case normProvider == "claude" && auth.AuthKind() != AuthKindAPIKey:
+		signals := claudeUnifiedSignals(auth)
+		if !claudeSignalsHaveObservedBudget(signals) {
+			return strictCredentialBudgetResult{status: credBudgetUnverified, reason: "unverified_credentials"}
+		}
+		if exhausted, retryAt, bucket := claudeModelExhaustedInfo(signals, checkModel, now); exhausted {
+			return strictCredentialBudgetResult{status: credBudgetBlocked, reason: "quota_exhausted", retryAt: retryAt, bucket: bucket}
+		}
+		return strictCredentialBudgetResult{status: credBudgetConfirmed, reason: "ready"}
+
+	default:
+		return strictCredentialBudgetResult{status: credBudgetConfirmed, reason: "ready"}
+	}
 }
 
 func effectiveAuthProxyURL(auth *Auth, cfg *config.Config) string {
@@ -126,19 +438,17 @@ func (m *Manager) evaluateCredentialAvailabilityForModel(
 	}
 
 	if normProvider == "claude" {
-		if signals := claudeUnifiedSignals(auth); signals != nil && claudeWindowsRejected(signals, checkModel, now) {
-			var earliest time.Time
-			for _, window := range []string{"5h", "7d", "7d_sonnet", "7d_opus"} {
-				if resetAt, ok := claudeWindowReset(signals, window, now); ok && resetAt.After(now) {
-					statusKey := claudeUnifiedSignalPrefix + window + "-status"
-					if strings.EqualFold(strings.TrimSpace(signals[statusKey]), "rejected") {
-						if earliest.IsZero() || resetAt.Before(earliest) {
-							earliest = resetAt
-						}
-					}
-				}
+		if signals := claudeUnifiedSignals(auth); signals != nil {
+			if exhausted, retryAt, _ := claudeModelExhaustedInfo(signals, checkModel, now); exhausted {
+				return true, "quota_exhausted", retryAt
 			}
-			return true, "quota_exhausted", earliest
+		}
+	}
+
+	if normProvider == "codex" && auth.AuthKind() != AuthKindAPIKey {
+		if snap, ok := codexBudgetWindowSnapshot(auth.Quota.Signals, auth.Quota.ObservedAt, now); ok && snap.Exhausted {
+			retryAt, _ := codexExhaustedRetryAtAndBucket(auth, now)
+			return true, "quota_exhausted", retryAt
 		}
 	}
 
@@ -198,11 +508,14 @@ func claudeOrCodexBucketHint(auth *Auth, normProvider string, model string, now 
 	}
 	if normProvider == "claude" {
 		if signals := claudeUnifiedSignals(auth); signals != nil {
-			for _, pair := range [][2]string{{"7d", "seven_day"}, {"5h", "five_hour"}} {
-				if strings.EqualFold(strings.TrimSpace(signals[claudeUnifiedSignalPrefix+pair[0]+"-status"]), "rejected") {
-					return pair[1]
-				}
+			if exhausted, _, bucket := claudeModelExhaustedInfo(signals, model, now); exhausted && bucket != "" {
+				return bucket
 			}
+		}
+	}
+	if normProvider == "codex" {
+		if _, bucket := codexExhaustedRetryAtAndBucket(auth, now); bucket != "" {
+			return bucket
 		}
 	}
 	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" {
@@ -285,16 +598,18 @@ func (m *Manager) EvaluateRouteAvailability(ctx context.Context, q RouteAvailabi
 	}
 
 	var (
-		anyProviderAuth      bool
-		allDisabledOrStopped bool = true
-		boundEligible        bool
-		boundAvail           bool
-		boundRetry           time.Time
-		boundReason          string
-		earliestRetry        time.Time
-		earliestReason       string
-		earliestBucket       string
-		otherAvailable       int
+		anyProviderAuth        bool
+		allDisabledOrStopped   bool = true
+		unverifiedCount        int
+		unsupportedByPlanCount int
+		boundEligible          bool
+		boundAvail             bool
+		boundRetry             time.Time
+		boundReason            string
+		earliestRetry          time.Time
+		earliestReason         string
+		earliestBucket         string
+		otherAvailable         int
 	)
 
 	for _, auth := range m.List() {
@@ -313,21 +628,24 @@ func (m *Manager) EvaluateRouteAvailability(ctx context.Context, q RouteAvailabi
 		}
 		allDisabledOrStopped = false
 
-		// Per-account model eligibility (free-tier vs paid catalog boundaries).
-		if isAntigravity {
-			if supported, known := antigravityrelay.SupportsModel(auth.ID, trimmedModel); known && !supported {
-				continue
+		eval := m.evaluateStrictModelBudgetForCredential(ctx, cfg, reg, auth, normProvider, trimmedModel, isAntigravity, now)
+		switch eval.status {
+		case credBudgetUnsupportedByPlan:
+			unsupportedByPlanCount++
+			if boundAuthID != "" && auth.ID == boundAuthID {
+				boundReason = eval.reason
 			}
-		} else {
-			if !m.authSupportsRouteModel(reg, auth, trimmedModel) {
-				continue
+			continue
+		case credBudgetUnverified:
+			unverifiedCount++
+			if boundAuthID != "" && auth.ID == boundAuthID {
+				boundReason = eval.reason
 			}
-		}
-
-		status.EligibleCredentials++
-		blocked, reason, next := m.evaluateCredentialAvailabilityForModel(ctx, cfg, auth, normProvider, trimmedModel, now)
-		if !blocked {
+			continue
+		case credBudgetConfirmed:
+			status.EligibleCredentials++
 			status.AvailableCredentials++
+			status.ConfirmedAvailableCredentials++
 			if boundAuthID != "" && auth.ID == boundAuthID {
 				boundEligible = true
 				boundAvail = true
@@ -335,26 +653,26 @@ func (m *Manager) EvaluateRouteAvailability(ctx context.Context, q RouteAvailabi
 				otherAvailable++
 			}
 			continue
-		}
-
-		if boundAuthID != "" && auth.ID == boundAuthID {
-			boundEligible = true
-			boundAvail = false
-			boundRetry = next
-			boundReason = reason
-		}
-		if !next.IsZero() && next.After(now) {
-			if earliestRetry.IsZero() || next.Before(earliestRetry) {
-				earliestRetry = next
-				earliestReason = reason
-				if isAntigravity {
-					earliestBucket = antigravityrelay.ExhaustedBucketForModel(auth.ID, trimmedModel, now)
-				} else {
-					earliestBucket = claudeOrCodexBucketHint(auth, normProvider, trimmedModel, now)
+		case credBudgetBlocked:
+			status.EligibleCredentials++
+			if boundAuthID != "" && auth.ID == boundAuthID {
+				boundEligible = true
+				boundAvail = false
+				boundRetry = eval.retryAt
+				boundReason = eval.reason
+			}
+			if !eval.retryAt.IsZero() && eval.retryAt.After(now) {
+				if earliestRetry.IsZero() || eval.retryAt.Before(earliestRetry) {
+					earliestRetry = eval.retryAt
+					earliestReason = eval.reason
+					earliestBucket = eval.bucket
+				}
+			} else if earliestReason == "" {
+				earliestReason = eval.reason
+				if earliestBucket == "" {
+					earliestBucket = eval.bucket
 				}
 			}
-		} else if earliestReason == "" {
-			earliestReason = reason
 		}
 	}
 
@@ -374,6 +692,7 @@ func (m *Manager) EvaluateRouteAvailability(ctx context.Context, q RouteAvailabi
 	if rebindNever && boundAuthID != "" && !boundAvail {
 		status.State = "waiting"
 		status.Available = false
+		status.BudgetConfirmed = false
 		if boundReason != "" {
 			status.Reason = boundReason
 		} else if !boundEligible {
@@ -388,7 +707,7 @@ func (m *Manager) EvaluateRouteAvailability(ctx context.Context, q RouteAvailabi
 	}
 
 	// Antigravity switchover cooldown check when the bound session's account is
-	// exhausted and another eligible account has budget.
+	// exhausted and another eligible account has confirmed budget.
 	if isAntigravity && boundAuthID != "" && !boundAvail && otherAvailable > 0 && antigravityrelay.SwitchoverCooldown() > 0 {
 		if readyAt, hasGate := antigravityrelay.LookupSwitchoverGateBySessionOrID(boundSessionKey, rawSessionID, boundAuthID); hasGate && readyAt.After(now) {
 			waitUntil := readyAt
@@ -398,6 +717,7 @@ func (m *Manager) EvaluateRouteAvailability(ctx context.Context, q RouteAvailabi
 			r := antigravityrelay.CeilTimeToSecond(waitUntil)
 			status.State = "waiting"
 			status.Available = false
+			status.BudgetConfirmed = false
 			status.Switchover = true
 			status.Reason = "switchover_cooldown"
 			status.RetryAt = &r
@@ -406,9 +726,10 @@ func (m *Manager) EvaluateRouteAvailability(ctx context.Context, q RouteAvailabi
 		}
 	}
 
-	if status.AvailableCredentials > 0 {
+	if status.ConfirmedAvailableCredentials > 0 {
 		status.State = "available"
 		status.Available = true
+		status.BudgetConfirmed = true
 		if boundAuthID != "" && !boundAvail {
 			status.Switchover = true
 			status.Reason = "switchover_available"
@@ -418,13 +739,25 @@ func (m *Manager) EvaluateRouteAvailability(ctx context.Context, q RouteAvailabi
 		return status
 	}
 
-	// No credential is currently available.
+	// No credential has positively confirmed available budget right now.
 	status.State = "waiting"
 	status.Available = false
-	if !anyProviderAuth || status.EligibleCredentials == 0 {
-		if anyProviderAuth && allDisabledOrStopped {
-			status.Reason = "all_disabled"
-		} else {
+	status.BudgetConfirmed = false
+	if !anyProviderAuth {
+		status.Reason = "no_eligible_credentials"
+		return status
+	}
+	if allDisabledOrStopped {
+		status.Reason = "all_disabled"
+		return status
+	}
+	if status.EligibleCredentials == 0 {
+		switch {
+		case unverifiedCount > 0:
+			status.Reason = "unverified_credentials"
+		case unsupportedByPlanCount > 0:
+			status.Reason = "model_not_supported_by_plan"
+		default:
 			status.Reason = "no_eligible_credentials"
 		}
 		return status
