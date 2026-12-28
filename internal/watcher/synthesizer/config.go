@@ -113,6 +113,8 @@ func (s *ConfigSynthesizer) ConfigCredentials(ctx *SynthesisContext) ([]ConfigCr
 	out = append(out, s.synthesizeOpenAICompat(ctx)...)
 	// Vertex-compat
 	out = append(out, s.synthesizeVertexCompat(ctx)...)
+	// Local providers
+	out = append(out, s.synthesizeLocalProviders(ctx)...)
 
 	return out, nil
 }
@@ -545,6 +547,70 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) []Conf
 			a.Metadata = nil
 		}
 		out = append(out, ConfigCredential{Auth: a, Family: a.Provider, Index: i, KeyIndex: -1})
+	}
+	return out
+}
+
+// synthesizeLocalProviders creates Auth entries for provider-independent local LLM servers.
+func (s *ConfigSynthesizer) synthesizeLocalProviders(ctx *SynthesisContext) []ConfigCredential {
+	cfg := ctx.Config
+	now := ctx.Now
+
+	out := make([]ConfigCredential, 0, len(cfg.LocalProviders))
+	seen := make(map[string]struct{}, len(cfg.LocalProviders))
+	for i := range cfg.LocalProviders {
+		entry := &cfg.LocalProviders[i]
+		if entry.Disabled {
+			continue
+		}
+		name := strings.TrimSpace(entry.Name)
+		baseURL := strings.TrimRight(strings.TrimSpace(entry.BaseURL), "/")
+		if name == "" || baseURL == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+
+		attrs := map[string]string{
+			"source":                   fmt.Sprintf("config:local[%s]", key),
+			coreauth.AttributeAuthKind: coreauth.AuthKindAPIKey,
+			"api_key":                  entry.EffectiveAPIKey(),
+			"base_url":                 baseURL,
+			"local_provider":           name,
+			"local_api_format":         config.NormalizeLocalAPIFormat(entry.APIFormat),
+			"cloak_mode":               "never",
+			"config_index":             strconv.Itoa(i),
+		}
+		if entry.Priority != 0 {
+			attrs["priority"] = strconv.Itoa(entry.Priority)
+		}
+		addConfigHeadersToAttrs(entry.Headers, attrs)
+
+		retry := entry.EffectiveRequestRetry()
+		metadata := map[string]any{
+			"disable_cooling": entry.EffectiveDisableCooling(),
+		}
+		addRequestRetryToMetadata(&retry, metadata)
+
+		a := &coreauth.Auth{
+			ID:         "local:" + key,
+			Provider:   constant.Local,
+			Label:      name,
+			Status:     coreauth.StatusActive,
+			Attributes: attrs,
+			Metadata:   metadata,
+			CreatedAt:  now,
+			UpdatedAt:  now,
+		}
+		out = append(out, ConfigCredential{
+			Auth:     a,
+			Family:   constant.Local,
+			Index:    i,
+			KeyIndex: -1,
+		})
 	}
 	return out
 }

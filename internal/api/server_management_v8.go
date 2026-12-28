@@ -47,6 +47,7 @@ func (s *Server) registerManagementV8Routes() {
 	v8.GET("/routing/live", mgmtV8.GetLiveRouting)
 	v8.GET("/routing/availability", mgmtV8.GetRouteAvailability)
 	v8.GET("/routing/providers/:provider/models", mgmtV8.GetProviderModels)
+	v8.GET("/local/models", s.getManagementLocalModels)
 	v8.GET("/routing/recovery/:id", s.mgmt.GetRecovery)
 	v8.GET("/routing/outage-backoff", s.mgmt.GetOutageBackoffs)
 	v8.DELETE("/routing/outage-backoff", s.mgmt.ResetOutageBackoffs)

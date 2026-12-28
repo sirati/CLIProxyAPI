@@ -226,6 +226,16 @@ func (s *Service) registerModelsForAuthWithConfigAndCacheOutcome(ctx context.Con
 				excluded = entry.ExcludedModels
 			}
 		}
+	case constant.Local:
+		providerName := strings.TrimSpace(a.Label)
+		if a.Attributes != nil {
+			if name := strings.TrimSpace(a.Attributes["local_provider"]); name != "" {
+				providerName = name
+			}
+		}
+		if s.localModels != nil && providerName != "" {
+			models = s.localModels.ModelsForProvider(providerName)
+		}
 	default:
 		// Handle OpenAI-compatibility providers by name using config
 		if cfg != nil {

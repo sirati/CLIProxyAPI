@@ -30,4 +30,7 @@ const (
 
 	// GoogleUltra represents the Google AI Ultra OAuth provider identifier.
 	GoogleUltra = "google-ultra"
+
+	// Local represents a locally served inference provider.
+	Local = "local"
 )

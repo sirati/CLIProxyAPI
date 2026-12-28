@@ -113,6 +113,10 @@ func (h *BaseAPIHandler) ResolveExecutionPoolTarget(ctx context.Context, handler
 	if errMsg != nil {
 		return ExecutionPoolTarget{}, false
 	}
+	providers, errMsg = filterLocalProviderForHarness(ctx, handlerType, normalizedModel, providers)
+	if errMsg != nil {
+		return ExecutionPoolTarget{}, false
+	}
 	providers = adjustExecutionProvidersForEntryProtocol(handlerType, providers)
 	reqMeta := requestExecutionMetadata(ctx)
 	delete(reqMeta, coreexecutor.PinnedAuthMetadataKey)
@@ -532,6 +536,9 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		return h.streamWithPluginExecutor(ctx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, routeDecision.ExecutorPluginID, execOptions)
 	}
 	providers, normalizedModel, errMsg := h.providersForExecution(modelName, originalRequestedModel, allowImageModel, routeDecision, execOptions, ctx)
+	if errMsg == nil {
+		providers, errMsg = filterLocalProviderForHarness(ctx, entryProtocol, normalizedModel, providers)
+	}
 	if errMsg != nil {
 		errChan := make(chan *interfaces.ErrorMessage, 1)
 		errChan <- errMsg

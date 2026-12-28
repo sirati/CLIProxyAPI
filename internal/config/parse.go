@@ -119,6 +119,9 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	if errKVStore := cfg.KVStore.Validate(); errKVStore != nil {
 		return nil, errKVStore
 	}
+	if errLocal := cfg.ValidateLocalProviders(); errLocal != nil {
+		return nil, errLocal
+	}
 	if cfg.Discovery.ServiceType == "" {
 		cfg.Discovery.ServiceType = DefaultDiscoveryServiceType
 	}
@@ -187,6 +190,7 @@ func (cfg *Config) sanitizeStartupConfig() {
 	cfg.SanitizeDevin()
 	cfg.SanitizeGoogleUltra()
 	cfg.SanitizeOpenAICompatibility()
+	cfg.SanitizeLocalProviders()
 	cfg.OAuthExcludedModels = NormalizeOAuthExcludedModels(cfg.OAuthExcludedModels)
 	cfg.SanitizeOAuthModelAlias()
 	cfg.SanitizeOAuthSettings()

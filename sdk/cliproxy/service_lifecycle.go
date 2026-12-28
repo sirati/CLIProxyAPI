@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/localmodels"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/peer"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -100,6 +102,28 @@ func (s *Service) Run(ctx context.Context) error {
 	s.registerPluginAuthParser()
 	if s.coreManager != nil && !homeEnabled {
 		s.peerManager = peer.NewManager(s.coreManager, registry.GetGlobalRegistry())
+		s.localModels = localmodels.NewManager(nil)
+		s.localModels.SetOnCatalogChanged(func(providerName string) {
+			if s.coreManager == nil || ctx.Err() != nil {
+				return
+			}
+			authID := "local:" + strings.ToLower(strings.TrimSpace(providerName))
+			if auth, ok := s.coreManager.GetByID(authID); ok && auth != nil {
+				s.registerModelsForAuth(ctx, auth)
+				s.coreManager.RefreshSchedulerAll()
+			}
+		})
+		s.localModels.SetOnStateChanged(func() {
+			if s.coreManager != nil {
+				s.coreManager.NotifyAvailabilityChanged()
+			}
+		})
+		if cfg != nil && len(cfg.LocalProviders) > 0 {
+			s.localModels.Start(ctx, cfg.LocalProviders)
+			s.localModels.WaitInitialSync(ctx, 1500*time.Millisecond)
+		} else {
+			s.localModels.Start(ctx, nil)
+		}
 		if errLoad := s.coreManager.Load(ctx); errLoad != nil {
 			log.Warnf("failed to load auth store: %v", errLoad)
 		}
@@ -154,6 +178,9 @@ func (s *Service) Run(ctx context.Context) error {
 	serverOpts := append([]api.ServerOption(nil), s.serverOptions...)
 	if s.peerManager != nil {
 		serverOpts = append(serverOpts, api.WithPeerManager(s.peerManager))
+	}
+	if s.localModels != nil {
+		serverOpts = append(serverOpts, api.WithLocalModelsManager(s.localModels))
 	}
 	s.server = api.NewServer(cfg, s.coreManager, s.accessManager, s.configPath, serverOpts...)
 	if s.peerManager != nil {
@@ -428,6 +455,9 @@ func (s *Service) Shutdown(ctx context.Context) error {
 
 		if s.peerManager != nil {
 			s.peerManager.Stop()
+		}
+		if s.localModels != nil {
+			s.localModels.Stop()
 		}
 
 		if s.server != nil {
