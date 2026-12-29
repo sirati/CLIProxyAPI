@@ -37,6 +37,7 @@ type remoteOAuthListenerManager struct {
 	certVerifiedDomain  string
 	certAttemptedAt     time.Time
 	certEnsuring        bool
+	certError           string
 
 	// Tracks the Funnel entry managed by this process so disabling or changing
 	// ports cleans up only our own proxy route.
@@ -311,44 +312,66 @@ func (s *Server) reconcileRemoteOAuthListener() {
 		} else if !funnelStatus.funnelConfigured {
 			m.managedFunnelSocket, m.managedFunnelPort, m.managedFunnelHostPort, m.managedFunnelProxy = "", 0, "", ""
 		}
+		ensurer, supportsCertEnsure := tsClient.(peer.TailscaleCertEnsurer)
+		certReady := !supportsCertEnsure || (funnelStatus.dnsName != "" && m.certVerifiedDomain == funnelStatus.dnsName)
 		needCertEnsure := funnelStatus.funnelActive && funnelStatus.dnsName != "" &&
-			m.certVerifiedDomain != funnelStatus.dnsName &&
+			supportsCertEnsure &&
+			!certReady &&
 			!m.certEnsuring &&
 			time.Since(m.certAttemptedAt) >= 60*time.Second
 		if needCertEnsure {
 			m.certAttemptedAt = time.Now()
 			m.certEnsuring = true
+			m.certError = ""
 		}
+		certProvisioning := m.certEnsuring
+		certErr := m.certError
 		m.mu.Unlock()
 
-		// Publish status immediately so /v8/management/oauth/remote-invites/status never
-		// returns a stale "Funnel not enabled" error while ACME dns-01 runs (up to ~35s).
+		status.CertReady = funnelStatus.funnelActive && certReady
+		status.CertProvisioning = funnelStatus.funnelActive && certProvisioning
+		if funnelStatus.funnelActive && !certReady && !certProvisioning {
+			status.CertError = certErr
+		}
+
+		// Run ACME certificate verification/provisioning asynchronously so status
+		// immediately reports cert_provisioning=true instead of blocking with stale errors.
 		if needCertEnsure {
-			if ensurer, okCert := tsClient.(peer.TailscaleCertEnsurer); okCert {
-				domain := funnelStatus.dnsName
-				go func() {
-					defer func() {
-						m.mu.Lock()
-						m.certEnsuring = false
-						m.mu.Unlock()
-					}()
-					certCtx, cancelCert := context.WithTimeout(context.Background(), remoteOAuthCertEnsureTimeout)
-					errCert := ensurer.EnsureCert(certCtx, domain)
-					cancelCert()
-					if errCert != nil {
-						log.Warnf("remote oauth: Tailscale TLS cert check for %s failed: %v", domain, errCert)
-						return
-					}
-					log.Infof("remote oauth: verified Tailscale TLS certificate for %s", domain)
-					m.mu.Lock()
-					m.certVerifiedDomain = domain
-					m.mu.Unlock()
-				}()
-			} else {
+			domain := funnelStatus.dnsName
+			go func() {
+				certCtx, cancelCert := context.WithTimeout(context.Background(), remoteOAuthCertEnsureTimeout)
+				errCert := ensurer.EnsureCert(certCtx, domain)
+				cancelCert()
+
 				m.mu.Lock()
 				m.certEnsuring = false
+				if errCert != nil {
+					m.certError = errCert.Error()
+					if m.status.DNSName == domain {
+						m.status.CertProvisioning = false
+						m.status.CertReady = false
+						m.status.CertError = m.certError
+						if m.status.TailscaleFunnel && strings.TrimSpace(cfg.RemoteOAuth.PublicBaseURL) == "" {
+							m.status.Ready = false
+						}
+					}
+					m.mu.Unlock()
+					log.Warnf("remote oauth: Tailscale TLS cert check for %s failed: %v", domain, errCert)
+					return
+				}
+				m.certVerifiedDomain = domain
+				m.certError = ""
+				if m.status.DNSName == domain && m.status.FunnelActive {
+					m.status.CertProvisioning = false
+					m.status.CertReady = true
+					m.status.CertError = ""
+					if m.status.ListenerActive && m.status.PublicBaseURL != "" {
+						m.status.Ready = true
+					}
+				}
 				m.mu.Unlock()
-			}
+				log.Infof("remote oauth: verified Tailscale TLS certificate for %s", domain)
+			}()
 		}
 	} else if !cfg.RemoteOAuth.TailscaleFunnel && prevHostPort != "" && prevProxy != "" && factory != nil {
 		cleanupManagedTailscaleFunnel(factory(prevSocket), prevPort, prevHostPort, prevProxy)
@@ -358,13 +381,13 @@ func (s *Server) reconcileRemoteOAuthListener() {
 	}
 
 	if cfg.RemoteOAuth.TailscaleFunnel && strings.TrimSpace(cfg.RemoteOAuth.PublicBaseURL) == "" {
-		status.Ready = status.ListenerActive && status.FunnelActive && status.PublicBaseURL != ""
+		status.Ready = status.ListenerActive && status.FunnelActive && status.CertReady && status.PublicBaseURL != ""
 	} else {
 		status.Ready = status.ListenerActive && status.PublicBaseURL != ""
 	}
 
-	logSig := fmt.Sprintf("state=%s dns=%s https=%t funnelCap=%t active=%t ready=%t err=%s",
-		status.TailscaleState, status.DNSName, status.HTTPSReady, status.FunnelCapable, status.FunnelActive, status.Ready, status.FunnelError)
+	logSig := fmt.Sprintf("state=%s dns=%s https=%t funnelCap=%t active=%t certReady=%t certProv=%t certErr=%s ready=%t err=%s",
+		status.TailscaleState, status.DNSName, status.HTTPSReady, status.FunnelCapable, status.FunnelActive, status.CertReady, status.CertProvisioning, status.CertError, status.Ready, status.FunnelError)
 	m.mu.Lock()
 	m.status = status
 	changedLog := m.lastLogSignature != logSig
@@ -373,9 +396,14 @@ func (s *Server) reconcileRemoteOAuthListener() {
 	}
 	m.mu.Unlock()
 	if changedLog && cfg.RemoteOAuth.TailscaleFunnel {
-		if status.Ready {
-			log.Infof("remote oauth: Funnel ready at %s (https_ready=%t funnel_capable=%t)", status.PublicBaseURL, status.HTTPSReady, status.FunnelCapable)
-		} else {
+		switch {
+		case status.Ready:
+			log.Infof("remote oauth: Funnel ready at %s (https_ready=%t funnel_capable=%t cert_ready=%t)", status.PublicBaseURL, status.HTTPSReady, status.FunnelCapable, status.CertReady)
+		case status.CertProvisioning:
+			log.Infof("remote oauth: Funnel configured at %s; requesting TLS certificate via Tailscale ACME", status.PublicBaseURL)
+		case status.CertError != "":
+			log.Warnf("remote oauth: Funnel TLS certificate error for %s: %s", status.DNSName, status.CertError)
+		default:
 			log.Warnf("remote oauth: Funnel not ready (state=%s dns=%s https_ready=%t funnel_capable=%t): %s",
 				status.TailscaleState, status.DNSName, status.HTTPSReady, status.FunnelCapable, status.FunnelError)
 		}

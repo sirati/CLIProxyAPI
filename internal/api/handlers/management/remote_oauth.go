@@ -71,6 +71,9 @@ type RemoteOAuthRuntimeStatus struct {
 	HTTPSReady          bool                   `json:"https_ready"`
 	FunnelCapable       bool                   `json:"funnel_capable"`
 	FunnelActive        bool                   `json:"funnel_active"`
+	CertReady           bool                   `json:"cert_ready"`
+	CertProvisioning    bool                   `json:"cert_provisioning"`
+	CertError           string                 `json:"cert_error,omitempty"`
 	FunnelError         string                 `json:"funnel_error,omitempty"`
 	SetupLinks          []RemoteOAuthSetupLink `json:"setup_links,omitempty"`
 	Ready               bool                   `json:"ready"`

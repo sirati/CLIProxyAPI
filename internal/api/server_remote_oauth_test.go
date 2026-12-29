@@ -16,17 +16,24 @@ import (
 )
 
 type fakeTailscaleFunnelClient struct {
-	mu         sync.Mutex
-	status     *peer.TailscaleStatus
-	serveCfg   *peer.TailscaleServeConfig
-	etag       string
-	setCalls   int
-	certCalls  int
-	certHost   string
-	certDoneCh chan string
+	mu          sync.Mutex
+	status      *peer.TailscaleStatus
+	serveCfg    *peer.TailscaleServeConfig
+	etag        string
+	setCalls    int
+	certCalls   int
+	certHost    string
+	certBlockCh chan struct{}
+	certDoneCh  chan string
 }
 
 func (f *fakeTailscaleFunnelClient) EnsureCert(_ context.Context, domain string) error {
+	f.mu.Lock()
+	blockCh := f.certBlockCh
+	f.mu.Unlock()
+	if blockCh != nil {
+		<-blockCh
+	}
 	f.mu.Lock()
 	f.certCalls++
 	f.certHost = domain
@@ -94,6 +101,7 @@ func TestServerRemoteOAuthIsolatedListenerAndFunnelReconcile(t *testing.T) {
 		srv.StopRemoteOAuthListener(ctx)
 	}()
 
+	certBlock := make(chan struct{})
 	fakeTS := &fakeTailscaleFunnelClient{
 		status: &peer.TailscaleStatus{
 			BackendState: "Running",
@@ -104,24 +112,28 @@ func TestServerRemoteOAuthIsolatedListenerAndFunnelReconcile(t *testing.T) {
 				Online:  true,
 			},
 		},
-		etag:       `"v1"`,
-		certDoneCh: make(chan string, 4),
+		etag:        `"v1"`,
+		certBlockCh: certBlock,
+		certDoneCh:  make(chan string, 4),
 	}
 	srv.SetRemoteOAuthFunnelClientFactory(func(string) peer.TailscaleFunnelClient {
 		return fakeTS
 	})
 
 	srv.ReconcileRemoteOAuthListenerNow()
-	st := srv.RemoteOAuthRuntimeStatus()
-	if !st.Enabled || !st.ListenerActive || !st.FunnelActive || !st.Ready {
-		t.Fatalf("unexpected runtime status after reconcile: %+v", st)
+	stProv := srv.RemoteOAuthRuntimeStatus()
+	if !stProv.Enabled || !stProv.ListenerActive || !stProv.FunnelActive || !stProv.CertProvisioning || stProv.CertReady || stProv.Ready {
+		t.Fatalf("expected cert_provisioning=true while EnsureCert is in flight: %+v", stProv)
 	}
-	if st.PublicBaseURL != "https://cliproxyapi.tail.ts.net" {
-		t.Fatalf("PublicBaseURL = %q, want https://cliproxyapi.tail.ts.net", st.PublicBaseURL)
+	if stProv.PublicBaseURL != "https://cliproxyapi.tail.ts.net" {
+		t.Fatalf("PublicBaseURL = %q, want https://cliproxyapi.tail.ts.net", stProv.PublicBaseURL)
 	}
 	if fakeTS.setCalls != 1 {
 		t.Fatalf("SetServeConfig calls = %d, want 1", fakeTS.setCalls)
 	}
+
+	// Unblock EnsureCert -> status must transition to cert_ready=true, ready=true.
+	close(certBlock)
 	select {
 	case gotDomain := <-fakeTS.certDoneCh:
 		if gotDomain != "cliproxyapi.tail.ts.net" {
@@ -131,8 +143,12 @@ func TestServerRemoteOAuthIsolatedListenerAndFunnelReconcile(t *testing.T) {
 		t.Fatal("timed out waiting for async EnsureCert")
 	}
 
-	// Second reconcile must be idempotent (no redundant SetServeConfig or EnsureCert writes).
+	// Reconcile again (or inspect status) -> idempotent and ready=true.
 	srv.ReconcileRemoteOAuthListenerNow()
+	st := srv.RemoteOAuthRuntimeStatus()
+	if !st.CertReady || st.CertProvisioning || !st.Ready {
+		t.Fatalf("expected cert_ready=true ready=true after EnsureCert completed: %+v", st)
+	}
 	fakeTS.mu.Lock()
 	gotSet, gotCert := fakeTS.setCalls, fakeTS.certCalls
 	fakeTS.mu.Unlock()
@@ -265,13 +281,14 @@ func TestServerRemoteOAuthWaitsForCapabilitiesBeforeEnablingFunnel(t *testing.T)
 	fakeTS.mu.Unlock()
 	srv.ReconcileRemoteOAuthListenerNow()
 
-	stReady := srv.RemoteOAuthRuntimeStatus()
-	if !stReady.FunnelActive || !stReady.Ready {
-		t.Fatalf("expected Funnel active + ready immediately after capability granted: status=%+v", stReady)
-	}
 	select {
 	case <-fakeTS.certDoneCh:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for async EnsureCert after capability granted")
+	}
+	srv.ReconcileRemoteOAuthListenerNow()
+	stReady := srv.RemoteOAuthRuntimeStatus()
+	if !stReady.FunnelActive || !stReady.CertReady || !stReady.Ready {
+		t.Fatalf("expected Funnel active + cert ready after capability granted: status=%+v", stReady)
 	}
 }
