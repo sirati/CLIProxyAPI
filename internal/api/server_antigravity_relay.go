@@ -419,7 +419,7 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 		}
 
 		model := antigravityrelay.ExtractRequestModel(api, body)
-		if model == "" && hintModel != "" {
+		if hintModel != "" {
 			metadata[cliproxyexecutor.AntigravityStartupModelHintMetadataKey] = hintModel
 		}
 		if private {
