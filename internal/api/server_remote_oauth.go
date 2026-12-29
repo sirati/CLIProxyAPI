@@ -20,6 +20,7 @@ const (
 	remoteOAuthReconcileInterval     = 10 * time.Second
 	remoteOAuthRetryBindInterval     = 500 * time.Millisecond
 	remoteOAuthTailscaleQueryTimeout = 5 * time.Second
+	remoteOAuthCertEnsureTimeout     = 45 * time.Second
 )
 
 type remoteOAuthListenerManager struct {
@@ -32,6 +33,9 @@ type remoteOAuthListenerManager struct {
 	started             bool
 	status              managementHandlers.RemoteOAuthRuntimeStatus
 	funnelClientFactory func(socketPath string) peer.TailscaleFunnelClient
+	lastLogSignature    string
+	certVerifiedDomain  string
+	certAttemptedAt     time.Time
 
 	// Tracks the Funnel entry managed by this process so disabling or changing
 	// ports cleans up only our own proxy route.
@@ -277,7 +281,8 @@ func (s *Server) reconcileRemoteOAuthListener() {
 			proxyTarget = "http://" + boundAddr
 		}
 
-		derivedBase, newHostPort, funnelStatus := reconcileTailscaleFunnel(factory(socketPath), funnelPort, proxyTarget)
+		tsClient := factory(socketPath)
+		derivedBase, newHostPort, funnelStatus := reconcileTailscaleFunnel(tsClient, funnelPort, proxyTarget)
 		status.TailscaleState = funnelStatus.tailscaleState
 		status.DNSName = funnelStatus.dnsName
 		status.HTTPSReady = funnelStatus.httpsReady
@@ -300,8 +305,35 @@ func (s *Server) reconcileRemoteOAuthListener() {
 			m.managedFunnelPort = funnelPort
 			m.managedFunnelHostPort = newHostPort
 			m.managedFunnelProxy = proxyTarget
+		} else if !funnelStatus.funnelConfigured {
+			m.managedFunnelSocket, m.managedFunnelPort, m.managedFunnelHostPort, m.managedFunnelProxy = "", 0, "", ""
+		}
+		needCertEnsure := funnelStatus.funnelActive && funnelStatus.dnsName != "" &&
+			m.certVerifiedDomain != funnelStatus.dnsName &&
+			time.Since(m.certAttemptedAt) >= 60*time.Second
+		if needCertEnsure {
+			m.certAttemptedAt = time.Now()
 		}
 		m.mu.Unlock()
+
+		// Proactively trigger ACME certificate provisioning via tailscaled LocalAPI once
+		// HTTPS + Funnel are both active so the certificate is ready before the first
+		// external visitor connects (and recovers immediately from any earlier failed attempt).
+		if needCertEnsure {
+			if ensurer, okCert := tsClient.(peer.TailscaleCertEnsurer); okCert {
+				certCtx, cancelCert := context.WithTimeout(context.Background(), remoteOAuthCertEnsureTimeout)
+				errCert := ensurer.EnsureCert(certCtx, funnelStatus.dnsName)
+				cancelCert()
+				if errCert != nil {
+					log.Warnf("remote oauth: Tailscale TLS cert check for %s failed: %v", funnelStatus.dnsName, errCert)
+				} else {
+					log.Infof("remote oauth: verified Tailscale TLS certificate for %s", funnelStatus.dnsName)
+					m.mu.Lock()
+					m.certVerifiedDomain = funnelStatus.dnsName
+					m.mu.Unlock()
+				}
+			}
+		}
 	} else if !cfg.RemoteOAuth.TailscaleFunnel && prevHostPort != "" && prevProxy != "" && factory != nil {
 		cleanupManagedTailscaleFunnel(factory(prevSocket), prevPort, prevHostPort, prevProxy)
 		m.mu.Lock()
@@ -315,9 +347,23 @@ func (s *Server) reconcileRemoteOAuthListener() {
 		status.Ready = status.ListenerActive && status.PublicBaseURL != ""
 	}
 
+	logSig := fmt.Sprintf("state=%s dns=%s https=%t funnelCap=%t active=%t ready=%t err=%s",
+		status.TailscaleState, status.DNSName, status.HTTPSReady, status.FunnelCapable, status.FunnelActive, status.Ready, status.FunnelError)
 	m.mu.Lock()
 	m.status = status
+	changedLog := m.lastLogSignature != logSig
+	if changedLog {
+		m.lastLogSignature = logSig
+	}
 	m.mu.Unlock()
+	if changedLog && cfg.RemoteOAuth.TailscaleFunnel {
+		if status.Ready {
+			log.Infof("remote oauth: Funnel ready at %s (https_ready=%t funnel_capable=%t)", status.PublicBaseURL, status.HTTPSReady, status.FunnelCapable)
+		} else {
+			log.Warnf("remote oauth: Funnel not ready (state=%s dns=%s https_ready=%t funnel_capable=%t): %s",
+				status.TailscaleState, status.DNSName, status.HTTPSReady, status.FunnelCapable, status.FunnelError)
+		}
+	}
 }
 
 type tailscaleFunnelReconcileResult struct {
@@ -355,11 +401,13 @@ func reconcileTailscaleFunnel(client peer.TailscaleFunnelClient, funnelPort int,
 		return "", "", res
 	}
 	res.tailscaleState = strings.TrimSpace(tsStatus.BackendState)
-	res.httpsReady = tsStatus.HasHTTPS()
 	res.funnelCapable = tsStatus.HasFunnelCapability()
+	nodeID := ""
 	if tsStatus.Self != nil {
 		res.dnsName = strings.TrimSuffix(strings.TrimSpace(tsStatus.Self.DNSName), ".")
+		nodeID = strings.TrimSpace(tsStatus.Self.NodeID)
 	}
+	res.httpsReady = tsStatus.HasCertDomain(res.dnsName) || tsStatus.HasHTTPS()
 	if !strings.EqualFold(res.tailscaleState, "Running") {
 		res.funnelError = fmt.Sprintf("Tailscale is not connected (state: %s). Run 'cliproxyman join-tailscale' to join your tailnet.", res.tailscaleState)
 		return "", "", res
@@ -378,30 +426,47 @@ func reconcileTailscaleFunnel(client peer.TailscaleFunnelClient, funnelPort int,
 		return derivedBaseURL, hostPort, res
 	}
 
+	// Wait until both Tailscale HTTPS certificates and Funnel node capability are
+	// granted by the tailnet before enabling AllowFunnel on tailscaled. If an older
+	// run enabled AllowFunnel prematurely, remove it now so enabling it once ready
+	// triggers a clean IngressEnabled false->true transition and dns-01 ACME issuance.
+	if !res.httpsReady || !res.funnelCapable {
+		if serveCfg.RemoveFunnelProxy(funnelPort, hostPort, proxyTarget) {
+			if errClear := client.SetServeConfig(ctx, serveCfg, etag); errClear != nil {
+				log.WithError(errClear).Warn("remote oauth: failed to clear premature Funnel route while waiting for tailnet capabilities")
+			} else {
+				log.Infof("remote oauth: cleared premature Funnel route %s while waiting for HTTPS/Funnel capabilities", hostPort)
+			}
+		}
+		if !res.httpsReady && !res.funnelCapable {
+			if nodeID != "" {
+				res.funnelError = fmt.Sprintf("Enable HTTPS certificates in Tailscale admin DNS (https://login.tailscale.com/admin/dns) and enable Funnel for this node: https://login.tailscale.com/f/funnel?node=%s", nodeID)
+			} else {
+				res.funnelError = "Enable HTTPS certificates (https://login.tailscale.com/admin/dns) and Funnel nodeAttrs in Tailscale admin."
+			}
+			return derivedBaseURL, hostPort, res
+		}
+		if !res.httpsReady {
+			res.funnelError = "Tailscale HTTPS certificates are not enabled for this tailnet. Enable HTTPS in Tailscale admin DNS settings (https://login.tailscale.com/admin/dns)."
+			return derivedBaseURL, hostPort, res
+		}
+		if nodeID != "" {
+			res.funnelError = fmt.Sprintf("Tailscale Funnel is not enabled for this node. Enable Funnel at https://login.tailscale.com/f/funnel?node=%s", nodeID)
+		} else {
+			res.funnelError = "Tailscale Funnel is not permitted for this node. Enable Funnel (nodeAttr 'funnel') in your Tailscale ACL policy."
+		}
+		return derivedBaseURL, hostPort, res
+	}
+
 	if !serveCfg.HasFunnelProxy(funnelPort, hostPort, proxyTarget) {
 		serveCfg.SetFunnelProxy(funnelPort, hostPort, proxyTarget)
 		if errSet := client.SetServeConfig(ctx, serveCfg, etag); errSet != nil {
-			hint := ""
-			if !res.httpsReady {
-				hint = " (enable HTTPS certificates in Tailscale admin DNS settings)"
-			} else if !res.funnelCapable {
-				hint = " (enable the 'funnel' nodeAttr for this node in Tailscale ACLs)"
-			}
-			res.funnelError = fmt.Sprintf("Unable to configure Tailscale Funnel: %v%s", errSet, hint)
+			res.funnelError = fmt.Sprintf("Unable to configure Tailscale Funnel: %v", errSet)
 			return derivedBaseURL, hostPort, res
 		}
 		log.Infof("remote oauth: configured Tailscale Funnel https://%s -> %s", hostPort, proxyTarget)
 	}
 	res.funnelConfigured = true
-
-	if !res.httpsReady {
-		res.funnelError = "Tailscale HTTPS certificates are not enabled for this tailnet. Enable HTTPS in Tailscale admin DNS settings."
-		return derivedBaseURL, hostPort, res
-	}
-	if !res.funnelCapable {
-		res.funnelError = "Tailscale Funnel is not permitted for this node. Enable Funnel (nodeAttr 'funnel') in your Tailscale ACL policy."
-		return derivedBaseURL, hostPort, res
-	}
 	res.funnelActive = true
 	return derivedBaseURL, hostPort, res
 }

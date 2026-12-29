@@ -68,16 +68,26 @@ type TailscaleStatus struct {
 	Capabilities []string          `json:"capabilities,omitempty"`
 }
 
-// HasHTTPS reports whether Tailscale reports HTTPS certificate eligibility for this node.
+// HasHTTPS reports whether Tailscale reports at least one HTTPS CertDomain for this node.
 func (s *TailscaleStatus) HasHTTPS() bool {
 	if s == nil {
 		return false
 	}
-	if len(s.CertDomains) > 0 {
-		return true
+	return len(s.CertDomains) > 0
+}
+
+// HasCertDomain reports whether Tailscale lists domain (case-insensitive, dot-trimmed)
+// in CertDomains for automatic Let's Encrypt certificate provisioning.
+func (s *TailscaleStatus) HasCertDomain(domain string) bool {
+	if s == nil {
+		return false
 	}
-	for _, capName := range s.Capabilities {
-		if strings.EqualFold(strings.TrimSpace(capName), "https") {
+	target := strings.TrimSuffix(strings.TrimSpace(domain), ".")
+	if target == "" {
+		return false
+	}
+	for _, d := range s.CertDomains {
+		if strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(d), "."), target) {
 			return true
 		}
 	}
@@ -109,6 +119,11 @@ type TailscaleFunnelClient interface {
 	Status(ctx context.Context) (*TailscaleStatus, error)
 	GetServeConfig(ctx context.Context) (*TailscaleServeConfig, string, error)
 	SetServeConfig(ctx context.Context, cfg *TailscaleServeConfig, etag string) error
+}
+
+// TailscaleCertEnsurer optionally triggers or verifies ACME certificate provisioning via LocalAPI.
+type TailscaleCertEnsurer interface {
+	EnsureCert(ctx context.Context, domain string) error
 }
 
 // TailscaleServeConfig wraps tailscaled's /localapi/v0/serve-config document while
@@ -538,6 +553,32 @@ func (c *LocalTailscaleClient) SetServeConfig(ctx context.Context, cfg *Tailscal
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("tailscale serve-config update returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+// EnsureCert asks tailscaled to fetch or verify the TLS certificate for domain via LocalAPI.
+func (c *LocalTailscaleClient) EnsureCert(ctx context.Context, domain string) error {
+	if c == nil || c.socketPath == "" {
+		return fmt.Errorf("tailscale socket path is empty")
+	}
+	domain = strings.TrimSuffix(strings.TrimSpace(domain), ".")
+	if domain == "" {
+		return fmt.Errorf("tailscale cert domain is empty")
+	}
+	endpoint := "http://local-tailscaled.sock/localapi/v0/cert/" + url.PathEscape(domain) + "?type=crt"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("build tailscale cert request: %w", err)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("request tailscale cert: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("tailscale cert returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
 }
