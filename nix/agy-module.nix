@@ -203,6 +203,7 @@ in
         "1.5.31"
         "1.6.3"
         "1.6.4"
+        "1.6.5"
       ];
       description = ''
         agy versions checked against the direct Google hosts blocked here and
