@@ -1439,6 +1439,8 @@ type SessionAffinitySelector struct {
 	rebindOnQuotaOnly   bool
 	rebindOnNever       bool
 	rebindOnNeverModels atomic.Pointer[SessionRebindModels]
+	coldBindMu          sync.Mutex
+	coldBinds           map[string]chan struct{}
 }
 
 const (
@@ -2172,34 +2174,82 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	preferredAuthID := preferredAuthIDFromMetadata(opts.Metadata)
 	agProviders, isAG := antigravityAffinityProviders(provider, availabilityCandidates)
 	preferExactModel := s.hasPerModelRebindNever()
-	matchedSessionID, matchedAliases, cachedAuthID, cachedProvider, cachedCrossAccount, cacheHit := s.explicitAffinityBinding(primaryID, cacheKey, callerScope, agProviders, true, preferExactModel)
-	if cacheHit {
-		adopted := adoptCanonicalSessionID(matchedSessionID, matchedAliases)
-		if slices.Contains(matchedAliases, canonicalID) && isAliasAffinityOnlyMatch(adopted, matchedSessionID, canonicalID) {
-			cachedCrossAccount = s.ownSessionCrossAccountHistory(canonicalID, aliasIDs, cachedAuthID, provider, availabilityCandidates, agProviders, callerScope)
-		}
-	}
-	if !cacheHit {
-		for idx, aliasKey := range aliasKeys {
-			if aliasSessionID, aliasBindingAliases, aliasAuthID, aliasProvider, aliasXA, okAlias := s.explicitAffinityBinding(aliasIDs[idx], aliasKey, callerScope, agProviders, true, preferExactModel); okAlias {
-				cachedAuthID, cachedProvider, cachedCrossAccount, cacheHit = aliasAuthID, aliasProvider, aliasXA, true
-				adopted := adoptCanonicalSessionID(aliasSessionID, aliasBindingAliases)
-				if isAliasAffinityOnlyMatch(adopted, aliasSessionID, canonicalID) {
-					aliasAffinityOnly = true
-					cachedCrossAccount = s.ownSessionCrossAccountHistory(canonicalID, aliasIDs, cachedAuthID, provider, availabilityCandidates, agProviders, callerScope)
-				}
-				break
+	lookupAffinity := func() (matchedSessionID string, matchedAliases []string, cachedAuthID, cachedProvider string, cachedCrossAccount, cacheHit bool) {
+		matchedSessionID, matchedAliases, cachedAuthID, cachedProvider, cachedCrossAccount, cacheHit = s.explicitAffinityBinding(primaryID, cacheKey, callerScope, agProviders, true, preferExactModel)
+		if cacheHit {
+			adopted := adoptCanonicalSessionID(matchedSessionID, matchedAliases)
+			if slices.Contains(matchedAliases, canonicalID) && isAliasAffinityOnlyMatch(adopted, matchedSessionID, canonicalID) {
+				cachedCrossAccount = s.ownSessionCrossAccountHistory(canonicalID, aliasIDs, cachedAuthID, provider, availabilityCandidates, agProviders, callerScope)
 			}
 		}
-	}
-	if !cacheHit && opts.Passthrough != nil {
-		persistedAuthID := antigravityrelay.LookupSessionBinding(primaryID)
-		if persistedAuthID == "" {
-			persistedAuthID = antigravityrelay.LookupConversationBinding(opts.Passthrough.Body)
+		if !cacheHit {
+			for idx, aliasKey := range aliasKeys {
+				if aliasSessionID, aliasBindingAliases, aliasAuthID, aliasProvider, aliasXA, okAlias := s.explicitAffinityBinding(aliasIDs[idx], aliasKey, callerScope, agProviders, true, preferExactModel); okAlias {
+					cachedAuthID, cachedProvider, cachedCrossAccount, cacheHit = aliasAuthID, aliasProvider, aliasXA, true
+					adopted := adoptCanonicalSessionID(aliasSessionID, aliasBindingAliases)
+					if isAliasAffinityOnlyMatch(adopted, aliasSessionID, canonicalID) {
+						aliasAffinityOnly = true
+						cachedCrossAccount = s.ownSessionCrossAccountHistory(canonicalID, aliasIDs, cachedAuthID, provider, availabilityCandidates, agProviders, callerScope)
+					}
+					break
+				}
+			}
 		}
-		if persistedAuthID != "" {
-			cachedAuthID = persistedAuthID
-			cacheHit = true
+		if !cacheHit && opts.Passthrough != nil {
+			persistedAuthID := antigravityrelay.LookupSessionBinding(primaryID)
+			if persistedAuthID == "" {
+				persistedAuthID = antigravityrelay.LookupConversationBinding(opts.Passthrough.Body)
+			}
+			if persistedAuthID != "" {
+				cachedAuthID = persistedAuthID
+				cacheHit = true
+			}
+		}
+		return
+	}
+	_, _, cachedAuthID, cachedProvider, cachedCrossAccount, cacheHit := lookupAffinity()
+	if !cacheHit {
+		// Serialize concurrent cold bindings for the same explicit session key
+		// (for example agy's parallel userinfo + loadCodeAssist startup calls)
+		// so one startup never splits across two accounts or double-counts
+		// scheduler picks and deficit turns.
+		coldBindKey := cacheKey
+		if !preferExactModel {
+			coldBindKey = sessionAffinityCacheKey(provider, primaryID, "", callerScope)
+		}
+		for {
+			s.coldBindMu.Lock()
+			if s.coldBinds == nil {
+				s.coldBinds = make(map[string]chan struct{})
+			}
+			if waitCh, busy := s.coldBinds[coldBindKey]; busy {
+				s.coldBindMu.Unlock()
+				select {
+				case <-waitCh:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				startEpoch = s.cache.InvalidationEpoch()
+				_, _, cachedAuthID, cachedProvider, cachedCrossAccount, cacheHit = lookupAffinity()
+				if cacheHit {
+					break
+				}
+				continue
+			}
+			doneCh := make(chan struct{})
+			s.coldBinds[coldBindKey] = doneCh
+			s.coldBindMu.Unlock()
+			defer func(key string, ch chan struct{}) {
+				s.coldBindMu.Lock()
+				if s.coldBinds[key] == ch {
+					delete(s.coldBinds, key)
+				}
+				s.coldBindMu.Unlock()
+				close(ch)
+			}(coldBindKey, doneCh)
+			startEpoch = s.cache.InvalidationEpoch()
+			_, _, cachedAuthID, cachedProvider, cachedCrossAccount, cacheHit = lookupAffinity()
+			break
 		}
 	}
 	if cacheHit {
@@ -2212,11 +2262,15 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		// (e.g. concurrent title generation) whenever cachedAuthID is healthy for
 		// that model, preventing flash-lite and the primary Turn-1 call from
 		// ping-ponging the session between accounts before HasAnyGenerateBinding
-		// becomes true.
+		// becomes true. When the session's startup URL targets a primary model
+		// (e.g. /model/gemini-4-neon), do not let a concurrent flash-lite title
+		// call hijack the session onto free-tier either.
 		keepPreferredOnFirstTurn := preferredAuthID != "" && cachedAuthID == preferredAuthID && findHealthyPreferredAuth(ctx, available, preferredAuthID, model, opts, now) != nil
+		startupHint := passthroughStartupModelHint(opts)
+		startupTargetsPrimary := startupHint != "" && !isAntigravityAuxiliaryPreGenModel(startupHint)
 		skipAuxiliaryPreGenRebind := isAntigravityAuxiliaryPreGenModel(model) &&
 			isAuthHealthyForPreGenModel(ctx, available, cachedAuthID, model, now) &&
-			!prefersFreeTierSwitchover(fallbackAuths, cachedAuthID, model, now)
+			(startupTargetsPrimary || !prefersFreeTierSwitchover(fallbackAuths, cachedAuthID, model, now))
 		skipBlockedPreGenHit := false
 		if !keepPreferredOnFirstTurn && !skipAuxiliaryPreGenRebind && opts.Passthrough != nil && model != "" &&
 			opts.Passthrough.API != antigravityrelay.APIUserinfo &&

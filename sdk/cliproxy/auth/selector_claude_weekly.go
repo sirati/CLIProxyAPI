@@ -40,13 +40,16 @@ const (
 	fiveHourTinyHeadroomHorizon   = 0.35 // ~21m
 	fiveHourFinishingSoonHorizon  = 2.0
 	fiveHourFinishingSoonMaxBoost = 0.18
-	preGenKeepScoreRatio          = 0.75
 
 	// Sticky-aware gated deficit placement parameters:
 	//   competitive peers with score >= gatedDeficitMinScoreRatio * bestScore
 	//   and pacing rho < gatedDeficitHotRhoGate share new sticky sessions
 	//   proportionally to score^2 via bounded smooth deficit round-robin.
+	//   preGenKeepScoreRatio matches gatedDeficitMinScoreRatio so Turn 1 never
+	//   steals back a session that startup Pick intentionally placed onto a
+	//   competitive cohort peer.
 	gatedDeficitMinScoreRatio = 0.35
+	preGenKeepScoreRatio      = gatedDeficitMinScoreRatio
 	gatedDeficitHotRhoGate    = 0.95
 )
 
@@ -351,7 +354,7 @@ func (s *ClaudeWeeklyResetFirstSelector) preferredWeeklyAuthForPreGenWithSession
 	if selectorUsesWeights(s.fallback()) {
 		candidates = positiveWeightAuths(auths)
 	}
-	cohort, breakdowns, _ := s.evaluateWeeklyCohortBreakdowns(candidates, model, now)
+	cohort, breakdowns, _ := s.evaluateWeeklyCohortBreakdownsForSession(candidates, model, sessionID, now)
 	if len(cohort) == 0 {
 		return nil, false
 	}
@@ -359,9 +362,13 @@ func (s *ClaudeWeeklyResetFirstSelector) preferredWeeklyAuthForPreGenWithSession
 	best := cohort[bestIdx]
 	bestScore := breakdowns[bestIdx].Score
 
+	var cachedSnap budgetWindowSnapshot
+	var hasCachedSnap bool
 	if cachedAuthID != "" {
 		for i, c := range cohort {
 			if c.auth.ID == cachedAuthID {
+				cachedSnap = c.snap
+				hasCachedSnap = true
 				keep := c.auth.ID == best.auth.ID ||
 					(breakdowns[i].Score >= preGenKeepScoreRatio*bestScore &&
 						(!c.snap.HasFiveHour || breakdowns[i].PacingRho < gatedDeficitHotRhoGate))
@@ -372,9 +379,23 @@ func (s *ClaudeWeeklyResetFirstSelector) preferredWeeklyAuthForPreGenWithSession
 				break
 			}
 		}
+		if !hasCachedSnap {
+			for _, a := range candidates {
+				if a != nil && a.ID == cachedAuthID {
+					if snap, _, ok := budgetWindowSnapshotForAuth(a, model, now); ok {
+						cachedSnap = snap
+						hasCachedSnap = true
+					}
+					break
+				}
+			}
+		}
 	}
 	winnerIdx := selectCohortCandidateIndex(s.ensureTracker(), cohort, breakdowns, true)
 	winner := cohort[winnerIdx]
+	if hasCachedSnap && cachedAuthID != "" && winner.auth.ID != cachedAuthID {
+		s.ensureTracker().ReleaseSessionPick(cachedAuthID, cachedSnap, sessionID)
+	}
 	s.ensureTracker().RecordSessionPick(winner.auth.ID, winner.snap, sessionID, now)
 	return winner.auth, true
 }
@@ -397,6 +418,10 @@ func (s *ClaudeWeeklyResetFirstSelector) evaluateWeeklyCohort(available []*Auth,
 }
 
 func (s *ClaudeWeeklyResetFirstSelector) evaluateWeeklyCohortBreakdowns(available []*Auth, model string, now time.Time) (cohort []scoredWeeklyCandidate, breakdowns []weeklyScoreBreakdown, open []*Auth) {
+	return s.evaluateWeeklyCohortBreakdownsForSession(available, model, "", now)
+}
+
+func (s *ClaudeWeeklyResetFirstSelector) evaluateWeeklyCohortBreakdownsForSession(available []*Auth, model, sessionID string, now time.Time) (cohort []scoredWeeklyCandidate, breakdowns []weeklyScoreBreakdown, open []*Auth) {
 	tracker := s.ensureTracker()
 	var ranked, reserved []scoredWeeklyCandidate
 	for _, auth := range available {
@@ -450,13 +475,13 @@ func (s *ClaudeWeeklyResetFirstSelector) evaluateWeeklyCohortBreakdowns(availabl
 	breakdowns = make([]weeklyScoreBreakdown, len(cohort))
 	if len(cohort) == 1 {
 		cal := tracker.CalibrateStickyPool(cohort, now)
-		breakdowns[0] = evaluateWeeklyCohortScoreWithCalibration(tracker, cohort[0].auth.ID, cohort[0].snap, minReset, cal, now)
+		breakdowns[0] = evaluateWeeklyCohortScoreWithCalibrationForSession(tracker, cohort[0].auth.ID, cohort[0].snap, minReset, cal, sessionID, now)
 		breakdowns[0].Score = 1
 		return cohort, breakdowns, open
 	}
 	cal := tracker.CalibrateStickyPool(cohort, now)
 	for i, c := range cohort {
-		breakdowns[i] = evaluateWeeklyCohortScoreWithCalibration(tracker, c.auth.ID, c.snap, minReset, cal, now)
+		breakdowns[i] = evaluateWeeklyCohortScoreWithCalibrationForSession(tracker, c.auth.ID, c.snap, minReset, cal, sessionID, now)
 	}
 	return cohort, breakdowns, open
 }
@@ -466,7 +491,7 @@ func (s *ClaudeWeeklyResetFirstSelector) rankWeeklyCandidates(available []*Auth,
 }
 
 func (s *ClaudeWeeklyResetFirstSelector) rankWeeklyCandidatesWithSession(available []*Auth, model, sessionID string, now time.Time, recordPick bool) (picked *Auth, open []*Auth, resetAt time.Time) {
-	cohort, breakdowns, open := s.evaluateWeeklyCohortBreakdowns(available, model, now)
+	cohort, breakdowns, open := s.evaluateWeeklyCohortBreakdownsForSession(available, model, sessionID, now)
 	if len(cohort) == 0 {
 		return nil, open, time.Time{}
 	}
@@ -582,6 +607,10 @@ func evaluateWeeklyCohortScore(tracker *quotaBurnTracker, authID string, snap bu
 }
 
 func evaluateWeeklyCohortScoreWithCalibration(tracker *quotaBurnTracker, authID string, snap budgetWindowSnapshot, minReset time.Time, cal stickyPoolCalibration, now time.Time) weeklyScoreBreakdown {
+	return evaluateWeeklyCohortScoreWithCalibrationForSession(tracker, authID, snap, minReset, cal, "", now)
+}
+
+func evaluateWeeklyCohortScoreWithCalibrationForSession(tracker *quotaBurnTracker, authID string, snap budgetWindowSnapshot, minReset time.Time, cal stickyPoolCalibration, sessionID string, now time.Time) weeklyScoreBreakdown {
 	minDw := max(0.25, minReset.Sub(now).Hours())
 	dw := max(0.25, snap.WeeklyResetAt.Sub(now).Hours())
 	delta := max(0.0, snap.WeeklyResetAt.Sub(minReset).Hours())
@@ -598,8 +627,8 @@ func evaluateWeeklyCohortScoreWithCalibration(tracker *quotaBurnTracker, authID 
 		M5h:              fiveHourNoLimitFactor,
 	}
 	if snap.HasFiveHour {
-		est := tracker.EstimateStickyBurn(authID, snap, cal, now)
-		pendingStart := tracker.IsPendingStart(authID, snap, now)
+		est := tracker.EstimateStickyBurnForSession(authID, snap, cal, sessionID, now)
+		pendingStart := tracker.IsPendingStartForSession(authID, snap, sessionID, now)
 		unstarted := (!snap.FiveHourRunning || !snap.FiveHourResetAt.After(now)) && !pendingStart
 
 		// Taper heavy-tail variance and marginal new-session safety buffers down

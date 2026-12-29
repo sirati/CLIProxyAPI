@@ -2,9 +2,13 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1043,5 +1047,564 @@ func TestWeekly5hScheduler_DeterministicMultiSessionSimulationPreventsSingleAcco
 	}
 	if share0 < share1 {
 		t.Fatalf("expected earlier-deadline acct-36h to carry >= acct-40h, got %.1f%%/%.1f%%", 100*share0, 100*share1)
+	}
+}
+
+func TestWeekly5hScheduler_Turn1KeepsCompetitiveCohortPeerAssignedAtStartup(t *testing.T) {
+	antigravityrelay.ResetQuotaForTest()
+	antigravityrelay.ResetIsolationForTest()
+	t.Cleanup(func() {
+		antigravityrelay.ResetQuotaForTest()
+		antigravityrelay.ResetIsolationForTest()
+	})
+
+	curNow := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+	restoreClock := antigravityrelay.SetQuotaClockForTest(func() time.Time { return curNow })
+	t.Cleanup(restoreClock)
+
+	// 24h vs 28h (4h spread -> peer score ~0.51x bestScore, between 0.35 and 0.75).
+	// Startup gated-deficit placement intentionally assigns some sessions to ag-peer;
+	// Turn 1 must keep ag-peer instead of stealing them back to ag-soon.
+	r24 := curNow.Add(24 * time.Hour).Format(time.RFC3339)
+	r28 := curNow.Add(28 * time.Hour).Format(time.RFC3339)
+	r5h := curNow.Add(4 * time.Hour).Format(time.RFC3339)
+	antigravityrelay.CaptureQuota("ag-soon", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.80,"resetTime":"`+r24+`"},{"bucketId":"gemini-5h","remainingFraction":0.90,"resetTime":"`+r5h+`"}]}]}`,
+	))
+	antigravityrelay.CaptureQuota("ag-peer", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.80,"resetTime":"`+r28+`"},{"bucketId":"gemini-5h","remainingFraction":0.90,"resetTime":"`+r5h+`"}]}]}`,
+	))
+
+	weeklySel := NewClaudeWeeklyResetFirstSelector(&RoundRobinSelector{})
+	weeklySel.nowFunc = func() time.Time { return curNow }
+	sel := NewSessionAffinitySelector(weeklySel)
+	t.Cleanup(sel.Stop)
+
+	auths := []*Auth{
+		{ID: "ag-soon", Provider: "antigravity", Status: StatusActive},
+		{ID: "ag-peer", Provider: "antigravity", Status: StatusActive},
+	}
+
+	peerSessions := 0
+	for i := range 12 {
+		curNow = curNow.Add(2 * time.Second)
+		headers := http.Header{"X-Session-Id": {fmt.Sprintf("agy-relay:s:inst-keep-peer-%d", i)}}
+		startupOpts := cliproxyexecutor.Options{
+			Headers: headers,
+			Metadata: map[string]any{
+				cliproxyexecutor.AntigravityStartupModelHintMetadataKey: "gemini-4-neon",
+			},
+			Passthrough: &cliproxyexecutor.PassthroughRequest{
+				API:  antigravityrelay.APICloudCode,
+				Call: antigravityrelay.MethodLoadCodeAssist,
+			},
+		}
+		startupAuth, err := sel.Pick(context.Background(), "antigravity", "", startupOpts, auths)
+		if err != nil {
+			t.Fatalf("session %d startup Pick() error = %v", i, err)
+		}
+
+		curNow = curNow.Add(time.Second)
+		turn1Opts := cliproxyexecutor.Options{
+			Headers: headers,
+			Metadata: map[string]any{
+				cliproxyexecutor.AntigravityStartupModelHintMetadataKey: "gemini-4-neon",
+			},
+			Passthrough: &cliproxyexecutor.PassthroughRequest{
+				API:  antigravityrelay.APICloudCode,
+				Call: "streamGenerateContent",
+				Body: []byte(`{"model":"gemini-4-neon-high"}`),
+			},
+		}
+		turn1Auth, err := sel.Pick(context.Background(), "antigravity", "gemini-4-neon-high", turn1Opts, auths)
+		if err != nil {
+			t.Fatalf("session %d Turn 1 Pick() error = %v", i, err)
+		}
+		if turn1Auth.ID != startupAuth.ID {
+			t.Fatalf("session %d Turn 1 stole binding from %q to %q", i, startupAuth.ID, turn1Auth.ID)
+		}
+		if xa, _ := turn1Opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); xa {
+			t.Fatalf("session %d unexpectedly set CrossAccountFailoverMetadataKey=true", i)
+		}
+		if startupAuth.ID == "ag-peer" {
+			peerSessions++
+		}
+	}
+	if peerSessions == 0 {
+		t.Fatal("expected at least one startup session to bind to competitive cohort peer ag-peer")
+	}
+}
+
+func TestWeekly5hScheduler_UnstartedPeerKeepsOwnSessionOnTurn1WhileStaggeringConcurrentSession(t *testing.T) {
+	antigravityrelay.ResetQuotaForTest()
+	antigravityrelay.ResetIsolationForTest()
+	t.Cleanup(func() {
+		antigravityrelay.ResetQuotaForTest()
+		antigravityrelay.ResetIsolationForTest()
+	})
+
+	curNow := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+	restoreClock := antigravityrelay.SetQuotaClockForTest(func() time.Time { return curNow })
+	t.Cleanup(restoreClock)
+
+	// ag-running resets slightly sooner (24h vs 25.5h), but ag-unstarted has an
+	// unstarted 5h window (1.30x bonus -> wins Session 1).
+	r24 := curNow.Add(24 * time.Hour).Format(time.RFC3339)
+	r255 := curNow.Add(25*time.Hour + 30*time.Minute).Format(time.RFC3339)
+	r5h := curNow.Add(4 * time.Hour).Format(time.RFC3339)
+	antigravityrelay.CaptureQuota("ag-running", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.80,"resetTime":"`+r24+`"},{"bucketId":"gemini-5h","remainingFraction":0.90,"resetTime":"`+r5h+`"}]}]}`,
+	))
+	antigravityrelay.CaptureQuota("ag-unstarted", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.90,"resetTime":"`+r255+`"},{"bucketId":"gemini-5h","remainingFraction":1.0}]}]}`,
+	))
+
+	weeklySel := NewClaudeWeeklyResetFirstSelector(&RoundRobinSelector{})
+	weeklySel.nowFunc = func() time.Time { return curNow }
+	sel := NewSessionAffinitySelector(weeklySel)
+	t.Cleanup(sel.Stop)
+
+	auths := []*Auth{
+		{ID: "ag-running", Provider: "antigravity", Status: StatusActive},
+		{ID: "ag-unstarted", Provider: "antigravity", Status: StatusActive},
+	}
+
+	// 1. Session 1 startup claims ag-unstarted.
+	headers1 := http.Header{"X-Session-Id": {"agy-relay:s:inst-unstarted-1"}}
+	s1Startup, err := sel.Pick(context.Background(), "antigravity", "", cliproxyexecutor.Options{
+		Headers: headers1,
+		Metadata: map[string]any{
+			cliproxyexecutor.AntigravityStartupModelHintMetadataKey: "gemini-4-neon",
+		},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{
+			API:  antigravityrelay.APICloudCode,
+			Call: antigravityrelay.MethodLoadCodeAssist,
+		},
+	}, auths)
+	if err != nil || s1Startup.ID != "ag-unstarted" {
+		t.Fatalf("session 1 startup Pick() = (%v, %v), want ag-unstarted", s1Startup, err)
+	}
+
+	// 2. Session 2 arrives 500ms later: sees ag-unstarted as pendingStart and
+	// staggers onto ag-running instead of piling onto ag-unstarted.
+	curNow = curNow.Add(500 * time.Millisecond)
+	headers2 := http.Header{"X-Session-Id": {"agy-relay:s:inst-unstarted-2"}}
+	s2Startup, err := sel.Pick(context.Background(), "antigravity", "", cliproxyexecutor.Options{
+		Headers: headers2,
+		Metadata: map[string]any{
+			cliproxyexecutor.AntigravityStartupModelHintMetadataKey: "gemini-4-neon",
+		},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{
+			API:  antigravityrelay.APICloudCode,
+			Call: antigravityrelay.MethodLoadCodeAssist,
+		},
+	}, auths)
+	if err != nil || s2Startup.ID != "ag-running" {
+		t.Fatalf("session 2 startup Pick() = (%v, %v), want ag-running (stagger away from pendingStart)", s2Startup, err)
+	}
+
+	// 3. Session 1 Turn 1 arrives 1s later: its own startup pick must NOT suppress
+	// its own unstarted-5h bonus or double-count its committed load.
+	curNow = curNow.Add(time.Second)
+	s1Turn1Opts := cliproxyexecutor.Options{
+		Headers: headers1,
+		Metadata: map[string]any{
+			cliproxyexecutor.AntigravityStartupModelHintMetadataKey: "gemini-4-neon",
+		},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{
+			API:  antigravityrelay.APICloudCode,
+			Call: "streamGenerateContent",
+			Body: []byte(`{"model":"gemini-4-neon-high"}`),
+		},
+	}
+	s1Turn1, err := sel.Pick(context.Background(), "antigravity", "gemini-4-neon-high", s1Turn1Opts, auths)
+	if err != nil || s1Turn1.ID != "ag-unstarted" {
+		t.Fatalf("session 1 Turn 1 Pick() = (%v, %v), want ag-unstarted", s1Turn1, err)
+	}
+	if xa, _ := s1Turn1Opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); xa {
+		t.Fatal("expected CrossAccountFailoverMetadataKey=false when keeping own unstarted peer")
+	}
+
+	// 4. Verify ReleaseSessionPick clears pendingStart when a session actually rebinds away.
+	snapUnstarted, _, ok := budgetWindowSnapshotForAuth(auths[1], "gemini-4-neon-high", curNow)
+	if !ok {
+		t.Fatal("expected valid snapshot for ag-unstarted")
+	}
+	tracker := weeklySel.ensureTracker()
+	if !tracker.IsPendingStartForSession("ag-unstarted", snapUnstarted, "other-session", curNow) {
+		t.Fatal("expected ag-unstarted to be pendingStart for other-session before release")
+	}
+	tracker.ReleaseSessionPick("ag-unstarted", snapUnstarted, "header:agy-relay:s:inst-unstarted-1")
+	if tracker.IsPendingStartForSession("ag-unstarted", snapUnstarted, "other-session", curNow) {
+		t.Fatal("expected ag-unstarted pendingStart to clear after ReleaseSessionPick")
+	}
+}
+
+func TestQuotaBurnTracker_QuantizedFiveHourStepBurnPerTurnAccuracy(t *testing.T) {
+	t.Parallel()
+	tracker := newQuotaBurnTracker()
+	baseNow := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	curNow := baseNow
+	weeklyReset := baseNow.Add(30 * time.Hour)
+	fiveReset := baseNow.Add(5 * time.Hour)
+
+	makeSnap := func(used5h float64, at time.Time) budgetWindowSnapshot {
+		return budgetWindowSnapshot{
+			Provider:          "antigravity",
+			BucketKey:         "gemini",
+			ObservedAt:        at,
+			WeeklyRunning:     true,
+			WeeklyResetAt:     weeklyReset,
+			WeeklyRemaining:   0.80,
+			HasFiveHour:       true,
+			FiveHourRunning:   true,
+			FiveHourResetAt:   fiveReset,
+			FiveHourRemaining: 1.0 - used5h,
+		}
+	}
+
+	// Initial 5h window open at 0% used.
+	tracker.Observe("ag-q", makeSnap(0.0, curNow), curNow)
+
+	// 45 flat polls (1m apart) while executing 25 turns/minute (1,125 turns total).
+	for m := 1; m <= 45; m++ {
+		curNow = baseNow.Add(time.Duration(m) * time.Minute)
+		for range 25 {
+			tracker.RecordTurn("antigravity", "ag-q", "gemini", "sess-q", curNow)
+		}
+		tracker.Observe("ag-q", makeSnap(0.0, curNow), curNow)
+	}
+
+	// Minute 46: 25 more turns (1,150 total) trigger the quantized 20% step.
+	curNow = baseNow.Add(46 * time.Minute)
+	for range 25 {
+		tracker.RecordTurn("antigravity", "ag-q", "gemini", "sess-q", curNow)
+	}
+	snapStep1 := makeSnap(0.20, curNow)
+	tracker.Observe("ag-q", snapStep1, curNow)
+
+	cal1 := tracker.CalibrateStickyPool([]scoredWeeklyCandidate{{auth: &Auth{ID: "ag-q"}, snap: snapStep1}}, curNow)
+	wantBPT1 := 0.20 / 1150.0
+	if math.Abs(cal1.burnPerTurn-wantBPT1) > wantBPT1*0.05 {
+		t.Fatalf("after quantized 20%% step over 1150 turns, burnPerTurn = %g, want ~%g (not 0.20/25 = 0.008)", cal1.burnPerTurn, wantBPT1)
+	}
+
+	// Advance past the 60m sample retention window (70 flat polls, 15 turns/min = 1,050 turns)
+	// before hitting the 40% step: step anchor must survive sample pruning.
+	for m := 1; m <= 70; m++ {
+		curNow = curNow.Add(time.Minute)
+		for range 15 {
+			tracker.RecordTurn("antigravity", "ag-q", "gemini", "sess-q", curNow)
+		}
+		tracker.Observe("ag-q", makeSnap(0.20, curNow), curNow)
+	}
+	curNow = curNow.Add(time.Minute)
+	snapStep2 := makeSnap(0.40, curNow)
+	tracker.Observe("ag-q", snapStep2, curNow)
+
+	cal2 := tracker.CalibrateStickyPool([]scoredWeeklyCandidate{{auth: &Auth{ID: "ag-q"}, snap: snapStep2}}, curNow)
+	wantBPT2 := 0.70*wantBPT1 + 0.30*(0.20/1050.0)
+	if math.Abs(cal2.burnPerTurn-wantBPT2) > wantBPT2*0.05 {
+		t.Fatalf("after second 20%% step across >60m plateau, burnPerTurn = %g, want ~%g", cal2.burnPerTurn, wantBPT2)
+	}
+
+	// Zero-turn external jump (0.40 -> 0.60) must re-anchor without distorting burnPerTurn.
+	curNow = curNow.Add(2 * time.Minute)
+	snapExt := makeSnap(0.60, curNow)
+	tracker.Observe("ag-q", snapExt, curNow)
+	calExt := tracker.CalibrateStickyPool([]scoredWeeklyCandidate{{auth: &Auth{ID: "ag-q"}, snap: snapExt}}, curNow)
+	if math.Abs(calExt.burnPerTurn-cal2.burnPerTurn) > 1e-12 {
+		t.Fatalf("zero-turn jump modified burnPerTurn from %g to %g", cal2.burnPerTurn, calExt.burnPerTurn)
+	}
+
+	// Subsequent 1,000 local turns to 0.80 learn accurately from the 0.60 anchor.
+	curNow = curNow.Add(20 * time.Minute)
+	for range 1000 {
+		tracker.RecordTurn("antigravity", "ag-q", "gemini", "sess-q", curNow)
+	}
+	snapStep3 := makeSnap(0.80, curNow)
+	tracker.Observe("ag-q", snapStep3, curNow)
+	cal3 := tracker.CalibrateStickyPool([]scoredWeeklyCandidate{{auth: &Auth{ID: "ag-q"}, snap: snapStep3}}, curNow)
+	wantBPT3 := 0.70*wantBPT2 + 0.30*(0.20/1000.0)
+	if math.Abs(cal3.burnPerTurn-wantBPT3) > wantBPT3*0.05 {
+		t.Fatalf("after post-external-jump step, burnPerTurn = %g, want ~%g", cal3.burnPerTurn, wantBPT3)
+	}
+}
+
+type blockingRoundRobinSelector struct {
+	entered chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+	rr      RoundRobinSelector
+}
+
+func (b *blockingRoundRobinSelector) Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
+	if b.calls.Add(1) == 1 {
+		close(b.entered)
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return b.rr.Pick(ctx, provider, model, opts, auths)
+}
+
+func TestSessionAffinitySelector_ConcurrentColdBindSerializesStartup(t *testing.T) {
+	t.Parallel()
+	blocker := &blockingRoundRobinSelector{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sel := NewSessionAffinitySelector(blocker)
+	t.Cleanup(sel.Stop)
+
+	auths := []*Auth{
+		{ID: "ag-1", Provider: "antigravity", Status: StatusActive},
+		{ID: "ag-2", Provider: "antigravity", Status: StatusActive},
+	}
+	headers := http.Header{"X-Session-Id": {"agy-relay:s:inst-concurrent-cold"}}
+
+	type pickResult struct {
+		auth *Auth
+		err  error
+	}
+	res1 := make(chan pickResult, 1)
+	res2 := make(chan pickResult, 1)
+	resCanceled := make(chan pickResult, 1)
+
+	go func() {
+		a, err := sel.Pick(context.Background(), "antigravity", "", cliproxyexecutor.Options{
+			Headers: headers,
+			Passthrough: &cliproxyexecutor.PassthroughRequest{
+				API:  antigravityrelay.APIUserinfo,
+				Call: "userinfo",
+			},
+		}, auths)
+		res1 <- pickResult{auth: a, err: err}
+	}()
+
+	// Wait until goroutine 1 is inside the fallback selector holding the cold-bind slot.
+	<-blocker.entered
+
+	// Launch a concurrent startup call for the same session and a third call whose
+	// context cancels while waiting on the in-flight cold bind.
+	go func() {
+		a, err := sel.Pick(context.Background(), "antigravity", "", cliproxyexecutor.Options{
+			Headers: headers,
+			Passthrough: &cliproxyexecutor.PassthroughRequest{
+				API:  antigravityrelay.APICloudCode,
+				Call: antigravityrelay.MethodLoadCodeAssist,
+			},
+		}, auths)
+		res2 <- pickResult{auth: a, err: err}
+	}()
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		a, err := sel.Pick(cancelCtx, "antigravity", "", cliproxyexecutor.Options{
+			Headers: headers,
+			Passthrough: &cliproxyexecutor.PassthroughRequest{
+				API:  antigravityrelay.APICloudCode,
+				Call: antigravityrelay.MethodFetchAvailableModels,
+			},
+		}, auths)
+		resCanceled <- pickResult{auth: a, err: err}
+	}()
+
+	// Cancel the third waiter before releasing goroutine 1 and ensure it unblocks promptly.
+	cancel()
+	gotCanceled := <-resCanceled
+	if !errors.Is(gotCanceled.err, context.Canceled) {
+		t.Fatalf("canceled waiter result = (%v, %v), want context.Canceled", gotCanceled.auth, gotCanceled.err)
+	}
+
+	// Ensure waiter 2 is queued behind goroutine 1 (fallback calls still == 1), then release.
+	if got := blocker.calls.Load(); got != 1 {
+		t.Fatalf("fallback Pick calls before release = %d, want 1", got)
+	}
+	close(blocker.release)
+
+	r1 := <-res1
+	r2 := <-res2
+	if r1.err != nil || r2.err != nil {
+		t.Fatalf("Pick errors: r1=%v r2=%v", r1.err, r2.err)
+	}
+	if r1.auth == nil || r2.auth == nil || r1.auth.ID != r2.auth.ID {
+		t.Fatalf("concurrent cold startup split across accounts: r1=%v r2=%v", r1.auth, r2.auth)
+	}
+	if got := blocker.calls.Load(); got != 1 {
+		t.Fatalf("fallback Pick calls after both completed = %d, want 1", got)
+	}
+
+	// Also verify burst fan-out on a fresh session settles on a single account with 1 fallback Pick.
+	var wg sync.WaitGroup
+	blocker2 := &blockingRoundRobinSelector{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sel2 := NewSessionAffinitySelector(blocker2)
+	t.Cleanup(sel2.Stop)
+	burstHeaders := http.Header{"X-Session-Id": {"agy-relay:s:inst-concurrent-burst"}}
+	pickedIDs := make([]string, 8)
+	pickedErrs := make([]error, 8)
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			a, err := sel2.Pick(context.Background(), "antigravity", "", cliproxyexecutor.Options{
+				Headers: burstHeaders,
+				Passthrough: &cliproxyexecutor.PassthroughRequest{
+					API:  antigravityrelay.APICloudCode,
+					Call: antigravityrelay.MethodLoadCodeAssist,
+				},
+			}, auths)
+			pickedErrs[idx] = err
+			if a != nil {
+				pickedIDs[idx] = a.ID
+			}
+		}(i)
+	}
+	<-blocker2.entered
+	close(blocker2.release)
+	wg.Wait()
+	for i := range 8 {
+		if pickedErrs[i] != nil {
+			t.Fatalf("burst goroutine %d error = %v", i, pickedErrs[i])
+		}
+		if pickedIDs[i] != pickedIDs[0] {
+			t.Fatalf("burst goroutine %d got %q, want %q", i, pickedIDs[i], pickedIDs[0])
+		}
+	}
+	if got := blocker2.calls.Load(); got != 1 {
+		t.Fatalf("burst fallback Pick calls = %d, want 1", got)
+	}
+}
+
+func TestWeekly5hScheduler_AuxiliaryFlashLiteWithPrimaryHintDoesNotHijackToFreeTier(t *testing.T) {
+	antigravityrelay.ResetQuotaForTest()
+	antigravityrelay.ResetIsolationForTest()
+	t.Cleanup(func() {
+		antigravityrelay.ResetQuotaForTest()
+		antigravityrelay.ResetIsolationForTest()
+	})
+
+	curNow := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+	restoreClock := antigravityrelay.SetQuotaClockForTest(func() time.Time { return curNow })
+	t.Cleanup(restoreClock)
+
+	r24 := curNow.Add(24 * time.Hour).Format(time.RFC3339)
+	r100 := curNow.Add(100 * time.Hour).Format(time.RFC3339)
+
+	antigravityrelay.CaptureQuota("ag-paid", antigravityrelay.MethodLoadCodeAssist, []byte(`{"paidTier":{"id":"g1-pro-tier"}}`))
+	antigravityrelay.CaptureQuota("ag-paid", antigravityrelay.MethodFetchAvailableModels, []byte(
+		`{"models":{"gemini-4-neon-high":{"quotaInfo":{"remainingFraction":0.9,"resetTime":"`+r24+`"}},"gemini-3.5-flash-lite":{"quotaInfo":{"remainingFraction":0.9,"resetTime":"`+r24+`"}}}}`,
+	))
+	antigravityrelay.CaptureQuota("ag-paid", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.9,"resetTime":"`+r24+`"},{"bucketId":"gemini-5h","remainingFraction":0.9,"resetTime":"`+curNow.Add(4*time.Hour).Format(time.RFC3339)+`"}]}]}`,
+	))
+
+	antigravityrelay.CaptureQuota("ag-free", antigravityrelay.MethodLoadCodeAssist, []byte(`{"currentTier":{"id":"free-tier"}}`))
+	antigravityrelay.CaptureQuota("ag-free", antigravityrelay.MethodFetchAvailableModels, []byte(
+		`{"models":{"gemini-3.5-flash-lite":{"quotaInfo":{"remainingFraction":0.9,"resetTime":"`+r100+`"}}}}`,
+	))
+	antigravityrelay.CaptureQuota("ag-free", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.9,"resetTime":"`+r100+`"},{"bucketId":"gemini-5h","remainingFraction":1.0}]}]}`,
+	))
+
+	weeklySel := NewClaudeWeeklyResetFirstSelector(&RoundRobinSelector{})
+	weeklySel.nowFunc = func() time.Time { return curNow }
+	sel := NewSessionAffinitySelector(weeklySel)
+	t.Cleanup(sel.Stop)
+
+	auths := []*Auth{
+		{ID: "ag-paid", Provider: "antigravity", Status: StatusActive},
+		{ID: "ag-free", Provider: "antigravity", Status: StatusActive},
+	}
+
+	// 1. Primary gemini-4-neon session: startup binds to ag-paid.
+	headersPrimary := http.Header{"X-Session-Id": {"agy-relay:s:inst-primary-neon"}}
+	startPrimary, err := sel.Pick(context.Background(), "antigravity", "", cliproxyexecutor.Options{
+		Headers: headersPrimary,
+		Metadata: map[string]any{
+			cliproxyexecutor.AntigravityStartupModelHintMetadataKey: "gemini-4-neon",
+		},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{
+			API:  antigravityrelay.APICloudCode,
+			Call: antigravityrelay.MethodLoadCodeAssist,
+		},
+	}, auths)
+	if err != nil || startPrimary.ID != "ag-paid" {
+		t.Fatalf("primary startup Pick() = (%v, %v), want ag-paid", startPrimary, err)
+	}
+
+	// Pre-gen auxiliary gemini-3.5-flash-lite call carrying the session's primary
+	// /model/gemini-4-neon hint must stay on ag-paid instead of hijacking to ag-free.
+	auxOpts := cliproxyexecutor.Options{
+		Headers: headersPrimary,
+		Metadata: map[string]any{
+			cliproxyexecutor.AntigravityStartupModelHintMetadataKey: "gemini-4-neon",
+		},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{
+			API:  antigravityrelay.APICloudCode,
+			Call: "streamGenerateContent",
+			Body: []byte(`{"model":"gemini-3.5-flash-lite"}`),
+		},
+	}
+	auxAuth, err := sel.Pick(context.Background(), "antigravity", "gemini-3.5-flash-lite", auxOpts, auths)
+	if err != nil || auxAuth.ID != "ag-paid" {
+		t.Fatalf("auxiliary flash-lite Pick() = (%v, %v), want ag-paid (no free-tier hijack)", auxAuth, err)
+	}
+	if xa, _ := auxOpts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); xa {
+		t.Fatal("expected CrossAccountFailoverMetadataKey=false on auxiliary flash-lite call")
+	}
+
+	// Primary Turn 1 gemini-4-neon-high stays on ag-paid with zero failover.
+	turn1Opts := cliproxyexecutor.Options{
+		Headers: headersPrimary,
+		Metadata: map[string]any{
+			cliproxyexecutor.AntigravityStartupModelHintMetadataKey: "gemini-4-neon",
+		},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{
+			API:  antigravityrelay.APICloudCode,
+			Call: "streamGenerateContent",
+			Body: []byte(`{"model":"gemini-4-neon-high"}`),
+		},
+	}
+	turn1Auth, err := sel.Pick(context.Background(), "antigravity", "gemini-4-neon-high", turn1Opts, auths)
+	if err != nil || turn1Auth.ID != "ag-paid" {
+		t.Fatalf("primary Turn 1 Pick() = (%v, %v), want ag-paid", turn1Auth, err)
+	}
+	if xa, _ := turn1Opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); xa {
+		t.Fatal("expected CrossAccountFailoverMetadataKey=false on primary Turn 1")
+	}
+
+	// 2. Standalone flash-lite session with NO primary hint still switches over to ag-free.
+	headersStandalone := http.Header{"X-Session-Id": {"agy-relay:s:inst-standalone-flash"}}
+	startStandalone, err := sel.Pick(context.Background(), "antigravity", "", cliproxyexecutor.Options{
+		Headers:  headersStandalone,
+		Metadata: map[string]any{},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{
+			API:  antigravityrelay.APICloudCode,
+			Call: antigravityrelay.MethodLoadCodeAssist,
+		},
+	}, auths)
+	if err != nil {
+		t.Fatalf("standalone startup Pick() error = %v", err)
+	}
+	if startStandalone.ID != "ag-paid" {
+		t.Fatalf("standalone startup Pick() = %q, want ag-paid (earlier weekly reset on model=\"\")", startStandalone.ID)
+	}
+	standaloneTurn1, err := sel.Pick(context.Background(), "antigravity", "gemini-3.5-flash-lite", cliproxyexecutor.Options{
+		Headers:  headersStandalone,
+		Metadata: map[string]any{},
+		Passthrough: &cliproxyexecutor.PassthroughRequest{
+			API:  antigravityrelay.APICloudCode,
+			Call: "streamGenerateContent",
+			Body: []byte(`{"model":"gemini-3.5-flash-lite"}`),
+		},
+	}, auths)
+	if err != nil || standaloneTurn1.ID != "ag-free" {
+		t.Fatalf("standalone flash-lite Turn 1 Pick() = (%v, %v), want ag-free", standaloneTurn1, err)
 	}
 }
