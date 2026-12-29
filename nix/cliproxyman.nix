@@ -15,6 +15,20 @@
   cliProxyPackage,
 }:
 let
+  funnelStatusJq = ''
+    def caps: ((.Self.Capabilities // []) + ((.Self.CapMap // {}) | keys));
+    def has_funnel: (caps | any(. == "funnel" or startswith("funnel-ports") or (ascii_downcase | contains("/cap/funnel"))));
+    "BackendState: \(.BackendState // "unknown")",
+    "DNSName:      \((.Self.DNSName // "") | rtrimstr("."))",
+    "NodeID:       \(.Self.ID // "")",
+    "CertDomains:  \((.CertDomains // []) | join(", "))",
+    "FunnelCap:    \(has_funnel)",
+    (if (has_funnel | not) and ((.Self.ID // "") != "") then
+      "EnableFunnel: https://login.tailscale.com/f/funnel?node=\(.Self.ID)"
+    else empty end)
+  '';
+  funnelStatusJqFile = pkgs.writeText "cliproxyapi-funnel-status.jq" funnelStatusJq;
+
   helper = pkgs.writeShellApplication {
     name = "cliproxyman-helper";
     runtimeInputs = [
@@ -79,6 +93,7 @@ let
             echo ""
             echo "=== Tailscale Funnel ($CONTAINER) ==="
             nixos-container run "$CONTAINER" -- tailscale funnel status || true
+            nixos-container run "$CONTAINER" -- sh -c 'ts_json="$(tailscale status --json 2>/dev/null || true)"; [ -n "$ts_json" ] && printf "%s\n" "$ts_json" | jq -r -f "$1"' _ ${lib.escapeShellArg "${funnelStatusJqFile}"} || true
           fi
           ;;
         read-secret)

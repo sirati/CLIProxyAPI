@@ -108,6 +108,10 @@ func TestLocalTailscaleClientFunnelLocalAPI(t *testing.T) {
 					return
 				}
 				w.WriteHeader(http.StatusMethodNotAllowed)
+			case "/localapi/v0/cert/cliproxyapi.tail1234.ts.net":
+				w.Header().Set("Content-Type", "application/x-pem-file")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"))
 			default:
 				w.WriteHeader(http.StatusNotFound)
 			}
@@ -164,5 +168,8 @@ func TestLocalTailscaleClientFunnelLocalAPI(t *testing.T) {
 	}
 	if !reloaded.HasFunnelProxy(443, "cliproxyapi.tail1234.ts.net:443", "http://127.0.0.1:8319") {
 		t.Fatalf("reloaded ServeConfig did not preserve Funnel proxy: %#v", reloaded.Raw)
+	}
+	if errCert := client.EnsureCert(ctx, "cliproxyapi.tail1234.ts.net"); errCert != nil {
+		t.Fatalf("EnsureCert() error: %v", errCert)
 	}
 }

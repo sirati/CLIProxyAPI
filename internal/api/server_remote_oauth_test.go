@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,11 +16,21 @@ import (
 )
 
 type fakeTailscaleFunnelClient struct {
-	mu       sync.Mutex
-	status   *peer.TailscaleStatus
-	serveCfg *peer.TailscaleServeConfig
-	etag     string
-	setCalls int
+	mu        sync.Mutex
+	status    *peer.TailscaleStatus
+	serveCfg  *peer.TailscaleServeConfig
+	etag      string
+	setCalls  int
+	certCalls int
+	certHost  string
+}
+
+func (f *fakeTailscaleFunnelClient) EnsureCert(_ context.Context, domain string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.certCalls++
+	f.certHost = domain
+	return nil
 }
 
 func (f *fakeTailscaleFunnelClient) Status(context.Context) (*peer.TailscaleStatus, error) {
@@ -102,11 +113,14 @@ func TestServerRemoteOAuthIsolatedListenerAndFunnelReconcile(t *testing.T) {
 	if fakeTS.setCalls != 1 {
 		t.Fatalf("SetServeConfig calls = %d, want 1", fakeTS.setCalls)
 	}
+	if fakeTS.certCalls != 1 || fakeTS.certHost != "cliproxyapi.tail.ts.net" {
+		t.Fatalf("EnsureCert calls = %d host = %q, want 1 / cliproxyapi.tail.ts.net", fakeTS.certCalls, fakeTS.certHost)
+	}
 
-	// Second reconcile must be idempotent (no redundant SetServeConfig write).
+	// Second reconcile must be idempotent (no redundant SetServeConfig or EnsureCert writes).
 	srv.ReconcileRemoteOAuthListenerNow()
-	if fakeTS.setCalls != 1 {
-		t.Fatalf("second reconcile called SetServeConfig again (%d calls)", fakeTS.setCalls)
+	if fakeTS.setCalls != 1 || fakeTS.certCalls != 1 {
+		t.Fatalf("second reconcile called SetServeConfig=%d EnsureCert=%d, want 1/1", fakeTS.setCalls, fakeTS.certCalls)
 	}
 
 	// Verify the isolated TCP listener answers 404 on root and management routes.
@@ -169,5 +183,69 @@ func TestServerRemoteOAuthIsolatedListenerAndFunnelReconcile(t *testing.T) {
 	}
 	if fakeTS.serveCfg.HasFunnelProxy(443, "cliproxyapi.tail.ts.net:443", "http://"+st.ListenerAddr) {
 		t.Fatal("expected managed Funnel proxy route to be removed when disabled")
+	}
+}
+
+func TestServerRemoteOAuthWaitsForCapabilitiesBeforeEnablingFunnel(t *testing.T) {
+	cfg := &config.Config{
+		Host:    "127.0.0.1",
+		Port:    8317,
+		AuthDir: t.TempDir(),
+		RemoteOAuth: config.RemoteOAuthConfig{
+			Enabled:             true,
+			Listen:              "127.0.0.1:0",
+			TailscaleFunnel:     true,
+			TailscaleFunnelPort: 443,
+		},
+	}
+
+	srv := NewServer(cfg, nil, nil, "")
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		srv.StopRemoteOAuthListener(ctx)
+	}()
+
+	// Pre-populate a premature Funnel route while Funnel capability is still missing.
+	premature := peer.NewTailscaleServeConfig()
+	fakeTS := &fakeTailscaleFunnelClient{
+		status: &peer.TailscaleStatus{
+			BackendState: "Running",
+			CertDomains:  []string{"cliproxyapi.tail.ts.net"},
+			Capabilities: []string{"https"},
+			Self: &peer.TailscaleDevice{
+				NodeID:  "nTestNode123CNTRL",
+				DNSName: "cliproxyapi.tail.ts.net",
+				Online:  true,
+			},
+		},
+		serveCfg: premature,
+		etag:     `"v1"`,
+	}
+	srv.SetRemoteOAuthFunnelClientFactory(func(string) peer.TailscaleFunnelClient {
+		return fakeTS
+	})
+
+	srv.ReconcileRemoteOAuthListenerNow()
+	st := srv.RemoteOAuthRuntimeStatus()
+	if st.FunnelActive || st.Ready {
+		t.Fatalf("expected Funnel not active when funnel capability is missing: %+v", st)
+	}
+	if !strings.Contains(st.FunnelError, "https://login.tailscale.com/f/funnel?node=nTestNode123CNTRL") {
+		t.Fatalf("expected Funnel enable URL in FunnelError, got %q", st.FunnelError)
+	}
+	if fakeTS.serveCfg.HasFunnelProxy(443, "cliproxyapi.tail.ts.net:443", "http://"+st.ListenerAddr) {
+		t.Fatal("must not set AllowFunnel before funnel capability is granted")
+	}
+
+	// Grant funnel capability -> reconciler now sets Funnel and verifies TLS cert.
+	fakeTS.mu.Lock()
+	fakeTS.status.Capabilities = []string{"https", "funnel"}
+	fakeTS.mu.Unlock()
+	srv.ReconcileRemoteOAuthListenerNow()
+
+	stReady := srv.RemoteOAuthRuntimeStatus()
+	if !stReady.FunnelActive || !stReady.Ready || fakeTS.certCalls != 1 {
+		t.Fatalf("expected Funnel active + cert verified after capability granted: status=%+v certCalls=%d", stReady, fakeTS.certCalls)
 	}
 }
