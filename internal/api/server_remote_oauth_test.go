@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -286,9 +287,16 @@ func TestServerRemoteOAuthWaitsForCapabilitiesBeforeEnablingFunnel(t *testing.T)
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for async EnsureCert after capability granted")
 	}
-	srv.ReconcileRemoteOAuthListenerNow()
-	stReady := srv.RemoteOAuthRuntimeStatus()
-	if !stReady.FunnelActive || !stReady.CertReady || !stReady.Ready {
-		t.Fatalf("expected Funnel active + cert ready after capability granted: status=%+v", stReady)
+	// Even without another reconcile tick, fast EnsureCert completion must update status without being clobbered.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		stReady := srv.RemoteOAuthRuntimeStatus()
+		if stReady.FunnelActive && stReady.CertReady && !stReady.CertProvisioning && stReady.Ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected Funnel active + cert ready immediately after fast EnsureCert: status=%+v", stReady)
+		}
+		runtime.Gosched()
 	}
 }
