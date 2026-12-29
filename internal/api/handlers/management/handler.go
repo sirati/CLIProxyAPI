@@ -65,6 +65,8 @@ type Handler struct {
 	siwcCommitMu            sync.Mutex
 	v8AuthUploadMu          sync.Mutex
 	pluginLoginSaveMu       sync.Mutex
+	remoteOAuth             *remoteOAuthManager
+	remoteOAuthStatusFn     func() RemoteOAuthRuntimeStatus
 }
 
 type configReloadSnapshot struct {

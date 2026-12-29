@@ -119,12 +119,64 @@ let
     '';
   };
 
+  # Seed oauth.remote-handoff into an existing config.yaml when absent so
+  # pre-existing container deployments enable the isolated 404-default remote
+  # OAuth listener on seamless reload without overwriting user customizations.
+  syncRemoteOAuthScript = pkgs.writeShellApplication {
+    name = "cliproxyapi-sync-remote-oauth";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.yq-go
+    ];
+    text = ''
+      cfg_file="$1"
+      [ -f "$cfg_file" ] || exit 0
+
+      has_cfg="$(yq eval '((.oauth."remote-handoff" // null) != null) or ((."remote-oauth" // null) != null)' "$cfg_file")"
+      if [ "$has_cfg" = "true" ]; then
+        exit 0
+      fi
+
+      umask 077
+      dir="$(dirname "$cfg_file")"
+      tmp="$dir/.config.yaml.remote-oauth-sync.$$"
+      cleanup() {
+        if [ -e "$tmp" ]; then
+          unlink "$tmp" || true
+        fi
+      }
+      trap cleanup EXIT
+
+      cp -p "$cfg_file" "$tmp"
+      LISTEN=${lib.escapeShellArg "127.0.0.1:${toString cfg.remoteOAuth.port}"} \
+      FUNNEL=${lib.escapeShellArg (lib.boolToString cfg.remoteOAuth.tailscaleFunnel)} \
+      FUNNEL_PORT=${toString cfg.remoteOAuth.funnelPort} \
+      PUBLIC_BASE_URL=${lib.escapeShellArg cfg.remoteOAuth.publicBaseUrl} \
+      yq -i '
+        .oauth."remote-handoff".enabled = true
+        | .oauth."remote-handoff".listen = (strenv(LISTEN) | . style="double")
+        | .oauth."remote-handoff"."tailscale-funnel" = (strenv(FUNNEL) == "true")
+        | .oauth."remote-handoff"."tailscale-funnel-port" = (strenv(FUNNEL_PORT) | to_number)
+        | (if strenv(PUBLIC_BASE_URL) != "" then .oauth."remote-handoff"."public-base-url" = (strenv(PUBLIC_BASE_URL) | . style="double") else . end)
+      ' "$tmp"
+      yq eval '.' "$tmp" >/dev/null
+      [ -s "$tmp" ]
+      chmod --reference="$cfg_file" "$tmp"
+      chown --reference="$cfg_file" "$tmp"
+      mv -f "$tmp" "$cfg_file"
+      trap - EXIT
+    '';
+  };
+
   # ExecReload inside the container. Exit code 3 means nothing was listening on
   # handoff.sock (for example, the first switch from a pre-handoff container
   # build); fall back to restarting cliproxyapi.service in place.
   reloadScript = pkgs.writeShellScript "cliproxyapi-container-reload" ''
     ${lib.optionalString (agyRelayVersions != [ ]) ''
       ${lib.getExe syncAgyVersionsScript} /var/lib/cliproxyapi/config.yaml
+    ''}
+    ${lib.optionalString cfg.remoteOAuth.enable ''
+      ${lib.getExe syncRemoteOAuthScript} /var/lib/cliproxyapi/config.yaml
     ''}
     ${lib.getExe cfg.package} ${cliArgs} -upgrade
     rc=$?
@@ -150,6 +202,8 @@ let
       allowedUsers
       allowedGroups
       ;
+    remoteOAuthPort = if cfg.remoteOAuth.enable then cfg.remoteOAuth.port else 0;
+    remoteOAuthFunnelPort = if cfg.remoteOAuth.enable && cfg.remoteOAuth.tailscaleFunnel then cfg.remoteOAuth.funnelPort else 0;
     logDir = if cfg.logMirror.enable then cfg.logMirror.dir else "";
     cliProxyPackage = cfg.package;
   };
@@ -198,7 +252,13 @@ access:
 
 oauth:
   auth-dir: "/var/lib/cliproxyapi/auths"
-  providers:
+${lib.optionalString cfg.remoteOAuth.enable ''
+  remote-handoff:
+    enabled: true
+    listen: "127.0.0.1:${toString cfg.remoteOAuth.port}"
+    tailscale-funnel: ${lib.boolToString cfg.remoteOAuth.tailscaleFunnel}
+    tailscale-funnel-port: ${toString cfg.remoteOAuth.funnelPort}
+${lib.optionalString (cfg.remoteOAuth.publicBaseUrl != "") "    public-base-url: \"${cfg.remoteOAuth.publicBaseUrl}\"\n"}''}  providers:
     antigravity:
       relay:
         enabled: true
@@ -219,6 +279,9 @@ EOF
     fi
 ${lib.optionalString (agyRelayVersions != [ ]) ''
     ${lib.getExe syncAgyVersionsScript} "$cfg_file"
+''}
+${lib.optionalString cfg.remoteOAuth.enable ''
+    ${lib.getExe syncRemoteOAuthScript} "$cfg_file"
 ''}
   '';
 
@@ -277,6 +340,47 @@ in
       type = lib.types.port;
       default = 8318;
       description = "Dedicated peer-to-peer port listening only on Tailscale and extraPeerInterfaces inside the container.";
+    };
+
+    remoteOAuth = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Enable the isolated loopback HTTP listener and optional Tailscale Funnel
+          route for async remote OAuth handoff invites. The listener answers HTTP 404
+          to every path except active invite UUIDs and never mounts management, API,
+          or peer endpoints.
+        '';
+      };
+
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 8319;
+        description = "Loopback-only TCP port inside the container for the isolated remote OAuth listener.";
+      };
+
+      tailscaleFunnel = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Automatically configure Tailscale Funnel on funnelPort via tailscaled LocalAPI to proxy HTTPS traffic to 127.0.0.1:<port>.";
+      };
+
+      funnelPort = lib.mkOption {
+        type = lib.types.enum [
+          443
+          8443
+          10000
+        ];
+        default = 443;
+        description = "Public HTTPS port served by Tailscale Funnel inside the container (443, 8443, or 10000).";
+      };
+
+      publicBaseUrl = lib.mkOption {
+        type = lib.types.str;
+        default = "";
+        description = "Optional public base URL override for remote OAuth links (derived automatically from Tailscale MagicDNS when empty).";
+      };
     };
 
     hostAddress = lib.mkOption {
@@ -450,6 +554,18 @@ in
         message = "services.cliproxyapi-container.hostPort and peerPort must be distinct ports.";
       }
       {
+        assertion =
+          (!cfg.remoteOAuth.enable)
+          || (cfg.remoteOAuth.port != cfg.hostPort && cfg.remoteOAuth.port != cfg.peerPort);
+        message = "services.cliproxyapi-container.remoteOAuth.port must be distinct from hostPort and peerPort.";
+      }
+      {
+        assertion =
+          !(cfg.remoteOAuth.enable && cfg.remoteOAuth.tailscaleFunnel)
+          || (cfg.remoteOAuth.funnelPort != cfg.peerPort);
+        message = "services.cliproxyapi-container.remoteOAuth.funnelPort must be distinct from peerPort.";
+      }
+      {
         assertion = builtins.stringLength cfg.containerName <= 11;
         message = "services.cliproxyapi-container.containerName must be <= 11 characters for Linux veth naming.";
       }
@@ -470,6 +586,12 @@ in
     system.activationScripts.cliproxyapiAgyVersions = lib.mkIf (agyRelayVersions != [ ]) {
       text = ''
         ${lib.getExe syncAgyVersionsScript} ${lib.escapeShellArg "${cfg.stateDir}/config.yaml"} --wait
+      '';
+    };
+
+    system.activationScripts.cliproxyapiRemoteOAuth = lib.mkIf cfg.remoteOAuth.enable {
+      text = ''
+        ${lib.getExe syncRemoteOAuthScript} ${lib.escapeShellArg "${cfg.stateDir}/config.yaml"}
       '';
     };
 
@@ -501,7 +623,9 @@ in
         openFirewall = true;
         shieldsUp = false;
       };
-      extraAllowedTCPPorts = [ cfg.peerPort ];
+      extraAllowedTCPPorts =
+        [ cfg.peerPort ]
+        ++ lib.optional (cfg.remoteOAuth.enable && cfg.remoteOAuth.tailscaleFunnel) cfg.remoteOAuth.funnelPort;
       exposeToHost = [
         {
           hostPort = cfg.hostPort;

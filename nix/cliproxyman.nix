@@ -6,6 +6,8 @@
   containerName ? "cliproxyapi",
   hostPort ? 8317,
   peerPort ? 8318,
+  remoteOAuthPort ? 8319,
+  remoteOAuthFunnelPort ? 443,
   stateDir ? "/var/lib/cliproxyapi-container",
   logDir ? "",
   allowedUsers ? [ ],
@@ -33,6 +35,8 @@ let
       STATE_DIR=${lib.escapeShellArg stateDir}
       HOST_PORT=${toString hostPort}
       PEER_PORT=${toString peerPort}
+      REMOTE_OAUTH_PORT=${toString remoteOAuthPort}
+      REMOTE_OAUTH_FUNNEL_PORT=${toString remoteOAuthFunnelPort}
 
       container_exec() {
         if command -v nixos-container >/dev/null 2>&1; then
@@ -56,6 +60,13 @@ let
           nixos-container run "$CONTAINER" -- systemctl is-active cliproxyapi.service || true
           echo "Host localhost endpoint: http://127.0.0.1:$HOST_PORT"
           echo "Peer-to-peer port:       $PEER_PORT (Tailscale / configured peer interfaces only)"
+          if [ "$REMOTE_OAUTH_PORT" -gt 0 ]; then
+            if [ "$REMOTE_OAUTH_FUNNEL_PORT" -gt 0 ]; then
+              echo "Remote OAuth port:       127.0.0.1:$REMOTE_OAUTH_PORT (404 default; Tailscale Funnel HTTPS :$REMOTE_OAUTH_FUNNEL_PORT)"
+            else
+              echo "Remote OAuth port:       127.0.0.1:$REMOTE_OAUTH_PORT (404 default; Funnel disabled)"
+            fi
+          fi
           if curl -fsS "http://127.0.0.1:$HOST_PORT/" >/dev/null 2>&1; then
             echo "Localhost health:        reachable"
           else
@@ -64,6 +75,11 @@ let
           echo ""
           echo "=== Isolated Tailscale ($CONTAINER) ==="
           nixos-container run "$CONTAINER" -- tailscale status || true
+          if [ "$REMOTE_OAUTH_FUNNEL_PORT" -gt 0 ]; then
+            echo ""
+            echo "=== Tailscale Funnel ($CONTAINER) ==="
+            nixos-container run "$CONTAINER" -- tailscale funnel status || true
+          fi
           ;;
         read-secret)
           kind="''${1:-}"

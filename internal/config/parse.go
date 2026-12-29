@@ -121,6 +121,10 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	if errLocal := cfg.ValidateLocalProviders(); errLocal != nil {
 		return nil, errLocal
 	}
+	cfg.RemoteOAuth.Normalize()
+	if errRemoteOAuth := cfg.RemoteOAuth.Validate(); errRemoteOAuth != nil {
+		return nil, errRemoteOAuth
+	}
 	if cfg.Discovery.ServiceType == "" {
 		cfg.Discovery.ServiceType = DefaultDiscoveryServiceType
 	}

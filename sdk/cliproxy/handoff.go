@@ -535,6 +535,7 @@ func (s *Service) stopBackgroundForHandoff() {
 	defer cancel()
 	if s.server != nil {
 		s.server.StopPeerListeners(shutdownCtx)
+		s.server.StopRemoteOAuthListener(shutdownCtx)
 	}
 	_ = s.shutdownPprof(shutdownCtx)
 	_ = s.shutdownDiscovery()

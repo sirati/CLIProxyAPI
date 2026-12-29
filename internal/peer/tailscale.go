@@ -1,6 +1,7 @@
 package peer
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/json"
@@ -62,12 +64,199 @@ type TailscaleStatus struct {
 	BackendState string            `json:"backend_state"`
 	Self         *TailscaleDevice  `json:"self,omitempty"`
 	Peers        []TailscaleDevice `json:"peers"`
+	CertDomains  []string          `json:"cert_domains,omitempty"`
+	Capabilities []string          `json:"capabilities,omitempty"`
+}
+
+// HasHTTPS reports whether Tailscale reports HTTPS certificate eligibility for this node.
+func (s *TailscaleStatus) HasHTTPS() bool {
+	if s == nil {
+		return false
+	}
+	if len(s.CertDomains) > 0 {
+		return true
+	}
+	for _, capName := range s.Capabilities {
+		if strings.EqualFold(strings.TrimSpace(capName), "https") {
+			return true
+		}
+	}
+	return false
+}
+
+// HasFunnelCapability reports whether Tailscale node capabilities include Funnel.
+func (s *TailscaleStatus) HasFunnelCapability() bool {
+	if s == nil {
+		return false
+	}
+	for _, capName := range s.Capabilities {
+		lower := strings.ToLower(strings.TrimSpace(capName))
+		if lower == "funnel" || strings.HasPrefix(lower, "funnel-ports") || strings.Contains(lower, "/cap/funnel") {
+			return true
+		}
+	}
+	return false
 }
 
 // TailscaleClient queries a dedicated tailscaled LocalAPI.
 type TailscaleClient interface {
 	Status(ctx context.Context) (*TailscaleStatus, error)
 	WhoIs(ctx context.Context, remoteAddr string) (*TailscaleDevice, error)
+}
+
+// TailscaleFunnelClient queries status and manages Tailscale Serve/Funnel config via LocalAPI.
+type TailscaleFunnelClient interface {
+	Status(ctx context.Context) (*TailscaleStatus, error)
+	GetServeConfig(ctx context.Context) (*TailscaleServeConfig, string, error)
+	SetServeConfig(ctx context.Context, cfg *TailscaleServeConfig, etag string) error
+}
+
+// TailscaleServeConfig wraps tailscaled's /localapi/v0/serve-config document while
+// preserving unknown fields and unrelated routes verbatim.
+type TailscaleServeConfig struct {
+	Raw map[string]any
+}
+
+// NewTailscaleServeConfig constructs an empty ServeConfig document.
+func NewTailscaleServeConfig() *TailscaleServeConfig {
+	return &TailscaleServeConfig{Raw: make(map[string]any)}
+}
+
+func ensureStringMap(parent map[string]any, key string) map[string]any {
+	if existing, ok := parent[key].(map[string]any); ok && existing != nil {
+		return existing
+	}
+	created := make(map[string]any)
+	parent[key] = created
+	return created
+}
+
+func stringMap(parent map[string]any, key string) map[string]any {
+	if parent == nil {
+		return nil
+	}
+	m, _ := parent[key].(map[string]any)
+	return m
+}
+
+// HasFunnelProxy reports whether the ServeConfig already routes hostPort "/" over HTTPS Funnel to targetProxy.
+func (c *TailscaleServeConfig) HasFunnelProxy(port int, hostPort, targetProxy string) bool {
+	if c == nil || c.Raw == nil {
+		return false
+	}
+	portStr := strconv.Itoa(port)
+	tcpPort := stringMap(stringMap(c.Raw, "TCP"), portStr)
+	httpsOn, _ := tcpPort["HTTPS"].(bool)
+	if !httpsOn {
+		return false
+	}
+	webHost := stringMap(stringMap(c.Raw, "Web"), hostPort)
+	rootHandler := stringMap(stringMap(webHost, "Handlers"), "/")
+	proxyVal, _ := rootHandler["Proxy"].(string)
+	if strings.TrimSpace(proxyVal) != strings.TrimSpace(targetProxy) {
+		return false
+	}
+	allowFunnel := stringMap(c.Raw, "AllowFunnel")
+	allowed, _ := allowFunnel[hostPort].(bool)
+	return allowed
+}
+
+// SetFunnelProxy configures HTTPS + Funnel on port/hostPort proxying "/" to targetProxy.
+// Returns true if the document was modified.
+func (c *TailscaleServeConfig) SetFunnelProxy(port int, hostPort, targetProxy string) bool {
+	if c == nil {
+		return false
+	}
+	if c.Raw == nil {
+		c.Raw = make(map[string]any)
+	}
+	targetProxy = strings.TrimSpace(targetProxy)
+	hostPort = strings.TrimSpace(hostPort)
+	portStr := strconv.Itoa(port)
+	changed := false
+
+	tcpMap := ensureStringMap(c.Raw, "TCP")
+	tcpEntry := ensureStringMap(tcpMap, portStr)
+	if httpsOn, _ := tcpEntry["HTTPS"].(bool); !httpsOn {
+		tcpEntry["HTTPS"] = true
+		changed = true
+	}
+
+	webMap := ensureStringMap(c.Raw, "Web")
+	webHost := ensureStringMap(webMap, hostPort)
+	handlers := ensureStringMap(webHost, "Handlers")
+	rootHandler, _ := handlers["/"].(map[string]any)
+	curProxy, _ := rootHandler["Proxy"].(string)
+	if len(rootHandler) != 1 || strings.TrimSpace(curProxy) != targetProxy {
+		handlers["/"] = map[string]any{"Proxy": targetProxy}
+		changed = true
+	}
+
+	allowMap := ensureStringMap(c.Raw, "AllowFunnel")
+	if allowed, _ := allowMap[hostPort].(bool); !allowed {
+		allowMap[hostPort] = true
+		changed = true
+	}
+
+	return changed
+}
+
+// RemoveFunnelProxy removes a previously managed Funnel proxy entry only when its
+// "/" handler still points to targetProxy, leaving unrelated routes intact.
+// Returns true if the document was modified.
+func (c *TailscaleServeConfig) RemoveFunnelProxy(port int, hostPort, targetProxy string) bool {
+	if c == nil || c.Raw == nil {
+		return false
+	}
+	targetProxy = strings.TrimSpace(targetProxy)
+	hostPort = strings.TrimSpace(hostPort)
+	portStr := strconv.Itoa(port)
+	webMap := stringMap(c.Raw, "Web")
+	webHost := stringMap(webMap, hostPort)
+	handlers := stringMap(webHost, "Handlers")
+	rootHandler := stringMap(handlers, "/")
+	curProxy, _ := rootHandler["Proxy"].(string)
+	if strings.TrimSpace(curProxy) != targetProxy {
+		return false
+	}
+
+	delete(handlers, "/")
+	if len(handlers) == 0 {
+		delete(webMap, hostPort)
+		if allowMap := stringMap(c.Raw, "AllowFunnel"); allowMap != nil {
+			delete(allowMap, hostPort)
+			if len(allowMap) == 0 {
+				delete(c.Raw, "AllowFunnel")
+			}
+		}
+	}
+	if len(webMap) == 0 {
+		delete(c.Raw, "Web")
+	}
+
+	// Clean up TCP[port] if no remaining Web entry uses this port and TCP[port] only sets HTTPS.
+	suffix := ":" + portStr
+	portInUse := false
+	for key := range webMap {
+		if strings.HasSuffix(key, suffix) {
+			portInUse = true
+			break
+		}
+	}
+	if !portInUse {
+		if tcpMap := stringMap(c.Raw, "TCP"); tcpMap != nil {
+			if tcpEntry := stringMap(tcpMap, portStr); tcpEntry != nil {
+				delete(tcpEntry, "HTTPS")
+				if len(tcpEntry) == 0 {
+					delete(tcpMap, portStr)
+				}
+			}
+			if len(tcpMap) == 0 {
+				delete(c.Raw, "TCP")
+			}
+		}
+	}
+	return true
 }
 
 // LocalTailscaleClient talks to tailscaled over its Unix domain socket.
@@ -93,19 +282,22 @@ func NewLocalTailscaleClient(socketPath string) *LocalTailscaleClient {
 }
 
 type rawTailscalePeer struct {
-	ID           string   `json:"ID"`
-	HostName     string   `json:"HostName"`
-	DNSName      string   `json:"DNSName"`
-	TailscaleIPs []string `json:"TailscaleIPs"`
-	OS           string   `json:"OS"`
-	Online       bool     `json:"Online"`
-	Active       bool     `json:"Active"`
+	ID           string           `json:"ID"`
+	HostName     string           `json:"HostName"`
+	DNSName      string           `json:"DNSName"`
+	TailscaleIPs []string         `json:"TailscaleIPs"`
+	OS           string           `json:"OS"`
+	Online       bool             `json:"Online"`
+	Active       bool             `json:"Active"`
+	Capabilities []string         `json:"Capabilities"`
+	CapMap       map[string][]any `json:"CapMap"`
 }
 
 type rawTailscaleStatus struct {
 	BackendState string                      `json:"BackendState"`
 	Self         *rawTailscalePeer           `json:"Self"`
 	Peer         map[string]rawTailscalePeer `json:"Peer"`
+	CertDomains  []string                    `json:"CertDomains"`
 }
 
 type rawTailscaleWhoIs struct {
@@ -172,9 +364,36 @@ func (c *LocalTailscaleClient) Status(ctx context.Context) (*TailscaleStatus, er
 		BackendState: strings.TrimSpace(raw.BackendState),
 		Peers:        make([]TailscaleDevice, 0, len(raw.Peer)),
 	}
+	for _, domain := range raw.CertDomains {
+		if trimmed := strings.TrimSuffix(strings.TrimSpace(domain), "."); trimmed != "" {
+			out.CertDomains = append(out.CertDomains, trimmed)
+		}
+	}
 	if raw.Self != nil {
 		self := normalizeRawTailscalePeer("self", *raw.Self)
 		out.Self = &self
+		capSeen := make(map[string]struct{}, len(raw.Self.Capabilities)+len(raw.Self.CapMap))
+		for _, capName := range raw.Self.Capabilities {
+			trimmed := strings.TrimSpace(capName)
+			if trimmed == "" {
+				continue
+			}
+			if _, ok := capSeen[trimmed]; !ok {
+				capSeen[trimmed] = struct{}{}
+				out.Capabilities = append(out.Capabilities, trimmed)
+			}
+		}
+		for capName := range raw.Self.CapMap {
+			trimmed := strings.TrimSpace(capName)
+			if trimmed == "" {
+				continue
+			}
+			if _, ok := capSeen[trimmed]; !ok {
+				capSeen[trimmed] = struct{}{}
+				out.Capabilities = append(out.Capabilities, trimmed)
+			}
+		}
+		sort.Strings(out.Capabilities)
 	}
 	for k, p := range raw.Peer {
 		dev := normalizeRawTailscalePeer(k, p)
@@ -252,4 +471,73 @@ func (c *LocalTailscaleClient) WhoIs(ctx context.Context, remoteAddr string) (*T
 		dev.OS = strings.TrimSpace(raw.Node.Hostinfo.OS)
 	}
 	return dev, nil
+}
+
+// GetServeConfig fetches tailscaled's current Serve/Funnel configuration and its ETag.
+func (c *LocalTailscaleClient) GetServeConfig(ctx context.Context) (*TailscaleServeConfig, string, error) {
+	if c == nil || c.socketPath == "" {
+		return nil, "", fmt.Errorf("tailscale socket path is empty")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://local-tailscaled.sock/localapi/v0/serve-config", nil)
+	if err != nil {
+		return nil, "", fmt.Errorf("build tailscale serve-config request: %w", err)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, "", fmt.Errorf("query tailscale serve-config: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return nil, "", fmt.Errorf("read tailscale serve-config: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", fmt.Errorf("tailscale serve-config returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	etag := strings.TrimSpace(resp.Header.Get("ETag"))
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return NewTailscaleServeConfig(), etag, nil
+	}
+	var raw map[string]any
+	if errUnmarshal := json.Unmarshal(trimmed, &raw); errUnmarshal != nil {
+		return nil, "", fmt.Errorf("decode tailscale serve-config: %w", errUnmarshal)
+	}
+	if raw == nil {
+		raw = make(map[string]any)
+	}
+	return &TailscaleServeConfig{Raw: raw}, etag, nil
+}
+
+// SetServeConfig replaces tailscaled's Serve/Funnel configuration via LocalAPI.
+func (c *LocalTailscaleClient) SetServeConfig(ctx context.Context, cfg *TailscaleServeConfig, etag string) error {
+	if c == nil || c.socketPath == "" {
+		return fmt.Errorf("tailscale socket path is empty")
+	}
+	raw := map[string]any{}
+	if cfg != nil && cfg.Raw != nil {
+		raw = cfg.Raw
+	}
+	payload, errMarshal := json.Marshal(raw)
+	if errMarshal != nil {
+		return fmt.Errorf("encode tailscale serve-config: %w", errMarshal)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://local-tailscaled.sock/localapi/v0/serve-config", bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("build tailscale serve-config update: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if trimmedETag := strings.TrimSpace(etag); trimmedETag != "" {
+		req.Header.Set("If-Match", trimmedETag)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("update tailscale serve-config: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("tailscale serve-config update returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
 }
