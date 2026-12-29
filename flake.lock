@@ -7,11 +7,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798302996,
-        "narHash": "sha256-SqQ1ZXbu/xIpOyVB/TnhghwoV1p6k0YUGkfXSVL/q+0=",
+        "lastModified": 1798537960,
+        "narHash": "sha256-LXQUNBjA5arQ04EwD3YIWeZ9x/c7MgnMAcQWojnr580=",
         "owner": "sirati",
         "repo": "nix-extra-tailscale",
-        "rev": "933792c748a0b9be3bcf801c265f3ad121796d0e",
+        "rev": "cccd494ef706d1e4d9a9806d38eb463a01a729a3",
         "type": "github"
       },
       "original": {
