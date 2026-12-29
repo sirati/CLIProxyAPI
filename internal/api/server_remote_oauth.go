@@ -1,0 +1,462 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	managementHandlers "github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/peer"
+	log "github.com/sirupsen/logrus"
+)
+
+const (
+	remoteOAuthReconcileInterval     = 10 * time.Second
+	remoteOAuthRetryBindInterval     = 500 * time.Millisecond
+	remoteOAuthTailscaleQueryTimeout = 5 * time.Second
+)
+
+type remoteOAuthListenerManager struct {
+	mu                  sync.Mutex
+	addr                string
+	listener            net.Listener
+	server              *http.Server
+	stopCh              chan struct{}
+	stopped             bool
+	started             bool
+	status              managementHandlers.RemoteOAuthRuntimeStatus
+	funnelClientFactory func(socketPath string) peer.TailscaleFunnelClient
+
+	// Tracks the Funnel entry managed by this process so disabling or changing
+	// ports cleans up only our own proxy route.
+	managedFunnelSocket   string
+	managedFunnelPort     int
+	managedFunnelHostPort string
+	managedFunnelProxy    string
+}
+
+func newRemoteOAuthListenerManager() *remoteOAuthListenerManager {
+	return &remoteOAuthListenerManager{
+		stopCh: make(chan struct{}),
+		funnelClientFactory: func(socketPath string) peer.TailscaleFunnelClient {
+			return peer.NewLocalTailscaleClient(socketPath)
+		},
+	}
+}
+
+// SetRemoteOAuthFunnelClientFactory overrides the Tailscale Funnel LocalAPI
+// client constructor (used by unit tests).
+func (s *Server) SetRemoteOAuthFunnelClientFactory(fn func(socketPath string) peer.TailscaleFunnelClient) {
+	if s == nil || s.remoteOAuthListener == nil || fn == nil {
+		return
+	}
+	s.remoteOAuthListener.mu.Lock()
+	s.remoteOAuthListener.funnelClientFactory = fn
+	s.remoteOAuthListener.mu.Unlock()
+}
+
+// RemoteOAuthRuntimeStatus returns the latest isolated listener and Tailscale Funnel status.
+func (s *Server) RemoteOAuthRuntimeStatus() managementHandlers.RemoteOAuthRuntimeStatus {
+	if s == nil || s.remoteOAuthListener == nil {
+		return managementHandlers.RemoteOAuthRuntimeStatus{}
+	}
+	s.remoteOAuthListener.mu.Lock()
+	status := s.remoteOAuthListener.status
+	s.remoteOAuthListener.mu.Unlock()
+	if status.Listen == "" {
+		if cfg := s.getConfig(); cfg != nil {
+			status.Enabled = cfg.RemoteOAuth.Enabled
+			status.Listen = cfg.RemoteOAuth.EffectiveListen()
+			status.TailscaleFunnel = cfg.RemoteOAuth.TailscaleFunnel
+			status.TailscaleFunnelPort = cfg.RemoteOAuth.EffectiveTailscaleFunnelPort()
+			if status.PublicBaseURL == "" {
+				status.PublicBaseURL = strings.TrimRight(strings.TrimSpace(cfg.RemoteOAuth.PublicBaseURL), "/")
+			}
+		}
+	}
+	return status
+}
+
+// RemoteOAuthPublicHandler exposes the isolated remote OAuth public handler (for tests and wiring).
+func (s *Server) RemoteOAuthPublicHandler() http.Handler {
+	if s == nil || s.mgmt == nil {
+		return http.NotFoundHandler()
+	}
+	return s.mgmt.RemoteOAuthPublicHandler()
+}
+
+func (s *Server) startRemoteOAuthListener() {
+	if s == nil || s.remoteOAuthListener == nil {
+		return
+	}
+	m := s.remoteOAuthListener
+	m.mu.Lock()
+	if m.stopped || m.started {
+		m.mu.Unlock()
+		return
+	}
+	m.started = true
+	stopCh := m.stopCh
+	m.mu.Unlock()
+
+	s.reconcileRemoteOAuthListener()
+
+	go func() {
+		for {
+			delay := remoteOAuthReconcileInterval
+			cfg := s.getConfig()
+			m.mu.Lock()
+			needsFastBind := cfg != nil && cfg.RemoteOAuth.Enabled && m.listener == nil
+			m.mu.Unlock()
+			if needsFastBind {
+				delay = remoteOAuthRetryBindInterval
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-stopCh:
+				timer.Stop()
+				return
+			case <-timer.C:
+				s.reconcileRemoteOAuthListener()
+			}
+		}
+	}()
+}
+
+// ReconcileRemoteOAuthListenerNow runs one immediate reconciliation pass (useful for tests).
+func (s *Server) ReconcileRemoteOAuthListenerNow() {
+	s.reconcileRemoteOAuthListener()
+}
+
+func (s *Server) reconcileRemoteOAuthListener() {
+	if s == nil || s.remoteOAuthListener == nil || s.mgmt == nil {
+		return
+	}
+	cfg := s.getConfig()
+	m := s.remoteOAuthListener
+
+	if cfg == nil || !cfg.RemoteOAuth.Enabled {
+		var oldSrv *http.Server
+		var oldLn net.Listener
+		var oldSocket, oldHostPort, oldProxy string
+		var oldPort int
+		var factory func(string) peer.TailscaleFunnelClient
+
+		m.mu.Lock()
+		if m.stopped {
+			m.mu.Unlock()
+			return
+		}
+		oldSrv, oldLn = m.server, m.listener
+		m.server, m.listener, m.addr = nil, nil, ""
+		oldSocket, oldPort, oldHostPort, oldProxy = m.managedFunnelSocket, m.managedFunnelPort, m.managedFunnelHostPort, m.managedFunnelProxy
+		m.managedFunnelSocket, m.managedFunnelPort, m.managedFunnelHostPort, m.managedFunnelProxy = "", 0, "", ""
+		factory = m.funnelClientFactory
+		listenDefault := config.DefaultRemoteOAuthListen
+		funnelEnabled := false
+		funnelPort := config.DefaultRemoteOAuthTailscaleFunnelPort
+		if cfg != nil {
+			listenDefault = cfg.RemoteOAuth.EffectiveListen()
+			funnelEnabled = cfg.RemoteOAuth.TailscaleFunnel
+			funnelPort = cfg.RemoteOAuth.EffectiveTailscaleFunnelPort()
+		}
+		m.status = managementHandlers.RemoteOAuthRuntimeStatus{
+			Enabled:             false,
+			Listen:              listenDefault,
+			TailscaleFunnel:     funnelEnabled,
+			TailscaleFunnelPort: funnelPort,
+		}
+		m.mu.Unlock()
+
+		if oldSrv != nil {
+			_ = oldSrv.Close()
+		}
+		if oldLn != nil {
+			_ = oldLn.Close()
+		}
+		if oldHostPort != "" && oldProxy != "" && factory != nil {
+			cleanupManagedTailscaleFunnel(factory(oldSocket), oldPort, oldHostPort, oldProxy)
+		}
+		return
+	}
+
+	desiredAddr := cfg.RemoteOAuth.EffectiveListen()
+
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return
+	}
+	needRestart := m.listener == nil || m.addr != desiredAddr
+	var toCloseSrv *http.Server
+	var toCloseLn net.Listener
+	if needRestart && m.listener != nil {
+		toCloseSrv, toCloseLn = m.server, m.listener
+		m.server, m.listener, m.addr = nil, nil, ""
+	}
+	factory := m.funnelClientFactory
+	prevSocket, prevPort, prevHostPort, prevProxy := m.managedFunnelSocket, m.managedFunnelPort, m.managedFunnelHostPort, m.managedFunnelProxy
+	m.mu.Unlock()
+
+	if toCloseSrv != nil {
+		_ = toCloseSrv.Close()
+	}
+	if toCloseLn != nil {
+		_ = toCloseLn.Close()
+	}
+
+	var listenerErr string
+	if needRestart {
+		ln, errListen := net.Listen("tcp", desiredAddr)
+		if errListen != nil {
+			listenerErr = errListen.Error()
+			log.Debugf("remote oauth listener: unable to bind %s yet: %v", desiredAddr, errListen)
+		} else {
+			srv := &http.Server{
+				Addr:              desiredAddr,
+				Handler:           s.mgmt.RemoteOAuthPublicHandler(),
+				ReadHeaderTimeout: muxSniffDeadline,
+			}
+			m.mu.Lock()
+			if m.stopped {
+				m.mu.Unlock()
+				_ = ln.Close()
+				return
+			}
+			m.addr = desiredAddr
+			m.listener = ln
+			m.server = srv
+			m.mu.Unlock()
+
+			log.Infof("remote oauth listener: serving isolated 404-default handoff on %s", ln.Addr().String())
+			go func(activeSrv *http.Server, activeLn net.Listener, boundAddr string) {
+				if errServe := activeSrv.Serve(activeLn); errServe != nil && !errors.Is(errServe, http.ErrServerClosed) && !errors.Is(errServe, net.ErrClosed) {
+					log.Warnf("remote oauth listener %s stopped: %v", boundAddr, errServe)
+				}
+				m.mu.Lock()
+				if m.listener == activeLn {
+					m.listener = nil
+					m.server = nil
+					m.addr = ""
+				}
+				m.mu.Unlock()
+			}(srv, ln, ln.Addr().String())
+		}
+	}
+
+	m.mu.Lock()
+	listenerActive := m.listener != nil
+	boundAddr := ""
+	if m.listener != nil {
+		boundAddr = m.listener.Addr().String()
+	}
+	m.mu.Unlock()
+
+	status := managementHandlers.RemoteOAuthRuntimeStatus{
+		Enabled:             true,
+		Listen:              desiredAddr,
+		ListenerActive:      listenerActive,
+		ListenerAddr:        boundAddr,
+		ListenerError:       listenerErr,
+		PublicBaseURL:       strings.TrimRight(strings.TrimSpace(cfg.RemoteOAuth.PublicBaseURL), "/"),
+		TailscaleFunnel:     cfg.RemoteOAuth.TailscaleFunnel,
+		TailscaleFunnelPort: cfg.RemoteOAuth.EffectiveTailscaleFunnelPort(),
+	}
+
+	if cfg.RemoteOAuth.TailscaleFunnel && factory != nil {
+		socketPath := cfg.RemoteOAuth.EffectiveTailscaleSocket(cfg.Peers)
+		funnelPort := cfg.RemoteOAuth.EffectiveTailscaleFunnelPort()
+		proxyTarget := cfg.RemoteOAuth.EffectiveProxyTargetURL()
+		if boundAddr != "" && strings.HasSuffix(desiredAddr, ":0") {
+			proxyTarget = "http://" + boundAddr
+		}
+
+		derivedBase, newHostPort, funnelStatus := reconcileTailscaleFunnel(factory(socketPath), funnelPort, proxyTarget)
+		status.TailscaleState = funnelStatus.tailscaleState
+		status.DNSName = funnelStatus.dnsName
+		status.HTTPSReady = funnelStatus.httpsReady
+		status.FunnelCapable = funnelStatus.funnelCapable
+		status.FunnelActive = funnelStatus.funnelActive
+		status.FunnelError = funnelStatus.funnelError
+
+		if status.PublicBaseURL == "" && derivedBase != "" {
+			status.PublicBaseURL = derivedBase
+		}
+
+		// Clean up an old managed Funnel route if port or proxy target changed.
+		if prevHostPort != "" && (prevHostPort != newHostPort || prevPort != funnelPort || prevProxy != proxyTarget || prevSocket != socketPath) {
+			cleanupManagedTailscaleFunnel(factory(prevSocket), prevPort, prevHostPort, prevProxy)
+		}
+
+		m.mu.Lock()
+		if funnelStatus.funnelConfigured && newHostPort != "" {
+			m.managedFunnelSocket = socketPath
+			m.managedFunnelPort = funnelPort
+			m.managedFunnelHostPort = newHostPort
+			m.managedFunnelProxy = proxyTarget
+		}
+		m.mu.Unlock()
+	} else if !cfg.RemoteOAuth.TailscaleFunnel && prevHostPort != "" && prevProxy != "" && factory != nil {
+		cleanupManagedTailscaleFunnel(factory(prevSocket), prevPort, prevHostPort, prevProxy)
+		m.mu.Lock()
+		m.managedFunnelSocket, m.managedFunnelPort, m.managedFunnelHostPort, m.managedFunnelProxy = "", 0, "", ""
+		m.mu.Unlock()
+	}
+
+	if cfg.RemoteOAuth.TailscaleFunnel && strings.TrimSpace(cfg.RemoteOAuth.PublicBaseURL) == "" {
+		status.Ready = status.ListenerActive && status.FunnelActive && status.PublicBaseURL != ""
+	} else {
+		status.Ready = status.ListenerActive && status.PublicBaseURL != ""
+	}
+
+	m.mu.Lock()
+	m.status = status
+	m.mu.Unlock()
+}
+
+type tailscaleFunnelReconcileResult struct {
+	tailscaleState   string
+	dnsName          string
+	httpsReady       bool
+	funnelCapable    bool
+	funnelConfigured bool
+	funnelActive     bool
+	funnelError      string
+}
+
+func formatTailscaleFunnelBaseURL(dnsName string, port int) string {
+	dnsName = strings.TrimSuffix(strings.TrimSpace(dnsName), ".")
+	if dnsName == "" {
+		return ""
+	}
+	if port == 443 || port <= 0 {
+		return "https://" + dnsName
+	}
+	return fmt.Sprintf("https://%s:%d", dnsName, port)
+}
+
+func reconcileTailscaleFunnel(client peer.TailscaleFunnelClient, funnelPort int, proxyTarget string) (derivedBaseURL string, hostPort string, res tailscaleFunnelReconcileResult) {
+	if client == nil {
+		res.funnelError = "Tailscale LocalAPI client unavailable"
+		return "", "", res
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), remoteOAuthTailscaleQueryTimeout)
+	defer cancel()
+
+	tsStatus, errStatus := client.Status(ctx)
+	if errStatus != nil {
+		res.funnelError = fmt.Sprintf("Unable to reach tailscaled: %v", errStatus)
+		return "", "", res
+	}
+	res.tailscaleState = strings.TrimSpace(tsStatus.BackendState)
+	res.httpsReady = tsStatus.HasHTTPS()
+	res.funnelCapable = tsStatus.HasFunnelCapability()
+	if tsStatus.Self != nil {
+		res.dnsName = strings.TrimSuffix(strings.TrimSpace(tsStatus.Self.DNSName), ".")
+	}
+	if !strings.EqualFold(res.tailscaleState, "Running") {
+		res.funnelError = fmt.Sprintf("Tailscale is not connected (state: %s). Run 'cliproxyman join-tailscale' to join your tailnet.", res.tailscaleState)
+		return "", "", res
+	}
+	if res.dnsName == "" {
+		res.funnelError = "Tailscale MagicDNS name is empty; enable MagicDNS in the Tailscale admin console."
+		return "", "", res
+	}
+
+	derivedBaseURL = formatTailscaleFunnelBaseURL(res.dnsName, funnelPort)
+	hostPort = fmt.Sprintf("%s:%d", res.dnsName, funnelPort)
+
+	serveCfg, etag, errGet := client.GetServeConfig(ctx)
+	if errGet != nil {
+		res.funnelError = fmt.Sprintf("Unable to read Tailscale Serve/Funnel config: %v", errGet)
+		return derivedBaseURL, hostPort, res
+	}
+
+	if !serveCfg.HasFunnelProxy(funnelPort, hostPort, proxyTarget) {
+		serveCfg.SetFunnelProxy(funnelPort, hostPort, proxyTarget)
+		if errSet := client.SetServeConfig(ctx, serveCfg, etag); errSet != nil {
+			hint := ""
+			if !res.httpsReady {
+				hint = " (enable HTTPS certificates in Tailscale admin DNS settings)"
+			} else if !res.funnelCapable {
+				hint = " (enable the 'funnel' nodeAttr for this node in Tailscale ACLs)"
+			}
+			res.funnelError = fmt.Sprintf("Unable to configure Tailscale Funnel: %v%s", errSet, hint)
+			return derivedBaseURL, hostPort, res
+		}
+		log.Infof("remote oauth: configured Tailscale Funnel https://%s -> %s", hostPort, proxyTarget)
+	}
+	res.funnelConfigured = true
+
+	if !res.httpsReady {
+		res.funnelError = "Tailscale HTTPS certificates are not enabled for this tailnet. Enable HTTPS in Tailscale admin DNS settings."
+		return derivedBaseURL, hostPort, res
+	}
+	if !res.funnelCapable {
+		res.funnelError = "Tailscale Funnel is not permitted for this node. Enable Funnel (nodeAttr 'funnel') in your Tailscale ACL policy."
+		return derivedBaseURL, hostPort, res
+	}
+	res.funnelActive = true
+	return derivedBaseURL, hostPort, res
+}
+
+func cleanupManagedTailscaleFunnel(client peer.TailscaleFunnelClient, funnelPort int, hostPort, proxyTarget string) {
+	if client == nil || hostPort == "" || proxyTarget == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), remoteOAuthTailscaleQueryTimeout)
+	defer cancel()
+	serveCfg, etag, errGet := client.GetServeConfig(ctx)
+	if errGet != nil || serveCfg == nil {
+		return
+	}
+	if serveCfg.RemoveFunnelProxy(funnelPort, hostPort, proxyTarget) {
+		if errSet := client.SetServeConfig(ctx, serveCfg, etag); errSet != nil {
+			log.WithError(errSet).Warn("remote oauth: failed to remove Tailscale Funnel route")
+		} else {
+			log.Infof("remote oauth: removed managed Tailscale Funnel route %s", hostPort)
+		}
+	}
+}
+
+// StopRemoteOAuthListener shuts down the isolated remote OAuth listener so a
+// successor process taking over during seamless upgrade can bind it immediately.
+// It intentionally leaves Tailscale Funnel's serve-config intact so takeover is seamless.
+func (s *Server) StopRemoteOAuthListener(ctx context.Context) {
+	s.stopRemoteOAuthListener(ctx)
+}
+
+func (s *Server) stopRemoteOAuthListener(ctx context.Context) {
+	if s == nil || s.remoteOAuthListener == nil {
+		return
+	}
+	m := s.remoteOAuthListener
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return
+	}
+	m.stopped = true
+	close(m.stopCh)
+	srv := m.server
+	ln := m.listener
+	m.server = nil
+	m.listener = nil
+	m.addr = ""
+	m.mu.Unlock()
+
+	if srv != nil {
+		if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			_ = srv.Close()
+		}
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+}

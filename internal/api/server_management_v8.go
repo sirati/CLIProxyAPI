@@ -91,6 +91,11 @@ func (s *Server) registerManagementV8Routes() {
 	v8.GET("/credentials/siwc/status", s.mgmt.GetSIWCStatus)
 	v8.GET("/oauth/status", s.mgmt.GetAuthStatus)
 	v8.DELETE("/oauth/session", s.mgmt.CancelAuthSession)
+	v8.GET("/oauth/remote-invites/status", s.mgmt.GetRemoteOAuthStatus)
+	v8.GET("/oauth/remote-invites", s.mgmt.ListRemoteOAuthInvites)
+	v8.POST("/oauth/remote-invites", s.mgmt.CreateRemoteOAuthInvite)
+	v8.GET("/oauth/remote-invites/:id", s.mgmt.GetRemoteOAuthInvite)
+	v8.DELETE("/oauth/remote-invites/:id", s.mgmt.CancelRemoteOAuthInvite)
 
 	v8.GET("/plugins", s.mgmt.ListPlugins)
 	v8.DELETE("/plugins/:id", s.mgmt.DeletePlugin)

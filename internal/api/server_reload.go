@@ -217,6 +217,7 @@ func (s *Server) UpdateClientsContext(ctx context.Context, cfg *config.Config) b
 		s.peerManager.ApplyConfig(cfg)
 	}
 	s.reconcilePeerListeners()
+	s.reconcileRemoteOAuthListener()
 	s.handlers.SetPluginHost(s.interceptorHost)
 	if s.pluginHost != nil {
 		s.pluginHost.SetModelExecutor(s.handlers)
