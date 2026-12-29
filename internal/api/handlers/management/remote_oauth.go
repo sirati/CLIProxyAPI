@@ -46,24 +46,33 @@ const (
 	remoteOAuthMaxPendingCount  = 200
 )
 
+// RemoteOAuthSetupLink describes an actionable confirmation or admin link
+// surfaced to the operator when Tailscale login, HTTPS, or Funnel needs approval.
+type RemoteOAuthSetupLink struct {
+	Label string `json:"label"`
+	URL   string `json:"url"`
+}
+
 // RemoteOAuthRuntimeStatus describes the isolated remote OAuth listener and
 // optional Tailscale Funnel status reported by the API server.
 type RemoteOAuthRuntimeStatus struct {
-	Enabled             bool   `json:"enabled"`
-	Listen              string `json:"listen"`
-	ListenerActive      bool   `json:"listener_active"`
-	ListenerAddr        string `json:"listener_addr,omitempty"`
-	ListenerError       string `json:"listener_error,omitempty"`
-	PublicBaseURL       string `json:"public_base_url,omitempty"`
-	TailscaleFunnel     bool   `json:"tailscale_funnel"`
-	TailscaleFunnelPort int    `json:"tailscale_funnel_port,omitempty"`
-	TailscaleState      string `json:"tailscale_state,omitempty"`
-	DNSName             string `json:"dns_name,omitempty"`
-	HTTPSReady          bool   `json:"https_ready"`
-	FunnelCapable       bool   `json:"funnel_capable"`
-	FunnelActive        bool   `json:"funnel_active"`
-	FunnelError         string `json:"funnel_error,omitempty"`
-	Ready               bool   `json:"ready"`
+	Enabled             bool                   `json:"enabled"`
+	Listen              string                 `json:"listen"`
+	ListenerActive      bool                   `json:"listener_active"`
+	ListenerAddr        string                 `json:"listener_addr,omitempty"`
+	ListenerError       string                 `json:"listener_error,omitempty"`
+	PublicBaseURL       string                 `json:"public_base_url,omitempty"`
+	TailscaleFunnel     bool                   `json:"tailscale_funnel"`
+	TailscaleFunnelPort int                    `json:"tailscale_funnel_port,omitempty"`
+	TailscaleState      string                 `json:"tailscale_state,omitempty"`
+	DNSName             string                 `json:"dns_name,omitempty"`
+	NodeID              string                 `json:"node_id,omitempty"`
+	HTTPSReady          bool                   `json:"https_ready"`
+	FunnelCapable       bool                   `json:"funnel_capable"`
+	FunnelActive        bool                   `json:"funnel_active"`
+	FunnelError         string                 `json:"funnel_error,omitempty"`
+	SetupLinks          []RemoteOAuthSetupLink `json:"setup_links,omitempty"`
+	Ready               bool                   `json:"ready"`
 }
 
 type remoteOAuthInvite struct {
