@@ -62,6 +62,7 @@ func (d TailscaleDevice) DisplayName() string {
 // TailscaleStatus is the normalized response from tailscaled /localapi/v0/status.
 type TailscaleStatus struct {
 	BackendState string            `json:"backend_state"`
+	AuthURL      string            `json:"auth_url,omitempty"`
 	Self         *TailscaleDevice  `json:"self,omitempty"`
 	Peers        []TailscaleDevice `json:"peers"`
 	CertDomains  []string          `json:"cert_domains,omitempty"`
@@ -310,6 +311,7 @@ type rawTailscalePeer struct {
 
 type rawTailscaleStatus struct {
 	BackendState string                      `json:"BackendState"`
+	AuthURL      string                      `json:"AuthURL"`
 	Self         *rawTailscalePeer           `json:"Self"`
 	Peer         map[string]rawTailscalePeer `json:"Peer"`
 	CertDomains  []string                    `json:"CertDomains"`
@@ -377,6 +379,7 @@ func (c *LocalTailscaleClient) Status(ctx context.Context) (*TailscaleStatus, er
 	}
 	out := &TailscaleStatus{
 		BackendState: strings.TrimSpace(raw.BackendState),
+		AuthURL:      strings.TrimSpace(raw.AuthURL),
 		Peers:        make([]TailscaleDevice, 0, len(raw.Peer)),
 	}
 	for _, domain := range raw.CertDomains {

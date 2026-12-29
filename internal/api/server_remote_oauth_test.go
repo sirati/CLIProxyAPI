@@ -16,20 +16,28 @@ import (
 )
 
 type fakeTailscaleFunnelClient struct {
-	mu        sync.Mutex
-	status    *peer.TailscaleStatus
-	serveCfg  *peer.TailscaleServeConfig
-	etag      string
-	setCalls  int
-	certCalls int
-	certHost  string
+	mu         sync.Mutex
+	status     *peer.TailscaleStatus
+	serveCfg   *peer.TailscaleServeConfig
+	etag       string
+	setCalls   int
+	certCalls  int
+	certHost   string
+	certDoneCh chan string
 }
 
 func (f *fakeTailscaleFunnelClient) EnsureCert(_ context.Context, domain string) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.certCalls++
 	f.certHost = domain
+	ch := f.certDoneCh
+	f.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- domain:
+		default:
+		}
+	}
 	return nil
 }
 
@@ -96,7 +104,8 @@ func TestServerRemoteOAuthIsolatedListenerAndFunnelReconcile(t *testing.T) {
 				Online:  true,
 			},
 		},
-		etag: `"v1"`,
+		etag:       `"v1"`,
+		certDoneCh: make(chan string, 4),
 	}
 	srv.SetRemoteOAuthFunnelClientFactory(func(string) peer.TailscaleFunnelClient {
 		return fakeTS
@@ -113,14 +122,22 @@ func TestServerRemoteOAuthIsolatedListenerAndFunnelReconcile(t *testing.T) {
 	if fakeTS.setCalls != 1 {
 		t.Fatalf("SetServeConfig calls = %d, want 1", fakeTS.setCalls)
 	}
-	if fakeTS.certCalls != 1 || fakeTS.certHost != "cliproxyapi.tail.ts.net" {
-		t.Fatalf("EnsureCert calls = %d host = %q, want 1 / cliproxyapi.tail.ts.net", fakeTS.certCalls, fakeTS.certHost)
+	select {
+	case gotDomain := <-fakeTS.certDoneCh:
+		if gotDomain != "cliproxyapi.tail.ts.net" {
+			t.Fatalf("EnsureCert domain = %q, want cliproxyapi.tail.ts.net", gotDomain)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async EnsureCert")
 	}
 
 	// Second reconcile must be idempotent (no redundant SetServeConfig or EnsureCert writes).
 	srv.ReconcileRemoteOAuthListenerNow()
-	if fakeTS.setCalls != 1 || fakeTS.certCalls != 1 {
-		t.Fatalf("second reconcile called SetServeConfig=%d EnsureCert=%d, want 1/1", fakeTS.setCalls, fakeTS.certCalls)
+	fakeTS.mu.Lock()
+	gotSet, gotCert := fakeTS.setCalls, fakeTS.certCalls
+	fakeTS.mu.Unlock()
+	if gotSet != 1 || gotCert != 1 {
+		t.Fatalf("second reconcile called SetServeConfig=%d EnsureCert=%d, want 1/1", gotSet, gotCert)
 	}
 
 	// Verify the isolated TCP listener answers 404 on root and management routes.
@@ -219,8 +236,9 @@ func TestServerRemoteOAuthWaitsForCapabilitiesBeforeEnablingFunnel(t *testing.T)
 				Online:  true,
 			},
 		},
-		serveCfg: premature,
-		etag:     `"v1"`,
+		serveCfg:   premature,
+		etag:       `"v1"`,
+		certDoneCh: make(chan string, 4),
 	}
 	srv.SetRemoteOAuthFunnelClientFactory(func(string) peer.TailscaleFunnelClient {
 		return fakeTS
@@ -234,18 +252,26 @@ func TestServerRemoteOAuthWaitsForCapabilitiesBeforeEnablingFunnel(t *testing.T)
 	if !strings.Contains(st.FunnelError, "https://login.tailscale.com/f/funnel?node=nTestNode123CNTRL") {
 		t.Fatalf("expected Funnel enable URL in FunnelError, got %q", st.FunnelError)
 	}
+	if st.NodeID != "nTestNode123CNTRL" || len(st.SetupLinks) != 1 || st.SetupLinks[0].URL != "https://login.tailscale.com/f/funnel?node=nTestNode123CNTRL" {
+		t.Fatalf("expected structured SetupLinks for Funnel confirmation, got nodeID=%q links=%+v", st.NodeID, st.SetupLinks)
+	}
 	if fakeTS.serveCfg.HasFunnelProxy(443, "cliproxyapi.tail.ts.net:443", "http://"+st.ListenerAddr) {
 		t.Fatal("must not set AllowFunnel before funnel capability is granted")
 	}
 
-	// Grant funnel capability -> reconciler now sets Funnel and verifies TLS cert.
+	// Grant funnel capability -> reconciler now sets Funnel immediately and verifies TLS cert asynchronously.
 	fakeTS.mu.Lock()
 	fakeTS.status.Capabilities = []string{"https", "funnel"}
 	fakeTS.mu.Unlock()
 	srv.ReconcileRemoteOAuthListenerNow()
 
 	stReady := srv.RemoteOAuthRuntimeStatus()
-	if !stReady.FunnelActive || !stReady.Ready || fakeTS.certCalls != 1 {
-		t.Fatalf("expected Funnel active + cert verified after capability granted: status=%+v certCalls=%d", stReady, fakeTS.certCalls)
+	if !stReady.FunnelActive || !stReady.Ready {
+		t.Fatalf("expected Funnel active + ready immediately after capability granted: status=%+v", stReady)
+	}
+	select {
+	case <-fakeTS.certDoneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async EnsureCert after capability granted")
 	}
 }
