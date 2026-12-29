@@ -35,6 +35,7 @@ let
       pkgs.coreutils
       pkgs.curl
       pkgs.gnugrep
+      pkgs.jq
       pkgs.systemd
     ];
     text = ''
@@ -93,7 +94,10 @@ let
             echo ""
             echo "=== Tailscale Funnel ($CONTAINER) ==="
             nixos-container run "$CONTAINER" -- tailscale funnel status || true
-            nixos-container run "$CONTAINER" -- sh -c 'ts_json="$(tailscale status --json 2>/dev/null || true)"; [ -n "$ts_json" ] && printf "%s\n" "$ts_json" | jq -r -f "$1"' _ ${lib.escapeShellArg "${funnelStatusJqFile}"} || true
+            ts_json="$(nixos-container run "$CONTAINER" -- tailscale status --json 2>/dev/null || true)"
+            if [ -n "$ts_json" ]; then
+              printf '%s\n' "$ts_json" | jq -r -f ${lib.escapeShellArg "${funnelStatusJqFile}"} || true
+            fi
           fi
           ;;
         read-secret)
