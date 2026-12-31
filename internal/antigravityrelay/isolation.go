@@ -96,6 +96,7 @@ func (c *boundedStringLRU) Delete(key string) {
 
 var (
 	isolationMu       sync.Mutex
+	isolationNow      = time.Now
 	projectOwners     = newBoundedStringLRU(relayIsolationCacheCapacity)
 	expToModel        = newBoundedStringLRU(relayIsolationCacheCapacity)
 	enumToModel       = newBoundedStringLRU(relayIsolationCacheCapacity)
@@ -107,6 +108,34 @@ var (
 	switchoverGates   = newBoundedStringLRU(relayIsolationCacheCapacity)
 	generateBindings  = newBoundedStringLRU(relayIsolationCacheCapacity)
 )
+
+func currentIsolationNow() time.Time {
+	isolationMu.Lock()
+	fn := isolationNow
+	isolationMu.Unlock()
+	if fn == nil {
+		return time.Now()
+	}
+	return fn()
+}
+
+// SetIsolationNowForTest replaces the clock used for isolation timestamp
+// recording and returns a restore function.
+func SetIsolationNowForTest(fn func() time.Time) func() {
+	isolationMu.Lock()
+	prev := isolationNow
+	if fn == nil {
+		isolationNow = time.Now
+	} else {
+		isolationNow = fn
+	}
+	isolationMu.Unlock()
+	return func() {
+		isolationMu.Lock()
+		isolationNow = prev
+		isolationMu.Unlock()
+	}
+}
 
 // ResetIsolationForTest drops every in-memory isolation, affinity and
 // tombstone entry. Persisted KV entries stay untouched so restart tests can
@@ -993,6 +1022,26 @@ func decodeGenerateBinding(raw string) (persistedGenerateBinding, bool) {
 	return persistedGenerateBinding{Value: raw}, true
 }
 
+func generateBindingKeys(sessionKey string, body []byte, includeRoot bool) []string {
+	keys := make([]string, 0, 4)
+	if sk := strings.TrimSpace(sessionKey); sk != "" {
+		keys = append(keys, "session_key:"+sk)
+	}
+	if len(body) > 0 {
+		cascadeID, rootCascadeID, sessionID := ExtractConversationIDs(body)
+		if cascadeID != "" {
+			keys = append(keys, "cascade:"+cascadeID)
+		}
+		if includeRoot && rootCascadeID != "" && rootCascadeID != cascadeID {
+			keys = append(keys, "cascade:"+rootCascadeID)
+		}
+		if cascadeID == "" && sessionID != "" {
+			keys = append(keys, "session:"+sessionID)
+		}
+	}
+	return keys
+}
+
 // RecordGenerateBinding records that (sessionKey, body) completed a generate
 // call on authID at time at. Switchover cooldown only pauses sessions that
 // generated on the exhausted account within the cooldown window; brand-new
@@ -1003,12 +1052,12 @@ func RecordGenerateBinding(sessionKey string, body []byte, authID string, at tim
 	if authID == "" {
 		return
 	}
-	keys := switchoverGateKeys(sessionKey, body)
+	keys := generateBindingKeys(sessionKey, body, false)
 	if len(keys) == 0 {
 		return
 	}
 	if at.IsZero() {
-		at = time.Now().UTC()
+		at = currentIsolationNow().UTC()
 	}
 	atUnix := at.UTC().Unix()
 	record := persistedGenerateBinding{
@@ -1050,7 +1099,7 @@ func LookupGenerateBinding(sessionKey string, body []byte, authID string) (time.
 	if authID == "" {
 		return time.Time{}, false
 	}
-	keys := switchoverGateKeys(sessionKey, body)
+	keys := generateBindingKeys(sessionKey, body, false)
 	if len(keys) == 0 {
 		return time.Time{}, false
 	}
@@ -1095,6 +1144,57 @@ func LookupGenerateBinding(sessionKey string, body []byte, authID string) (time.
 	return latest, matched
 }
 
+// LookupLatestGenerateBinding scans session_key, cascade_id, root_cascade_id,
+// and (when cascade_id is empty) sessionId in the in-memory generateBindings
+// LRU first, falling back to KV on cold miss and populating the LRU on hit.
+// It never writes to KV and returns the matching entry with the largest
+// non-zero LastGenerateUnix.
+func LookupLatestGenerateBinding(sessionKey string, body []byte) (authID string, lastGenerateAt time.Time, ok bool) {
+	keys := generateBindingKeys(sessionKey, body, true)
+	if len(keys) == 0 {
+		return "", time.Time{}, false
+	}
+	ctx := context.Background()
+	var (
+		bestAuthID string
+		bestUnix   int64
+	)
+	consider := func(b persistedGenerateBinding) {
+		if b.Value == "" || b.LastGenerateUnix <= 0 {
+			return
+		}
+		if b.LastGenerateUnix > bestUnix {
+			bestUnix = b.LastGenerateUnix
+			bestAuthID = b.Value
+		}
+	}
+	for _, key := range keys {
+		isolationMu.Lock()
+		stored, memHit := generateBindings.Get(key)
+		isolationMu.Unlock()
+		if memHit {
+			if parsed, okParsed := decodeGenerateBinding(stored); okParsed {
+				consider(parsed)
+				continue
+			}
+		}
+		var persisted persistedGenerateBinding
+		if _, found := kvstore.KVGetJSONBestEffort(ctx, generateBindingKVPrefix+kvstore.HashKeyPart(key), &persisted); found && strings.TrimSpace(persisted.Value) != "" {
+			persisted.Value = strings.TrimSpace(persisted.Value)
+			if encoded, err := json.Marshal(persisted); err == nil {
+				isolationMu.Lock()
+				lruSet(generateBindings, key, string(encoded))
+				isolationMu.Unlock()
+			}
+			consider(persisted)
+		}
+	}
+	if bestUnix == 0 || bestAuthID == "" {
+		return "", time.Time{}, false
+	}
+	return bestAuthID, time.Unix(bestUnix, 0).UTC(), true
+}
+
 // HasGenerateBinding reports whether (sessionKey, body) previously completed a
 // generate call on authID.
 func HasGenerateBinding(sessionKey string, body []byte, authID string) bool {
@@ -1105,7 +1205,7 @@ func HasGenerateBinding(sessionKey string, body []byte, authID string) bool {
 // HasAnyGenerateBinding reports whether (sessionKey, body) has previously
 // completed a generate call on any credential.
 func HasAnyGenerateBinding(sessionKey string, body []byte) bool {
-	keys := switchoverGateKeys(sessionKey, body)
+	keys := generateBindingKeys(sessionKey, body, false)
 	if len(keys) == 0 {
 		return false
 	}

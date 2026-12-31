@@ -145,6 +145,8 @@ type HandoffAffinityGroup struct {
 	AuthID          string    `json:"auth_id"`
 	Aliases         []string  `json:"aliases"`
 	ExpiresAt       time.Time `json:"expires_at"`
+	CreatedAt       time.Time `json:"created_at,omitempty"`
+	LastGenerateAt  time.Time `json:"last_generate_at,omitempty"`
 	BindingSession  string    `json:"binding_session,omitempty"`
 	BindingProvider string    `json:"binding_provider,omitempty"`
 	BindingSequence uint64    `json:"binding_sequence,omitempty"`
@@ -172,7 +174,7 @@ func (m *Manager) ExportHandoffAffinity() []HandoffAffinityGroup {
 	if cache.evictionOrder == nil {
 		return nil
 	}
-	now := time.Now()
+	now := cache.now()
 	var groups []HandoffAffinityGroup
 	for element := cache.evictionOrder.Front(); element != nil; element = element.Next() {
 		primaryKey, _ := element.Value.(string)
@@ -182,6 +184,7 @@ func (m *Manager) ExportHandoffAffinity() []HandoffAffinityGroup {
 		}
 		groups = append(groups, HandoffAffinityGroup{
 			AuthID: entry.authID, Aliases: append([]string(nil), entry.aliases...), ExpiresAt: entry.expiresAt,
+			CreatedAt: entry.createdAt, LastGenerateAt: entry.lastGenerateAt,
 			BindingSession: entry.binding.sessionID, BindingProvider: entry.binding.provider,
 			BindingSequence: entry.binding.sequence, BindingAliasSessions: append([]string(nil), entry.binding.aliasSessionIDs...),
 			CrossAccount: entry.crossAccount,
@@ -199,7 +202,7 @@ func (m *Manager) ImportHandoffAffinity(groups []HandoffAffinityGroup) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	cache.ensureInitializedLocked()
-	now := time.Now()
+	now := cache.now()
 	for _, group := range groups {
 		if group.AuthID == "" || len(group.Aliases) == 0 || !now.Before(group.ExpiresAt) {
 			continue
@@ -211,7 +214,11 @@ func (m *Manager) ImportHandoffAffinity(groups []HandoffAffinityGroup) {
 				previous = append(previous, entry)
 			}
 		}
-		cache.replaceAliasGroupsLocked(group.AuthID, group.ExpiresAt, group.Aliases, binding, group.CrossAccount, previous...)
+		createdAt := group.CreatedAt
+		if createdAt.IsZero() {
+			createdAt = group.ExpiresAt.Add(-cache.ttl)
+		}
+		cache.replaceAliasGroupsWithTimestampsLocked(group.AuthID, group.ExpiresAt, createdAt, group.LastGenerateAt, group.Aliases, binding, group.CrossAccount, previous...)
 		if group.BindingSequence > cache.bindingSequence {
 			cache.bindingSequence = group.BindingSequence
 		}
