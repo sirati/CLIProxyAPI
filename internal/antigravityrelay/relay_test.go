@@ -516,8 +516,14 @@ func TestStaleSummaryBucketClampedToZeroOnExhaustion(t *testing.T) {
 
 type countingRelayKVClient struct {
 	kvstore.KVClient
+	getCalls atomic.Int32
 	setCalls atomic.Int32
 	delCalls atomic.Int32
+}
+
+func (c *countingRelayKVClient) KVGet(ctx context.Context, key string) ([]byte, bool, error) {
+	c.getCalls.Add(1)
+	return c.KVClient.KVGet(ctx, key)
 }
 
 func (c *countingRelayKVClient) KVSet(ctx context.Context, key string, value []byte, opts kvstore.KVSetOptions) (bool, error) {
@@ -617,5 +623,164 @@ func TestClearSwitchoverGateSkipsNotifyWhenAbsent(t *testing.T) {
 	ClearSwitchoverGate("header:agy-relay:s:no-gate", body)
 	if got := notifyCount.Load(); got != 1 {
 		t.Fatalf("notifyAvailabilityChange calls when clearing active gate = %d, want 1", got)
+	}
+}
+
+func TestLookupLatestGenerateBindingAcrossKeysAndForkParent(t *testing.T) {
+	if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+		t.Fatal(errShutdown)
+	}
+	if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "relay-latest-genbind.db")); errConfigure != nil {
+		t.Fatal(errConfigure)
+	}
+	t.Cleanup(func() {
+		if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+			t.Error(errShutdown)
+		}
+	})
+	ResetIsolationForTest()
+	t.Cleanup(ResetIsolationForTest)
+
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	t.Cleanup(SetIsolationNowForTest(func() time.Time { return now }))
+
+	// Session key recorded first at t0, cascade recorded later at t0+10m.
+	t0 := now
+	RecordGenerateBinding("sk-main", nil, "ag-sk", time.Time{})
+	now = t0.Add(10 * time.Minute)
+	bodyCascade := []byte(`{"request":{"labels":{"cascade_id":"11111111-1111-4111-8111-111111111111"}}}`)
+	RecordGenerateBinding("", bodyCascade, "ag-cid", time.Time{})
+
+	authID, gotAt, ok := LookupLatestGenerateBinding("sk-main", bodyCascade)
+	if !ok || authID != "ag-cid" || !gotAt.Equal(t0.Add(10*time.Minute)) {
+		t.Fatalf("LookupLatestGenerateBinding(sk+cid) = (%q, %v, %v), want (ag-cid, %v, true)", authID, gotAt, ok, t0.Add(10*time.Minute))
+	}
+
+	// Newer session_key entry beats older cascade entry.
+	now = t0.Add(20 * time.Minute)
+	RecordGenerateBinding("sk-main", nil, "ag-sk-newer", time.Time{})
+	authID, gotAt, ok = LookupLatestGenerateBinding("sk-main", bodyCascade)
+	if !ok || authID != "ag-sk-newer" || !gotAt.Equal(t0.Add(20*time.Minute)) {
+		t.Fatalf("LookupLatestGenerateBinding(newer sk) = (%q, %v, %v), want (ag-sk-newer, %v, true)", authID, gotAt, ok, t0.Add(20*time.Minute))
+	}
+
+	// Fork child discovers parent's timestamp via root_cascade_id before child has its own record.
+	now = t0.Add(30 * time.Minute)
+	parentBody := []byte(`{"request":{"labels":{"cascade_id":"22222222-2222-4222-8222-222222222222"}}}`)
+	RecordGenerateBinding("sk-parent", parentBody, "ag-parent", time.Time{})
+
+	forkBody := []byte(`{"request":{"labels":{"cascade_id":"33333333-3333-4333-8333-333333333333","root_cascade_id":"22222222-2222-4222-8222-222222222222"}}}`)
+	authID, gotAt, ok = LookupLatestGenerateBinding("sk-fork", forkBody)
+	if !ok || authID != "ag-parent" || !gotAt.Equal(t0.Add(30*time.Minute)) {
+		t.Fatalf("LookupLatestGenerateBinding(fork parent) = (%q, %v, %v), want (ag-parent, %v, true)", authID, gotAt, ok, t0.Add(30*time.Minute))
+	}
+
+	// Once child generates, its newer timestamp supersedes root_cascade_id.
+	now = t0.Add(40 * time.Minute)
+	RecordGenerateBinding("sk-fork", forkBody, "ag-child", time.Time{})
+	authID, gotAt, ok = LookupLatestGenerateBinding("sk-fork", forkBody)
+	if !ok || authID != "ag-child" || !gotAt.Equal(t0.Add(40*time.Minute)) {
+		t.Fatalf("LookupLatestGenerateBinding(fork child) = (%q, %v, %v), want (ag-child, %v, true)", authID, gotAt, ok, t0.Add(40*time.Minute))
+	}
+
+	// sessionId is recorded alongside session_key whenever cascade_id is empty.
+	now = t0.Add(50 * time.Minute)
+	sessionOnlyBody := []byte(`{"request":{"sessionId":"sid-only-1"}}`)
+	RecordGenerateBinding("sk-sid-old", sessionOnlyBody, "ag-sid", time.Time{})
+	authID, gotAt, ok = LookupLatestGenerateBinding("sk-sid-new", sessionOnlyBody)
+	if !ok || authID != "ag-sid" || !gotAt.Equal(t0.Add(50*time.Minute)) {
+		t.Fatalf("LookupLatestGenerateBinding(sessionId fallback) = (%q, %v, %v), want (ag-sid, %v, true)", authID, gotAt, ok, t0.Add(50*time.Minute))
+	}
+	if genAt, found := LookupGenerateBinding("sk-sid-new", sessionOnlyBody, "ag-sid"); !found || !genAt.Equal(t0.Add(50*time.Minute)) {
+		t.Fatalf("LookupGenerateBinding(sessionId fallback) = (%v, %v), want (%v, true)", genAt, found, t0.Add(50*time.Minute))
+	}
+	if !HasAnyGenerateBinding("sk-sid-new", sessionOnlyBody) {
+		t.Fatal("HasAnyGenerateBinding(sessionId fallback) = false, want true")
+	}
+
+	// When cascade_id is non-empty, sessionId key is not consulted.
+	bodyWithCascadeAndSameSID := []byte(`{"request":{"sessionId":"sid-only-1","labels":{"cascade_id":"44444444-4444-4444-8444-444444444444"}}}`)
+	if authID, gotAt, ok = LookupLatestGenerateBinding("sk-unrelated", bodyWithCascadeAndSameSID); ok {
+		t.Fatalf("LookupLatestGenerateBinding(cascade present + unrelated sessionId) = (%q, %v, true), want false", authID, gotAt)
+	}
+
+	// Legacy record without LastGenerateUnix is ignored by LookupLatestGenerateBinding.
+	legacyKey := "session_key:sk-legacy-latest"
+	kvstore.KVSetJSONBestEffort(context.Background(), generateBindingKVPrefix+kvstore.HashKeyPart(legacyKey), persistedStringValue{Value: "ag-legacy"}, relayIsolationTTL)
+	if authID, gotAt, ok = LookupLatestGenerateBinding("sk-legacy-latest", nil); ok {
+		t.Fatalf("LookupLatestGenerateBinding(legacy zero unix) = (%q, %v, true), want false", authID, gotAt)
+	}
+}
+
+func TestLookupLatestGenerateBindingColdKVFallbackAndThrottling(t *testing.T) {
+	baseStore, errOpen := kvstore.OpenBoltStore(filepath.Join(t.TempDir(), "genbind-throttle.db"), kvstore.WithSweepInterval(0))
+	if errOpen != nil {
+		t.Fatal(errOpen)
+	}
+	t.Cleanup(func() { _ = baseStore.Close() })
+
+	counting := &countingRelayKVClient{KVClient: baseStore}
+	prevHome := kvstore.RegisterHomeProvider(func() (kvstore.KVClient, bool, error) {
+		return counting, true, nil
+	})
+	t.Cleanup(func() { kvstore.RegisterHomeProvider(prevHome) })
+	ResetIsolationForTest()
+	t.Cleanup(ResetIsolationForTest)
+
+	now := time.Date(2026, 12, 27, 15, 0, 0, 0, time.UTC)
+	t.Cleanup(SetIsolationNowForTest(func() time.Time { return now }))
+
+	body := []byte(`{"request":{"labels":{"cascade_id":"55555555-5555-4555-8555-555555555555"}}}`)
+	RecordGenerateBinding("sk-throttle", body, "ag-1", time.Time{})
+	if got := counting.setCalls.Load(); got != 2 {
+		t.Fatalf("initial RecordGenerateBinding KVSet calls = %d, want 2", got)
+	}
+
+	// Within the same 30s KV bucket, RAM updates without extra KV writes.
+	now = now.Add(10 * time.Second)
+	RecordGenerateBinding("sk-throttle", body, "ag-1", time.Time{})
+	if got := counting.setCalls.Load(); got != 2 {
+		t.Fatalf("KVSet calls within 30s bucket = %d, want 2", got)
+	}
+	if authID, gotAt, ok := LookupLatestGenerateBinding("sk-throttle", body); !ok || authID != "ag-1" || !gotAt.Equal(now) {
+		t.Fatalf("RAM LookupLatestGenerateBinding within bucket = (%q, %v, %v), want (ag-1, %v, true)", authID, gotAt, ok, now)
+	}
+
+	// Crossing the 30s KV bucket boundary persists the updated timestamp.
+	now = now.Add(25 * time.Second)
+	persistedAt := now
+	RecordGenerateBinding("sk-throttle", body, "ag-1", time.Time{})
+	if got := counting.setCalls.Load(); got != 4 {
+		t.Fatalf("KVSet calls after 30s bucket roll = %d, want 4", got)
+	}
+
+	// Cold RAM reset falls back to KV, populates LRU, and performs zero KV writes.
+	ResetIsolationForTest()
+	counting.getCalls.Store(0)
+	counting.setCalls.Store(0)
+	counting.delCalls.Store(0)
+
+	authID, gotAt, ok := LookupLatestGenerateBinding("sk-throttle", body)
+	if !ok || authID != "ag-1" || !gotAt.Equal(persistedAt) {
+		t.Fatalf("cold KV LookupLatestGenerateBinding = (%q, %v, %v), want (ag-1, %v, true)", authID, gotAt, ok, persistedAt)
+	}
+	getsAfterCold := counting.getCalls.Load()
+	if getsAfterCold != 2 {
+		t.Fatalf("cold LookupLatestGenerateBinding KVGet calls = %d, want 2", getsAfterCold)
+	}
+	if counting.setCalls.Load() != 0 || counting.delCalls.Load() != 0 {
+		t.Fatalf("LookupLatestGenerateBinding mutated KV: set=%d del=%d", counting.setCalls.Load(), counting.delCalls.Load())
+	}
+
+	// Second lookup hits RAM LRU with zero additional KV reads or writes.
+	authID, gotAt, ok = LookupLatestGenerateBinding("sk-throttle", body)
+	if !ok || authID != "ag-1" || !gotAt.Equal(persistedAt) {
+		t.Fatalf("warm LookupLatestGenerateBinding = (%q, %v, %v), want (ag-1, %v, true)", authID, gotAt, ok, persistedAt)
+	}
+	if got := counting.getCalls.Load(); got != getsAfterCold {
+		t.Fatalf("warm LookupLatestGenerateBinding KVGet calls = %d, want %d (LRU hit)", got, getsAfterCold)
+	}
+	if counting.setCalls.Load() != 0 || counting.delCalls.Load() != 0 {
+		t.Fatalf("warm LookupLatestGenerateBinding mutated KV: set=%d del=%d", counting.setCalls.Load(), counting.delCalls.Load())
 	}
 }

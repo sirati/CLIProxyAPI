@@ -1294,3 +1294,376 @@ func TestSessionCache_MarkSessionCrossAccountForScopeAndAuth(t *testing.T) {
 		t.Fatalf("callerB isolated group after unscoped mark = (xa=%v, ok=%v), want (false, true)", xa, ok)
 	}
 }
+
+func TestSessionCache_ControlPlaneRefreshesNeverAdvanceLastGenerateAt(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	const ttl = 30 * time.Minute
+	cache := newSessionCacheWithOptions(ttl, defaultMaxSessionEntries, func() time.Time { return now })
+	defer cache.Stop()
+
+	const (
+		sid        = "header:agy-relay:scope:inst-1"
+		primaryKey = "antigravity::" + sid + "::gemini-4-neon"
+	)
+
+	// 1. Initial control-plane bind sets createdAt = t0, lastGenerateAt = zero.
+	t0 := now
+	ok := cache.setSessionAliasesPreserveForeignOwnersIfEpochWithGenerate(
+		"auth-a", "antigravity", sid, primaryKey, false, false,
+		[]string{primaryKey}, nil, nil, 0, nil,
+	)
+	if !ok {
+		t.Fatal("initial control-plane bind failed")
+	}
+	res := cache.peekWithBindingProviderTimestamps(primaryKey)
+	if !res.ok || res.authID != "auth-a" || !res.createdAt.Equal(t0) || !res.lastGenerateAt.IsZero() {
+		t.Fatalf("after control-plane bind = %+v, want createdAt=%v lastGenerateAt=zero", res, t0)
+	}
+
+	// 2. First generate bind at t1 sets lastGenerateAt = t1 while preserving createdAt = t0.
+	t1 := t0.Add(5 * time.Minute)
+	now = t1
+	ok = cache.setSessionAliasesPreserveForeignOwnersIfEpochWithGenerate(
+		"auth-a", "antigravity", sid, primaryKey, false, true,
+		[]string{primaryKey}, nil, nil, 0, nil,
+	)
+	if !ok {
+		t.Fatal("generate bind failed")
+	}
+	res = cache.peekWithBindingProviderTimestamps(primaryKey)
+	if !res.ok || !res.createdAt.Equal(t0) || !res.lastGenerateAt.Equal(t1) {
+		t.Fatalf("after generate bind = %+v, want createdAt=%v lastGenerateAt=%v", res, t0, t1)
+	}
+
+	// 3. Control-plane bind at t2 advances expiresAt without advancing lastGenerateAt.
+	t2 := t1.Add(15 * time.Minute)
+	now = t2
+	ok = cache.setSessionAliasesPreserveForeignOwnersIfEpochWithGenerate(
+		"auth-a", "antigravity", sid, primaryKey, false, false,
+		[]string{primaryKey}, nil, nil, 0, nil,
+	)
+	if !ok {
+		t.Fatal("control-plane rebind failed")
+	}
+	cache.mu.RLock()
+	expAfterRebind := cache.entries[primaryKey].expiresAt
+	cache.mu.RUnlock()
+	if !expAfterRebind.Equal(t2.Add(ttl)) {
+		t.Fatalf("expiresAt after control-plane rebind = %v, want %v", expAfterRebind, t2.Add(ttl))
+	}
+	res = cache.peekWithBindingProviderTimestamps(primaryKey)
+	if !res.createdAt.Equal(t0) || !res.lastGenerateAt.Equal(t1) {
+		t.Fatalf("after control-plane rebind = %+v, want createdAt=%v lastGenerateAt=%v", res, t0, t1)
+	}
+
+	// 4. Non-recording cross-account control-plane update at t3 preserves lastGenerateAt = t1.
+	t3 := t2.Add(10 * time.Minute)
+	now = t3
+	ok = cache.setAliasesWithCrossAccountPreserveForeignOwnersIfEpochWithGenerate(
+		"auth-a", "antigravity", sid, primaryKey, false, false,
+		[]string{primaryKey}, nil, nil, 0, nil,
+	)
+	if !ok {
+		t.Fatal("control-plane non-recording bind failed")
+	}
+	res = cache.peekWithBindingProviderTimestamps(primaryKey)
+	if !res.createdAt.Equal(t0) || !res.lastGenerateAt.Equal(t1) {
+		t.Fatalf("after non-recording control-plane bind = %+v, want createdAt=%v lastGenerateAt=%v", res, t0, t1)
+	}
+
+	// 5. getAndRefreshWithBindingProviderTimestamps advances expiresAt, preserves createdAt and lastGenerateAt.
+	t4 := t3.Add(10 * time.Minute)
+	now = t4
+	res = cache.getAndRefreshWithBindingProviderTimestamps(primaryKey)
+	if !res.ok || !res.createdAt.Equal(t0) || !res.lastGenerateAt.Equal(t1) {
+		t.Fatalf("getAndRefreshWithBindingProviderTimestamps = %+v, want createdAt=%v lastGenerateAt=%v", res, t0, t1)
+	}
+	cache.mu.RLock()
+	expAfterRefresh := cache.entries[primaryKey].expiresAt
+	cache.mu.RUnlock()
+	if !expAfterRefresh.Equal(t4.Add(ttl)) {
+		t.Fatalf("expiresAt after getAndRefresh = %v, want %v", expAfterRefresh, t4.Add(ttl))
+	}
+
+	// 6. Touch (control-plane) advances expiresAt, preserves createdAt and lastGenerateAt.
+	t5 := t4.Add(10 * time.Minute)
+	now = t5
+	if !cache.Touch(primaryKey, "auth-a") {
+		t.Fatal("Touch failed")
+	}
+	cache.mu.RLock()
+	expAfterTouch := cache.entries[primaryKey].expiresAt
+	cache.mu.RUnlock()
+	if !expAfterTouch.Equal(t5.Add(ttl)) {
+		t.Fatalf("expiresAt after Touch = %v, want %v", expAfterTouch, t5.Add(ttl))
+	}
+	res = cache.peekWithBindingProviderTimestamps(primaryKey)
+	if !res.createdAt.Equal(t0) || !res.lastGenerateAt.Equal(t1) {
+		t.Fatalf("after Touch = %+v, want createdAt=%v lastGenerateAt=%v", res, t0, t1)
+	}
+
+	// 7. TouchWithGenerate(..., false) also preserves lastGenerateAt.
+	t6 := t5.Add(5 * time.Minute)
+	now = t6
+	if !cache.TouchWithGenerate(primaryKey, "auth-a", false) {
+		t.Fatal("TouchWithGenerate(false) failed")
+	}
+	res = cache.peekWithBindingProviderTimestamps(primaryKey)
+	if !res.createdAt.Equal(t0) || !res.lastGenerateAt.Equal(t1) {
+		t.Fatalf("after TouchWithGenerate(false) = %+v, want createdAt=%v lastGenerateAt=%v", res, t0, t1)
+	}
+}
+
+func TestSessionCache_TouchWithGenerateGuardsExpectedAuthID(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC)
+	const ttl = 30 * time.Minute
+	cache := newSessionCacheWithOptions(ttl, defaultMaxSessionEntries, func() time.Time { return now })
+	defer cache.Stop()
+
+	const (
+		sid        = "header:agy-relay:scope:inst-touch"
+		primaryKey = "antigravity::" + sid + "::gemini-4-neon"
+	)
+
+	t0 := now
+	cache.setSessionAliasesPreserveForeignOwnersIfEpochWithGenerate(
+		"auth-a", "antigravity", sid, primaryKey, false, false,
+		[]string{primaryKey}, nil, nil, 0, nil,
+	)
+
+	// Stale expectedAuthID is refused and mutates neither expiresAt nor lastGenerateAt.
+	t1 := t0.Add(10 * time.Minute)
+	now = t1
+	if cache.TouchWithGenerate(primaryKey, "auth-stale", true) {
+		t.Fatal("TouchWithGenerate succeeded for stale expectedAuthID")
+	}
+	cache.mu.RLock()
+	entryAfterStale := cache.entries[primaryKey]
+	cache.mu.RUnlock()
+	if !entryAfterStale.expiresAt.Equal(t0.Add(ttl)) || !entryAfterStale.lastGenerateAt.IsZero() {
+		t.Fatalf("stale TouchWithGenerate mutated entry: %+v", entryAfterStale)
+	}
+
+	// Matching expectedAuthID with isGenerate=true advances both expiresAt and lastGenerateAt.
+	if !cache.TouchWithGenerate(primaryKey, "auth-a", true) {
+		t.Fatal("TouchWithGenerate failed for matching expectedAuthID")
+	}
+	cache.mu.RLock()
+	entryAfterGen := cache.entries[primaryKey]
+	cache.mu.RUnlock()
+	if !entryAfterGen.expiresAt.Equal(t1.Add(ttl)) || !entryAfterGen.createdAt.Equal(t0) || !entryAfterGen.lastGenerateAt.Equal(t1) {
+		t.Fatalf("after TouchWithGenerate(true) = %+v, want expiresAt=%v createdAt=%v lastGenerateAt=%v", entryAfterGen, t1.Add(ttl), t0, t1)
+	}
+
+	// Expired entry is refused.
+	now = t1.Add(ttl)
+	if cache.TouchWithGenerate(primaryKey, "auth-a", true) {
+		t.Fatal("TouchWithGenerate succeeded on expired entry")
+	}
+}
+
+func TestSessionCache_AliasRemovalAndDetachPreserveTimestamps(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	const ttl = time.Hour
+	cache := newSessionCacheWithOptions(ttl, defaultMaxSessionEntries, func() time.Time { return now })
+	defer cache.Stop()
+
+	const (
+		sidA    = "header:agy-relay:scope:inst-a"
+		keyA1   = "antigravity::" + sidA + "::gemini-4-neon"
+		keyA2   = "antigravity::pck:a2::gemini-4-neon"
+		keyA3   = "antigravity::pck:a3::gemini-4-neon"
+		sidAff1 = "session:cascade-aff-1"
+		keyAff1 = "antigravity::" + sidAff1 + "::gemini-4-neon"
+		sidAff2 = "session:cascade-aff-2"
+		keyAff2 = "antigravity::" + sidAff2 + "::gemini-4-neon"
+	)
+
+	t0 := now
+	cache.setSessionAliasesPreserveForeignOwnersIfEpochWithGenerate(
+		"auth-a", "antigravity", sidA, keyA1, false, false,
+		[]string{keyA1, keyA2, keyA3}, nil,
+		[]sessionAliasCandidate{
+			{sessionID: sidAff1, cacheKey: keyAff1, verifiedSameSession: false},
+			{sessionID: sidAff2, cacheKey: keyAff2, verifiedSameSession: false},
+		},
+		0, nil,
+	)
+
+	t1 := t0.Add(12 * time.Minute)
+	now = t1
+	if !cache.TouchWithGenerate(keyA1, "auth-a", true) {
+		t.Fatal("TouchWithGenerate failed")
+	}
+
+	assertTimestamps := func(step, key string) {
+		t.Helper()
+		res := cache.peekWithBindingProviderTimestamps(key)
+		if !res.ok || res.authID != "auth-a" || !res.createdAt.Equal(t0) || !res.lastGenerateAt.Equal(t1) {
+			t.Fatalf("%s: peek(%q) = %+v, want auth-a createdAt=%v lastGenerateAt=%v", step, key, res, t0, t1)
+		}
+	}
+
+	// 1. CompareAndDelete one alias preserves timestamps on surviving aliases.
+	now = t1.Add(5 * time.Minute)
+	if !cache.CompareAndDelete(keyA2, "auth-a") {
+		t.Fatal("CompareAndDelete failed")
+	}
+	assertTimestamps("CompareAndDelete", keyA1)
+
+	// 2. Invalidate one alias preserves timestamps on surviving aliases.
+	now = t1.Add(10 * time.Minute)
+	cache.Invalidate(keyA3)
+	assertTimestamps("Invalidate", keyA1)
+
+	// 3. detachForeignPrimaryKeyLocked (triggered when another canonical session claims keyAff1) preserves timestamps on sidA.
+	now = t1.Add(15 * time.Minute)
+	cache.setSessionAliasesPreserveForeignOwnersIfEpochWithGenerate(
+		"auth-b", "antigravity", sidAff1, keyAff1, false, true,
+		[]string{keyAff1}, nil, nil, 0, nil,
+	)
+	assertTimestamps("detachForeignPrimaryKeyLocked", keyA1)
+
+	// 4. InvalidateSessions detaching affinity-only alias sidAff2 preserves timestamps on sidA.
+	now = t1.Add(20 * time.Minute)
+	if removed := cache.InvalidateSessions([]string{sidAff2}); removed != 1 {
+		t.Fatalf("InvalidateSessions(sidAff2) = %d, want 1", removed)
+	}
+	assertTimestamps("InvalidateSessions(affinity-only)", keyA1)
+}
+
+func TestSessionCache_ChangingAuthIDResetsTimestamps(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC)
+	const ttl = time.Hour
+	cache := newSessionCacheWithOptions(ttl, defaultMaxSessionEntries, func() time.Time { return now })
+	defer cache.Stop()
+
+	const (
+		sid        = "header:agy-relay:scope:inst-switch"
+		primaryKey = "antigravity::" + sid + "::gemini-4-neon"
+	)
+
+	t0 := now
+	cache.setSessionAliasesPreserveForeignOwnersIfEpochWithGenerate(
+		"auth-a", "antigravity", sid, primaryKey, false, true,
+		[]string{primaryKey}, nil, nil, 0, nil,
+	)
+
+	// Switch auth-a -> auth-b with isGenerate=false: createdAt=t1, lastGenerateAt=zero.
+	t1 := t0.Add(20 * time.Minute)
+	now = t1
+	cache.setSessionAliasesPreserveForeignOwnersIfEpochWithGenerate(
+		"auth-b", "antigravity", sid, primaryKey, true, false,
+		[]string{primaryKey}, nil, nil, 0, nil,
+	)
+	res := cache.peekWithBindingProviderTimestamps(primaryKey)
+	if !res.ok || res.authID != "auth-b" || !res.createdAt.Equal(t1) || !res.lastGenerateAt.IsZero() {
+		t.Fatalf("after switch with isGenerate=false: %+v, want auth-b createdAt=%v lastGenerateAt=zero", res, t1)
+	}
+
+	// Switch auth-b -> auth-c with isGenerate=true: createdAt=t2, lastGenerateAt=t2.
+	t2 := t1.Add(10 * time.Minute)
+	now = t2
+	cache.setSessionAliasesPreserveForeignOwnersIfEpochWithGenerate(
+		"auth-c", "antigravity", sid, primaryKey, true, true,
+		[]string{primaryKey}, nil, nil, 0, nil,
+	)
+	res = cache.peekWithBindingProviderTimestamps(primaryKey)
+	if !res.ok || res.authID != "auth-c" || !res.createdAt.Equal(t2) || !res.lastGenerateAt.Equal(t2) {
+		t.Fatalf("after switch with isGenerate=true: %+v, want auth-c createdAt=%v lastGenerateAt=%v", res, t2, t2)
+	}
+}
+
+func TestSessionCache_LatestSessionBindingWithProviderTimestamps(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
+	const ttl = time.Hour
+	cache := newSessionCacheWithOptions(ttl, defaultMaxSessionEntries, func() time.Time { return now })
+	defer cache.Stop()
+
+	const (
+		sid         = "header:agy-relay:scope:inst-latest"
+		startupKey  = "antigravity::" + sid + "::"
+		generateKey = "antigravity::" + sid + "::gemini-4-neon"
+	)
+	providers := map[string]struct{}{"antigravity": {}}
+
+	// Startup control-plane bind at t0 (no generate).
+	t0 := now
+	cache.setSessionAliasesPreserveForeignOwnersIfEpochWithGenerate(
+		"auth-a", "antigravity", sid, startupKey, false, false,
+		[]string{startupKey}, nil, nil, 0, nil,
+	)
+	// Generate bind on model key at t1.
+	t1 := t0.Add(5 * time.Minute)
+	now = t1
+	cache.setSessionAliasesPreserveForeignOwnersIfEpochWithGenerate(
+		"auth-a", "antigravity", sid, generateKey, false, true,
+		[]string{generateKey}, nil, nil, 0, nil,
+	)
+	// Subsequent control-plane poll on startupKey at t2 advances sequence on startupKey without advancing lastGenerateAt.
+	t2 := t1.Add(20 * time.Minute)
+	now = t2
+	cache.setSessionAliasesPreserveForeignOwnersIfEpochWithGenerate(
+		"auth-a", "antigravity", sid, startupKey, false, false,
+		[]string{startupKey}, nil, nil, 0, nil,
+	)
+
+	res := cache.latestSessionBindingWithProviderTimestamps(sid, providers)
+	if !res.ok || res.authID != "auth-a" || res.provider != "antigravity" ||
+		!res.createdAt.Equal(t0) || !res.lastGenerateAt.Equal(t1) {
+		t.Fatalf("latestSessionBindingWithProviderTimestamps = %+v, want auth-a createdAt=%v lastGenerateAt=%v", res, t0, t1)
+	}
+}
+
+func TestSessionCache_StalePeersRewriteSyncsTimestamps(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 1, 15, 0, 0, 0, time.UTC)
+	const ttl = time.Hour
+	cache := newSessionCacheWithOptions(ttl, defaultMaxSessionEntries, func() time.Time { return now })
+	defer cache.Stop()
+
+	const (
+		sid         = "header:agy-relay:scope:inst-stale-peer"
+		generateKey = "antigravity::" + sid + "::gemini-4-neon"
+		startupKey  = "antigravity::" + sid + "::"
+	)
+	providers := map[string]struct{}{"antigravity": {}}
+
+	// Generate bind on model key at t0 with auth-a.
+	t0 := now
+	cache.setSessionAliasesPreserveForeignOwnersIfEpochWithGenerate(
+		"auth-a", "antigravity", sid, generateKey, false, true,
+		[]string{generateKey}, nil, nil, 0, nil,
+	)
+
+	// At t1, bind sibling startupKey to auth-b with isGenerate=false, triggering stalePeers rewrite of generateKey.
+	t1 := t0.Add(30 * time.Minute)
+	now = t1
+	cache.setSessionAliasesPreserveForeignOwnersIfEpochWithGenerate(
+		"auth-b", "antigravity", sid, startupKey, true, false,
+		[]string{startupKey}, nil, nil, 0, nil,
+	)
+
+	peerRes := cache.peekWithBindingProviderTimestamps(generateKey)
+	if !peerRes.ok || peerRes.authID != "auth-b" || !peerRes.crossAccount ||
+		!peerRes.createdAt.Equal(t1) || !peerRes.lastGenerateAt.IsZero() {
+		t.Fatalf("rewritten stalePeer peek(%q) = %+v, want auth-b crossAccount=true createdAt=%v lastGenerateAt=zero", generateKey, peerRes, t1)
+	}
+
+	latestRes := cache.latestSessionBindingWithProviderTimestamps(sid, providers)
+	if !latestRes.ok || latestRes.authID != "auth-b" || !latestRes.crossAccount ||
+		!latestRes.createdAt.Equal(t1) || !latestRes.lastGenerateAt.IsZero() {
+		t.Fatalf("latestSessionBindingWithProviderTimestamps = %+v, want auth-b crossAccount=true createdAt=%v lastGenerateAt=zero", latestRes, t1)
+	}
+}

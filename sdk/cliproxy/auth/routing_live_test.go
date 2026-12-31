@@ -234,3 +234,267 @@ func TestLiveRoutingSnapshot_AntigravitySeparateBucketsAndFreeTier(t *testing.T)
 		t.Fatalf("expected free-tier preference selecting %s for gemini-3-flash, got %+v", freeC.ID, flashSnap.ModelRoute)
 	}
 }
+
+func TestLiveRoutingSnapshot_CrossCohortOverflowMatchesPick(t *testing.T) {
+	now := time.Date(2026, 12, 30, 14, 0, 0, 0, time.UTC)
+
+	cw := NewClaudeWeeklyResetFirstSelector(&RoundRobinSelector{})
+	cw.nowFunc = func() time.Time { return now }
+	mgr := NewManager(nil, cw, nil)
+	mgr.runtimeConfig.Store(&config.Config{
+		Routing: config.RoutingConfig{
+			Strategy:               "round-robin",
+			ClaudeWeeklyResetFirst: true,
+		},
+	})
+
+	makeClaude := func(id, email string, weeklyReset, fiveReset time.Time, weeklyUsed, fiveUsed string, obsAt time.Time) *Auth {
+		return &Auth{
+			ID:       id,
+			FileName: id,
+			Provider: "claude",
+			Status:   StatusActive,
+			Metadata: map[string]any{"email": email},
+			Quota: QuotaState{
+				ObservedAt: obsAt,
+				Signals: map[string]string{
+					"anthropic-ratelimit-unified-7d-reset":       strconv.FormatInt(weeklyReset.Unix(), 10),
+					"anthropic-ratelimit-unified-7d-utilization": weeklyUsed,
+					"anthropic-ratelimit-unified-7d-status":      "allowed",
+					"anthropic-ratelimit-unified-5h-reset":       strconv.FormatInt(fiveReset.Unix(), 10),
+					"anthropic-ratelimit-unified-5h-utilization": fiveUsed,
+					"anthropic-ratelimit-unified-5h-status":      "allowed",
+				},
+			},
+		}
+	}
+
+	// C0: non-urgent weekly (48h left, 80% weekly rem, alpha=0.20 -> cyclesAvail=9.6 > 5.5)
+	// burning very hot on 5h (40% burned in 20m -> rho >> 0.98).
+	authC0 := makeClaude("claude-c0.json", "c0@example.com", now.Add(48*time.Hour), now.Add(4*time.Hour), "0.12", "0.20", now.Add(-20*time.Minute))
+	cw.ObserveAuthQuota(authC0, "claude-sonnet-4-6", now.Add(-20*time.Minute))
+	authC0.Quota.ObservedAt = now
+	authC0.Quota.Signals["anthropic-ratelimit-unified-7d-utilization"] = "0.20"
+	authC0.Quota.Signals["anthropic-ratelimit-unified-5h-utilization"] = "0.60"
+	cw.ObserveAuthQuota(authC0, "claude-sonnet-4-6", now)
+
+	// C1: cool account 24h later (72h weekly reset, 10% 5h used -> rho << 0.88).
+	authC1 := makeClaude("claude-c1.json", "c1@example.com", now.Add(72*time.Hour), now.Add(4*time.Hour), "0.10", "0.10", now)
+	// C2: later cohort (100h weekly reset).
+	authC2 := makeClaude("claude-c2.json", "c2@example.com", now.Add(100*time.Hour), now.Add(4*time.Hour), "0.05", "0.05", now)
+
+	ctx := context.Background()
+	reg := registry.GetGlobalRegistry()
+	for _, a := range []*Auth{authC0, authC1, authC2} {
+		if _, err := mgr.Register(ctx, a); err != nil {
+			t.Fatalf("register %s: %v", a.ID, err)
+		}
+		reg.RegisterClient(a.ID, "claude", []*registry.ModelInfo{{ID: "claude-sonnet-4-6"}})
+	}
+	defer func() {
+		for _, a := range []*Auth{authC0, authC1, authC2} {
+			reg.UnregisterClient(a.ID)
+		}
+	}()
+
+	snap := mgr.LiveRoutingSnapshot(ctx, "claude-sonnet-4-6", now)
+	if snap.ModelRoute == nil {
+		t.Fatal("expected non-nil model_route")
+	}
+	if snap.ModelRoute.NextAuthID != authC1.ID {
+		t.Fatalf("ModelRoute.NextAuthID = %q, want overflow target %q", snap.ModelRoute.NextAuthID, authC1.ID)
+	}
+
+	byID := make(map[string]LiveRoutingMember, len(snap.ModelRoute.Members))
+	for _, m := range snap.ModelRoute.Members {
+		byID[m.AuthID] = m
+	}
+	if byID[authC1.ID].State != "next" || byID[authC1.ID].Rank != 1 || byID[authC1.ID].Quota == nil || !byID[authC1.ID].Quota.InWeeklyCohort {
+		t.Fatalf("expected authC1 next in active overflow cohort, got %+v", byID[authC1.ID])
+	}
+	if byID[authC0.ID].State != "deferred_cohort" || byID[authC0.ID].Quota == nil || byID[authC0.ID].Quota.InWeeklyCohort {
+		t.Fatalf("expected saturated authC0 deferred_cohort, got %+v", byID[authC0.ID])
+	}
+	if byID[authC0.ID].Quota.PacingRho == nil || *byID[authC0.ID].Quota.PacingRho < crossCohortOverflowRho {
+		t.Fatalf("expected authC0 PacingRho >= %.2f, got %+v", crossCohortOverflowRho, byID[authC0.ID].Quota)
+	}
+	if byID[authC2.ID].State != "deferred_cohort" || byID[authC2.ID].Quota == nil || byID[authC2.ID].Quota.InWeeklyCohort {
+		t.Fatalf("expected late authC2 deferred_cohort, got %+v", byID[authC2.ID])
+	}
+
+	// Overview pool must also match overflow target.
+	var claudePool *LiveRoutingPool
+	for i := range snap.Pools {
+		if snap.Pools[i].ID == "claude" {
+			claudePool = &snap.Pools[i]
+			break
+		}
+	}
+	if claudePool == nil || claudePool.NextAuthID != authC1.ID {
+		t.Fatalf("overview pool NextAuthID = %v, want %q", claudePool, authC1.ID)
+	}
+
+	// Read-only invariant: zero pending/committed picks or deficit mutations.
+	for _, id := range []string{authC0.ID, authC1.ID, authC2.ID} {
+		if st, ok := cw.ensureTracker().states[quotaBucketKey{provider: "claude", authID: id, bucket: "default"}]; ok {
+			if len(st.pendingPicks) > 0 || len(st.committedPicks) > 0 || st.deficit != 0 {
+				t.Fatalf("unexpected tracker mutation on %s after snapshot: pending=%d committed=%d deficit=%v", id, len(st.pendingPicks), len(st.committedPicks), st.deficit)
+			}
+		}
+	}
+
+	// Parity with Pick().
+	picked, errPick := cw.Pick(ctx, "claude", "claude-sonnet-4-6", cliproxyexecutor.Options{}, []*Auth{authC0, authC1, authC2})
+	if errPick != nil || picked == nil || picked.ID != snap.ModelRoute.NextAuthID {
+		t.Fatalf("Pick() = (%v, %v), disagreed with LiveRoutingSnapshot NextAuthID=%q", picked, errPick, snap.ModelRoute.NextAuthID)
+	}
+}
+
+func TestLiveRoutingSnapshot_UnobservedFiveHourResetMatchesPick(t *testing.T) {
+	now := time.Date(2026, 12, 30, 14, 0, 0, 0, time.UTC)
+
+	cw := NewClaudeWeeklyResetFirstSelector(&RoundRobinSelector{})
+	cw.nowFunc = func() time.Time { return now }
+	mgr := NewManager(nil, cw, nil)
+	mgr.runtimeConfig.Store(&config.Config{
+		Routing: config.RoutingConfig{
+			Strategy:               "round-robin",
+			ClaudeWeeklyResetFirst: true,
+		},
+	})
+
+	makeClaude := func(id, email string, weeklyReset, fiveReset time.Time, weeklyUsed, fiveUsed string, obsAt time.Time) *Auth {
+		return &Auth{
+			ID:       id,
+			FileName: id,
+			Provider: "claude",
+			Status:   StatusActive,
+			Metadata: map[string]any{"email": email},
+			Quota: QuotaState{
+				ObservedAt: obsAt,
+				Signals: map[string]string{
+					"anthropic-ratelimit-unified-7d-reset":       strconv.FormatInt(weeklyReset.Unix(), 10),
+					"anthropic-ratelimit-unified-7d-utilization": weeklyUsed,
+					"anthropic-ratelimit-unified-7d-status":      "allowed",
+					"anthropic-ratelimit-unified-5h-reset":       strconv.FormatInt(fiveReset.Unix(), 10),
+					"anthropic-ratelimit-unified-5h-utilization": fiveUsed,
+					"anthropic-ratelimit-unified-5h-status":      "allowed",
+				},
+			},
+		}
+	}
+
+	// Build hot 5h state on authA in an older 5h window that resets at now-5m:
+	// steep stepSlopePerHr (0.84/hr), high lastStepUsed5h (0.80), and a non-zero
+	// shedBurnOffset (0.30). Place the old turns 59m ago so turnRateEWMA and
+	// active-session weight have decayed by now while the old-window step state
+	// and shedBurnOffset would still dominate if not gated by sameWindow.
+	oldFiveReset := now.Add(-5 * time.Minute)
+	t0 := now.Add(-60 * time.Minute)
+	t1 := now.Add(-10 * time.Minute)
+	authA := makeClaude("claude-reset-a.json", "a@example.com", now.Add(24*time.Hour), oldFiveReset, "0.20", "0.10", t0)
+	cw.ObserveAuthQuota(authA, "claude-sonnet-4-6", t0)
+	tracker := cw.ensureTracker()
+	for i := range 10 {
+		tracker.RecordTurn("claude", authA.ID, "default", "sess-old", t0.Add(time.Duration(i+1)*time.Second))
+	}
+	authA.Quota.ObservedAt = t1
+	authA.Quota.Signals["anthropic-ratelimit-unified-5h-utilization"] = "0.80"
+	cw.ObserveAuthQuota(authA, "claude-sonnet-4-6", t1)
+
+	keyA := quotaBucketKey{provider: "claude", authID: authA.ID, bucket: "default"}
+	tracker.mu.Lock()
+	stA := tracker.states[keyA]
+	if stA == nil || !stA.hasStepSlope || !stA.hasLastStep {
+		tracker.mu.Unlock()
+		t.Fatalf("expected populated old-window stepSlope and lastStep on authA, got %+v", stA)
+	}
+	stA.shedBurnOffset = 0.30
+	stA.shedBurnOffsetAt = now.Add(-6 * time.Minute)
+	tracker.mu.Unlock()
+
+	// Advance authA's Quota.Signals directly to a brand-new 5h window (20m elapsed, 5% used)
+	// WITHOUT calling ObserveAuthQuota first.
+	newFiveReset := now.Add(4*time.Hour + 40*time.Minute)
+	authA.Quota.ObservedAt = now
+	authA.Quota.Signals["anthropic-ratelimit-unified-5h-reset"] = strconv.FormatInt(newFiveReset.Unix(), 10)
+	authA.Quota.Signals["anthropic-ratelimit-unified-5h-utilization"] = "0.05"
+
+	// authB resets slightly later in the same weekly cohort with calm 5h usage.
+	authB := makeClaude("claude-reset-b.json", "b@example.com", now.Add(26*time.Hour), now.Add(4*time.Hour), "0.20", "0.15", now)
+	cw.ObserveAuthQuota(authB, "claude-sonnet-4-6", now)
+
+	ctx := context.Background()
+	reg := registry.GetGlobalRegistry()
+	for _, a := range []*Auth{authA, authB} {
+		if _, err := mgr.Register(ctx, a); err != nil {
+			t.Fatalf("register %s: %v", a.ID, err)
+		}
+		reg.RegisterClient(a.ID, "claude", []*registry.ModelInfo{{ID: "claude-sonnet-4-6"}})
+	}
+	defer func() {
+		for _, a := range []*Auth{authA, authB} {
+			reg.UnregisterClient(a.ID)
+		}
+	}()
+
+	// 1. Read-only LiveRoutingSnapshot immediately after the unobserved 5h reset.
+	snap := mgr.LiveRoutingSnapshot(ctx, "claude-sonnet-4-6", now)
+	if snap.ModelRoute == nil {
+		t.Fatal("expected non-nil model_route")
+	}
+	if snap.ModelRoute.NextAuthID != authA.ID {
+		t.Fatalf("ModelRoute.NextAuthID = %q, want %q after unobserved 5h reset", snap.ModelRoute.NextAuthID, authA.ID)
+	}
+
+	byID := make(map[string]LiveRoutingMember, len(snap.ModelRoute.Members))
+	for _, m := range snap.ModelRoute.Members {
+		byID[m.AuthID] = m
+	}
+	qA := byID[authA.ID].Quota
+	if qA == nil || qA.ObservedBurnRatePerHour == nil || qA.EffectiveFiveHourRem == nil {
+		t.Fatalf("expected quota telemetry on authA, got %+v", qA)
+	}
+	wantCumRate := 0.05 / (20.0 / 60.0) // 0.15/hr from fresh 5h window only
+	if got := *qA.ObservedBurnRatePerHour; got < wantCumRate-0.01 || got > wantCumRate+0.01 {
+		t.Fatalf("ObservedBurnRatePerHour = %.4f, want ~%.4f (inherited stale stepSlopePerHr)", got, wantCumRate)
+	}
+	if got := *qA.EffectiveFiveHourRem; got < 0.94 || got > 0.96 {
+		t.Fatalf("EffectiveFiveHourRem = %.4f, want ~0.95 (inherited stale lastStepUsed5h)", got)
+	}
+
+	// Verify read-only snapshot did not mutate windowResetAt, and that EstimateStickyBurnForSession
+	// ignores stale shedBurnOffset (ProjectedBurnRatePerHour must reflect fresh obsBurn=0.15/hr,
+	// not be reduced by the expired window's 0.30 shedBurnOffset).
+	tracker.mu.Lock()
+	stillOldWindow := stA.windowResetAt.Equal(oldFiveReset)
+	tracker.mu.Unlock()
+	if !stillOldWindow {
+		t.Fatal("LiveRoutingSnapshot mutated tracker windowResetAt")
+	}
+	freshSnapA, _, okSnap := budgetWindowSnapshotForAuth(authA, "claude-sonnet-4-6", now)
+	if !okSnap {
+		t.Fatal("expected valid fresh snapshot for authA")
+	}
+	cal := stickyPoolCalibration{burnPerSession: stickyDefaultBurnPerSession, burnPerTurn: 0.02}
+	estBeforeObserve := tracker.EstimateStickyBurnForSession(authA.ID, freshSnapA, cal, "", now)
+	if estBeforeObserve.ProjectedBurnRatePerHour < wantCumRate-0.01 {
+		t.Fatalf("ProjectedBurnRatePerHour = %.4f, want >= %.4f: stale shedBurnOffset leaked across 5h reset",
+			estBeforeObserve.ProjectedBurnRatePerHour, wantCumRate)
+	}
+
+	// 2. Verify Pick() agrees with LiveRoutingSnapshot.
+	picked, errPick := cw.Pick(ctx, "claude", "claude-sonnet-4-6", cliproxyexecutor.Options{}, []*Auth{authA, authB})
+	if errPick != nil || picked == nil || picked.ID != snap.ModelRoute.NextAuthID {
+		t.Fatalf("Pick() = (%v, %v), disagreed with LiveRoutingSnapshot NextAuthID=%q", picked, errPick, snap.ModelRoute.NextAuthID)
+	}
+
+	// 3. Verify post-Observe read of observed rate & effective 5h rem matches pre-Observe.
+	estAfterObserve := tracker.EstimateStickyBurnForSession(authA.ID, freshSnapA, cal, "", now)
+	if got := estAfterObserve.ObservedBurnRatePerHour; got < estBeforeObserve.ObservedBurnRatePerHour-1e-9 || got > estBeforeObserve.ObservedBurnRatePerHour+1e-9 {
+		t.Fatalf("ObservedBurnRatePerHour changed after Observe: before=%.6f after=%.6f", estBeforeObserve.ObservedBurnRatePerHour, got)
+	}
+	if got := estAfterObserve.EffectiveFiveHourRem; got < estBeforeObserve.EffectiveFiveHourRem-1e-9 || got > estBeforeObserve.EffectiveFiveHourRem+1e-9 {
+		t.Fatalf("EffectiveFiveHourRem changed after Observe: before=%.6f after=%.6f", estBeforeObserve.EffectiveFiveHourRem, got)
+	}
+}

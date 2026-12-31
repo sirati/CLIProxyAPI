@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -906,5 +907,302 @@ func TestAntigravityRelaySameAccountForkPassthroughAndCrossAccountIsolates(t *te
 	}
 	if strings.Contains(ojson.Get(callD1.Body, "request.systemInstruction.parts.0.text").String(), convA) {
 		t.Fatalf("cross-account fork D leaked Account A's convA into systemInstruction: %s", callD1.Body)
+	}
+}
+
+func TestAntigravityRelayGemini1hIdleDropAndPreemptive5hShedE2E(t *testing.T) {
+	cache.ClearAntigravityCredentialSignatures()
+	antigravityrelay.ResetQuotaForTest()
+	antigravityrelay.ResetIsolationForTest()
+	t.Cleanup(func() {
+		cache.ClearAntigravityCredentialSignatures()
+		antigravityrelay.ResetQuotaForTest()
+		antigravityrelay.ResetIsolationForTest()
+	})
+
+	var clockMu sync.Mutex
+	curNow := time.Now().UTC().Truncate(time.Second)
+	clockFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	setClock := func(ts time.Time) {
+		clockMu.Lock()
+		curNow = ts
+		clockMu.Unlock()
+	}
+	t.Cleanup(antigravityrelay.SetQuotaClockForTest(clockFn))
+	t.Cleanup(antigravityrelay.SetIsolationNowForTest(clockFn))
+	t.Cleanup(auth.SetPassthroughNowForTest(clockFn))
+
+	const (
+		projA    = "personal-project-alpha-e2e"
+		projB    = "personal-project-beta-e2e"
+		cascIdle = "a1111111-1111-4111-8111-111111111111"
+		trajIdle = "a1111111-1111-4111-8111-111111111112"
+		cascShed = "b2222222-2222-4222-8222-222222222221"
+		trajShed = "b2222222-2222-4222-8222-222222222222"
+		cascTOS  = "c3333333-3333-4333-8333-333333333331"
+		trajTOS  = "c3333333-3333-4333-8333-333333333332"
+		sigA     = "sig-e2e-gemini-idle-A-opaque-payload-000000000000000000000000001"
+		sigB     = "sig-e2e-gemini-idle-B-opaque-payload-000000000000000000000000002"
+		gemModel = "gemini-4-neon"
+	)
+
+	var mu sync.Mutex
+	banOnC := false
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		mu.Lock()
+		bc := banOnC
+		mu.Unlock()
+		switch {
+		case strings.HasSuffix(call.Path, ":loadCodeAssist"):
+			proj := projA
+			if call.Token == "token-b" {
+				proj = projB
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"cloudaicompanionProject":"`+proj+`","paidTier":{"id":"g1-pro-tier"}}`)
+		case strings.HasSuffix(call.Path, ":fetchConfig"), strings.HasSuffix(call.Path, ":fetchAvailableModels"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		case strings.HasSuffix(call.Path, ":streamGenerateContent"), strings.HasSuffix(call.Path, ":generateContent"):
+			if call.Token == "token-c" && bc {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, relayTOSViolationBody)
+				return
+			}
+			sig := sigA
+			if call.Token == "token-b" {
+				sig = sigB
+			}
+			if strings.HasSuffix(call.Path, ":streamGenerateContent") {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"a.go\"}},\"thoughtSignature\":\""+sig+"\"}]},\"finishReason\":\"STOP\"}]}}\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"thoughtSignature":"`+sig+`"}]},"finishReason":"STOP"}]}}`)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{}`)
+		}
+	})
+
+	credA := relayCredential("ag-a", "a@example.com", "token-a")
+	credB := relayCredential("ag-b", "b@example.com", "token-b")
+	credC := relayCredential("ag-c", "c@example.com", "token-c")
+	farExpiry := clockFn().Add(24 * time.Hour).Format(time.RFC3339)
+	credA.Metadata["expired"] = farExpiry
+	credA.Metadata["project_id"] = projA
+	credB.Metadata["expired"] = farExpiry
+	credB.Metadata["project_id"] = projB
+	credC.Metadata["expired"] = farExpiry
+	credC.Metadata["project_id"] = "personal-project-gamma-e2e"
+
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{credentials: []*auth.Auth{credA, credB, credC}})
+	cw := auth.NewClaudeWeeklyResetFirstSelector(&auth.RoundRobinSelector{})
+	affinity := auth.NewSessionAffinitySelectorWithConfig(auth.SessionAffinityConfig{
+		Fallback: cw,
+		TTL:      4 * time.Hour,
+	})
+	t.Cleanup(affinity.Stop)
+	t.Cleanup(affinity.SetClockForTest(clockFn))
+	rt.manager.SetSelector(affinity)
+
+	seedQuota := func(authID, project string, now time.Time, weeklyReset time.Time, weeklyRem float64, fiveHourReset time.Time, fiveHourRem float64) {
+		antigravityrelay.CaptureQuota(authID, antigravityrelay.MethodLoadCodeAssist, []byte(`{"cloudaicompanionProject":"`+project+`","paidTier":{"id":"g1-pro-tier"}}`))
+		wReset := weeklyReset.UTC().Format(time.RFC3339)
+		hReset := fiveHourReset.UTC().Format(time.RFC3339)
+		antigravityrelay.CaptureQuota(authID, antigravityrelay.MethodFetchAvailableModels, []byte(fmt.Sprintf(`{"models":{"%s":{"quotaInfo":{"remainingFraction":%.4f,"resetTime":"%s"}}}}`, gemModel, weeklyRem, wReset)))
+		antigravityrelay.CaptureQuota(authID, antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(fmt.Sprintf(`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":%.4f,"resetTime":"%s"},{"bucketId":"gemini-5h","remainingFraction":%.4f,"resetTime":"%s"}]}]}`, weeklyRem, wReset, fiveHourRem, hReset)))
+		cw.ObserveAntigravitySummary(authID, now)
+	}
+
+	makeGenBody := func(project, cid, traj, sig string) string {
+		sid := helps.HashAntigravitySessionID([]byte(cid))
+		contents := `[{"role":"user","parts":[{"text":"hello"}]}]`
+		if sig != "" {
+			contents = `[{"role":"user","parts":[{"text":"hello"}]},{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"thoughtSignature":"` + sig + `"}]},{"role":"user","parts":[{"functionResponse":{"name":"read_file","response":{"ok":true}}}]}]`
+		}
+		return `{"project":"` + project + `","model":"` + gemModel + `","userAgent":"antigravity","request":{"systemInstruction":{"parts":[{"text":"keep-system-intact"}]},"generationConfig":{"temperature":0.25},"contents":` + contents + `,"sessionId":"` + sid + `","labels":{"cascade_id":"` + cid + `","root_cascade_id":"` + cid + `","trajectory_id":"` + traj + `","request_id":"` + traj + `-1"}}}`
+	}
+
+	t0 := clockFn()
+	// At t0: ag-a resets soonest (18h), ag-b resets later (48h), ag-c resets latest (72h).
+	seedQuota("ag-a", projA, t0, t0.Add(18*time.Hour), 0.80, t0.Add(4*time.Hour), 0.90)
+	seedQuota("ag-b", projB, t0, t0.Add(48*time.Hour), 0.90, t0.Add(4*time.Hour), 0.95)
+	seedQuota("ag-c", "personal-project-gamma-e2e", t0, t0.Add(72*time.Hour), 0.90, t0.Add(4*time.Hour), 0.95)
+
+	// --- Part (a): Gemini 1h-idle-drop with T3 /account/<oldAuth>, control-plane polls, and TOS suspension lock ---
+	resp, body := rt.agy(t, relayRequest{
+		path: "/agy/idle-inst/account/a@example.com/model/" + gemModel + "/v1internal:streamGenerateContent?alt=sse",
+		body: makeGenBody(projA, cascIdle, trajIdle, ""),
+	})
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-CLIProxy-Auth-ID") != "ag-a" {
+		t.Fatalf("part(a) turn 1 = status=%d auth=%q body=%s, want 200 ag-a", resp.StatusCode, resp.Header.Get("X-CLIProxy-Auth-ID"), body)
+	}
+
+	// Trigger TOS_VIOLATION on ag-c for a separate Gemini session at t0.
+	mu.Lock()
+	banOnC = true
+	mu.Unlock()
+	rt.cfg.Antigravity.Relay.Credential = "ag-c"
+	respTOS, _ := rt.agy(t, relayRequest{
+		path: "/agy/tos-inst/v1internal:generateContent",
+		body: makeGenBody("personal-project-gamma-e2e", cascTOS, trajTOS, ""),
+	})
+	rt.cfg.Antigravity.Relay.Credential = ""
+	if respTOS.StatusCode != http.StatusForbidden {
+		t.Fatalf("TOS initial trigger status = %d, want 403", respTOS.StatusCode)
+	}
+
+	// Advance 65m with intermediate control-plane polls every 10m; flip weekly urgency so ag-b resets soonest (12h).
+	for step := 1; step <= 6; step++ {
+		ts := t0.Add(time.Duration(step) * 10 * time.Minute)
+		setClock(ts)
+		seedQuota("ag-a", projA, ts, ts.Add(48*time.Hour), 0.80, ts.Add(4*time.Hour), 0.90)
+		seedQuota("ag-b", projB, ts, ts.Add(12*time.Hour), 0.80, ts.Add(4*time.Hour), 0.95)
+		cpResp, cpBody := rt.agy(t, relayRequest{
+			path: "/agy/idle-inst/account/a@example.com/model/" + gemModel + "/v1alpha:fetchConfig",
+			body: `{}`,
+		})
+		if cpResp.StatusCode != http.StatusOK || cpResp.Header.Get("X-CLIProxy-Auth-ID") != "ag-a" {
+			t.Fatalf("control-plane poll %d = status=%d auth=%q body=%s, want 200 ag-a", step, cpResp.StatusCode, cpResp.Header.Get("X-CLIProxy-Auth-ID"), cpBody)
+		}
+	}
+
+	tIdleDrop := t0.Add(65 * time.Minute)
+	setClock(tIdleDrop)
+	seedQuota("ag-a", projA, tIdleDrop, tIdleDrop.Add(48*time.Hour), 0.80, tIdleDrop.Add(4*time.Hour), 0.90)
+	seedQuota("ag-b", projB, tIdleDrop, tIdleDrop.Add(12*time.Hour), 0.80, tIdleDrop.Add(4*time.Hour), 0.95)
+
+	// Send next Gemini generate carrying T3 /account/a@example.com URL, Account A's project, raw cascade_id, and sigA.
+	respDrop, bodyDrop := rt.agy(t, relayRequest{
+		path: "/agy/idle-inst/account/a@example.com/model/" + gemModel + "/v1internal:streamGenerateContent?alt=sse",
+		body: makeGenBody(projA, cascIdle, trajIdle, sigA),
+	})
+	if respDrop.StatusCode != http.StatusOK {
+		t.Fatalf("part(a) 1h-idle-drop status = %d %s", respDrop.StatusCode, bodyDrop)
+	}
+	if gotAuth := respDrop.Header.Get("X-CLIProxy-Auth-ID"); gotAuth != "ag-b" {
+		t.Fatalf("part(a) 1h-idle-drop X-CLIProxy-Auth-ID = %q, want ag-b", gotAuth)
+	}
+	calls := upstream.snapshot()
+	dropCall := calls[len(calls)-1]
+	if dropCall.Token != "token-b" {
+		t.Fatalf("part(a) upstream token = %q, want token-b", dropCall.Token)
+	}
+	if gotProj := ojson.Get(dropCall.Body, "project").String(); gotProj != projB {
+		t.Fatalf("part(a) project = %q, want rewritten %q", gotProj, projB)
+	}
+	if gotCasc := ojson.Get(dropCall.Body, "request.labels.cascade_id").String(); gotCasc == "" || gotCasc == cascIdle {
+		t.Fatalf("part(a) cascade_id was not remapped: %q", gotCasc)
+	}
+	if gotSID := ojson.Get(dropCall.Body, "request.sessionId").String(); gotSID == "" || gotSID == helps.HashAntigravitySessionID([]byte(cascIdle)) {
+		t.Fatalf("part(a) sessionId was not recomputed: %q", gotSID)
+	}
+	if strings.Contains(dropCall.Body, sigA) {
+		t.Fatalf("part(a) leaked Account A's sigA into Account B: %s", dropCall.Body)
+	}
+	if ojson.Get(dropCall.Body, "request.systemInstruction.parts.0.text").String() != "keep-system-intact" ||
+		ojson.Get(dropCall.Body, "request.generationConfig.temperature").Float() != 0.25 {
+		t.Fatalf("part(a) corrupted payload fields: %s", dropCall.Body)
+	}
+
+	// Verify /agy/idle-inst/status reports ag-b without making upstream calls.
+	respStatus, bodyStatus := rt.agy(t, relayRequest{
+		method:    http.MethodGet,
+		path:      "/agy/idle-inst/status",
+		userAgent: "t3-code/1.0",
+	})
+	if respStatus.StatusCode != http.StatusOK || respStatus.Header.Get("X-CLIProxy-Auth-ID") != "ag-b" || ojson.Get(bodyStatus, "auth_id").String() != "ag-b" {
+		t.Fatalf("part(a) /status = status=%d header=%q body=%s, want ag-b", respStatus.StatusCode, respStatus.Header.Get("X-CLIProxy-Auth-ID"), bodyStatus)
+	}
+
+	// Verify TOS_VIOLATION suspendedBindings remains enforced past 1h idle (zero upstream calls on both same inst and respawned inst).
+	beforeTOSCalls := len(upstream.snapshot())
+	respTOSAfter1, _ := rt.agy(t, relayRequest{
+		path: "/agy/tos-inst/v1internal:generateContent",
+		body: makeGenBody("personal-project-gamma-e2e", cascTOS, trajTOS, ""),
+	})
+	respTOSAfter2, _ := rt.agy(t, relayRequest{
+		path: "/agy/tos-inst-respawn/account/c@example.com/v1internal:generateContent",
+		body: makeGenBody("personal-project-gamma-e2e", cascTOS, trajTOS, ""),
+	})
+	if respTOSAfter1.StatusCode != http.StatusForbidden || respTOSAfter2.StatusCode != http.StatusForbidden {
+		t.Fatalf("TOS suspension after >1h idle statuses = (%d, %d), want (403, 403)", respTOSAfter1.StatusCode, respTOSAfter2.StatusCode)
+	}
+	if len(upstream.snapshot()) != beforeTOSCalls {
+		t.Fatalf("TOS suspended session leaked %d upstream calls after >1h idle", len(upstream.snapshot())-beforeTOSCalls)
+	}
+
+	// --- Part (b): Preemptive 5h shed moves an active Gemini session cleanly ---
+	// Bind shed-inst to ag-a at tShedStart using /account/a@example.com while ag-a is healthy.
+	tShedStart := tIdleDrop.Add(10 * time.Minute)
+	setClock(tShedStart)
+	seedQuota("ag-a", projA, tShedStart, tShedStart.Add(48*time.Hour), 0.85, tShedStart.Add(3*time.Hour), 0.80)
+	seedQuota("ag-b", projB, tShedStart, tShedStart.Add(48*time.Hour), 0.90, tShedStart.Add(4*time.Hour), 0.95)
+
+	respShed1, bodyShed1 := rt.agy(t, relayRequest{
+		path: "/agy/shed-inst/account/a@example.com/model/" + gemModel + "/v1internal:streamGenerateContent?alt=sse",
+		body: makeGenBody(projA, cascShed, trajShed, ""),
+	})
+	if respShed1.StatusCode != http.StatusOK || respShed1.Header.Get("X-CLIProxy-Auth-ID") != "ag-a" {
+		t.Fatalf("part(b) turn 1 = status=%d auth=%q body=%s, want 200 ag-a", respShed1.StatusCode, respShed1.Header.Get("X-CLIProxy-Auth-ID"), bodyShed1)
+	}
+
+	// Advance 20m (Tier 1 cold idle=20m, well under 1h so 1h-idle-drop does NOT fire),
+	// driving ag-a into heavy 5h burn (0.80 -> 0.35 in 15m) while ag-b stays cool (0.95).
+	tBurnStart := tShedStart.Add(5 * time.Minute)
+	setClock(tBurnStart)
+	seedQuota("ag-a", projA, tBurnStart, tBurnStart.Add(48*time.Hour), 0.85, tBurnStart.Add(3*time.Hour), 0.80)
+	seedQuota("ag-b", projB, tBurnStart, tBurnStart.Add(48*time.Hour), 0.90, tBurnStart.Add(4*time.Hour), 0.95)
+	for i := range 50 {
+		cw.ObserveTurn(credA, gemModel, fmt.Sprintf("shed-bg-%d", i%10), tBurnStart.Add(time.Duration(i)*15*time.Second))
+	}
+	tShedNow := tShedStart.Add(20 * time.Minute)
+	setClock(tShedNow)
+	seedQuota("ag-a", projA, tShedNow, tShedNow.Add(48*time.Hour), 0.76, tShedNow.Add(165*time.Minute), 0.35)
+	seedQuota("ag-b", projB, tShedNow, tShedNow.Add(48*time.Hour), 0.90, tShedNow.Add(225*time.Minute), 0.95)
+
+	respShed2, bodyShed2 := rt.agy(t, relayRequest{
+		path: "/agy/shed-inst/account/a@example.com/model/" + gemModel + "/v1internal:streamGenerateContent?alt=sse",
+		body: makeGenBody(projA, cascShed, trajShed, sigA),
+	})
+	if respShed2.StatusCode != http.StatusOK {
+		t.Fatalf("part(b) preemptive shed status = %d %s", respShed2.StatusCode, bodyShed2)
+	}
+	if gotAuth := respShed2.Header.Get("X-CLIProxy-Auth-ID"); gotAuth != "ag-b" {
+		t.Fatalf("part(b) preemptive shed X-CLIProxy-Auth-ID = %q, want ag-b", gotAuth)
+	}
+	calls = upstream.snapshot()
+	shedCall := calls[len(calls)-1]
+	if shedCall.Token != "token-b" {
+		t.Fatalf("part(b) upstream token = %q, want token-b", shedCall.Token)
+	}
+	if gotProj := ojson.Get(shedCall.Body, "project").String(); gotProj != projB {
+		t.Fatalf("part(b) project = %q, want %q", gotProj, projB)
+	}
+	if gotCasc := ojson.Get(shedCall.Body, "request.labels.cascade_id").String(); gotCasc == "" || gotCasc == cascShed {
+		t.Fatalf("part(b) cascade_id was not remapped: %q", gotCasc)
+	}
+	if strings.Contains(shedCall.Body, sigA) {
+		t.Fatalf("part(b) leaked Account A's sigA into Account B: %s", shedCall.Body)
+	}
+	if ojson.Get(shedCall.Body, "request.systemInstruction.parts.0.text").String() != "keep-system-intact" ||
+		ojson.Get(shedCall.Body, "request.generationConfig.temperature").Float() != 0.25 {
+		t.Fatalf("part(b) corrupted payload fields: %s", shedCall.Body)
+	}
+
+	respShedStatus, bodyShedStatus := rt.agy(t, relayRequest{
+		method:    http.MethodGet,
+		path:      "/agy/shed-inst/status",
+		userAgent: "t3-code/1.0",
+	})
+	if respShedStatus.StatusCode != http.StatusOK || respShedStatus.Header.Get("X-CLIProxy-Auth-ID") != "ag-b" || ojson.Get(bodyShedStatus, "auth_id").String() != "ag-b" {
+		t.Fatalf("part(b) /status = status=%d header=%q body=%s, want ag-b", respShedStatus.StatusCode, respShedStatus.Header.Get("X-CLIProxy-Auth-ID"), bodyShedStatus)
 	}
 }
