@@ -16,7 +16,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/json"
 	"encoding/pem"
 	"flag"
 	"fmt"
@@ -31,6 +30,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/test/handoff/fakeupstream"
 	"github.com/router-for-me/CLIProxyAPI/v8/test/handoff/workload"
 )

@@ -9,7 +9,6 @@ package handoff
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +16,8 @@ import (
 	"os"
 	"sync"
 	"syscall"
+
+	"github.com/MoeForge/moego/json"
 )
 
 // ProtocolVersion is the only framing version so far. Item payloads are

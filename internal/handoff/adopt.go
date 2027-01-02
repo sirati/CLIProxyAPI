@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -14,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/MoeForge/moego/base64"
 	"github.com/gorilla/websocket"
 )
 
