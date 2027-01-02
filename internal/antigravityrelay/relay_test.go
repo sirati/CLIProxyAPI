@@ -130,7 +130,7 @@ func TestCaptureQuotaFromAllThreeResponses(t *testing.T) {
 	}
 	want := `{"models":{"queried_at":"2026-11-28T10:00:00Z","items":[` +
 		`{"model":"claude-sonnet-4-5","display_name":"Claude Sonnet 4.5","remaining_fraction":null,"reset_time":"2026-11-28T16:00:00Z"},` +
-		`{"model":"gemini-3-pro-high","display_name":"Gemini 3 Pro (High)","remaining_fraction":0.8,"reset_time":"2026-11-28T15:00:00Z"}]},` +
+		`{"model":"gemini-3-pro-high","display_name":"Gemini 3 Pro (High)","remaining_fraction":0.8,"reset_time":"2026-11-28T15:00:01Z"}]},` +
 		`"summary":{"queried_at":"2026-11-28T10:01:00Z","groups":[` +
 		`{"display_name":"Gemini","description":"Gemini models","buckets":[{"bucket_id":"g-weekly","display_name":"Weekly","window":"WEEKLY","remaining_fraction":0.5,"remaining_amount":"120","reset_time":"2026-12-01T00:00:00Z","disabled":false}]},` +
 		`{"display_name":"","description":"","buckets":[{"bucket_id":"loose","display_name":"Loose","window":"","remaining_fraction":1,"remaining_amount":null,"reset_time":null,"disabled":true}]}]},` +

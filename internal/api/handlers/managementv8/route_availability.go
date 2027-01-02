@@ -58,7 +58,7 @@ func (h *Handler) GetRouteAvailability(c *gin.Context) {
 		return true
 	}
 
-	if !send(status.State, status) || status.Available {
+	if !send(status.State, status) || (status.Available && status.BudgetConfirmed) {
 		return
 	}
 
@@ -70,6 +70,8 @@ func (h *Handler) GetRouteAvailability(c *gin.Context) {
 	heartbeat := 0
 	lastReason := status.Reason
 	lastBucket := status.Bucket
+	lastBudgetConfirmed := status.BudgetConfirmed
+	lastConfirmedCreds := status.ConfirmedAvailableCredentials
 	var lastRetryAt time.Time
 	if status.RetryAt != nil {
 		lastRetryAt = status.RetryAt.UTC()
@@ -77,7 +79,7 @@ func (h *Handler) GetRouteAvailability(c *gin.Context) {
 
 	recheck := func(now time.Time, fromTick bool) (done bool) {
 		nextStatus := h.authManager.EvaluateRouteAvailability(c.Request.Context(), query, now)
-		if nextStatus.Available {
+		if nextStatus.Available && nextStatus.BudgetConfirmed {
 			send("available", nextStatus)
 			return true
 		}
@@ -85,11 +87,17 @@ func (h *Handler) GetRouteAvailability(c *gin.Context) {
 		if nextStatus.RetryAt != nil {
 			nextRetryAt = nextStatus.RetryAt.UTC()
 		}
-		changed := !nextRetryAt.Equal(lastRetryAt) || nextStatus.Reason != lastReason || nextStatus.Bucket != lastBucket
+		changed := !nextRetryAt.Equal(lastRetryAt) ||
+			nextStatus.Reason != lastReason ||
+			nextStatus.Bucket != lastBucket ||
+			nextStatus.BudgetConfirmed != lastBudgetConfirmed ||
+			nextStatus.ConfirmedAvailableCredentials != lastConfirmedCreds
 		if changed {
 			lastRetryAt = nextRetryAt
 			lastReason = nextStatus.Reason
 			lastBucket = nextStatus.Bucket
+			lastBudgetConfirmed = nextStatus.BudgetConfirmed
+			lastConfirmedCreds = nextStatus.ConfirmedAvailableCredentials
 			heartbeat = 0
 			return !send("waiting", nextStatus)
 		}

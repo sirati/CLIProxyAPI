@@ -46,7 +46,7 @@ func (h *Handler) GetRecovery(c *gin.Context) {
 		c.Writer.Flush()
 		return true
 	}
-	if !send(status.State, status) || status.State == "available" {
+	if !send(status.State, status) || (status.State == "available" && status.BudgetConfirmed) {
 		return
 	}
 	changes, unwatch := h.authManager.WatchAvailabilityChanges()
@@ -54,6 +54,8 @@ func (h *Handler) GetRecovery(c *gin.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	heartbeat := 0
+	lastReason := status.Reason
+	lastBudgetConfirmed := status.BudgetConfirmed
 	var lastRetryAt time.Time
 	if status.RetryAt != nil {
 		lastRetryAt = status.RetryAt.UTC()
@@ -64,7 +66,7 @@ func (h *Handler) GetRecovery(c *gin.Context) {
 			send("expired", gin.H{"id": c.Param("id")})
 			return true
 		}
-		if status.State == "available" {
+		if status.State == "available" && status.BudgetConfirmed {
 			send("available", status)
 			return true
 		}
@@ -72,8 +74,10 @@ func (h *Handler) GetRecovery(c *gin.Context) {
 		if status.RetryAt != nil {
 			nextRetryAt = status.RetryAt.UTC()
 		}
-		if !nextRetryAt.Equal(lastRetryAt) {
+		if !nextRetryAt.Equal(lastRetryAt) || status.Reason != lastReason || status.BudgetConfirmed != lastBudgetConfirmed {
 			lastRetryAt = nextRetryAt
+			lastReason = status.Reason
+			lastBudgetConfirmed = status.BudgetConfirmed
 			heartbeat = 0
 			return !send("waiting", status)
 		}

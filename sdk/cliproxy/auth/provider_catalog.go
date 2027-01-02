@@ -217,14 +217,19 @@ func (m *Manager) ProviderModelCatalog(ctx context.Context, provider string, now
 					supported = k && s
 				}
 			} else if isAntigravity {
-				// Before a credential's first fetchAvailableModels completes, do
-				// not exclude it from availability counts unless it is known free
-				// and another paid tier owns this model.
-				supported = !cred.isFree
+				// Fail closed: do not assume an unprobed Antigravity credential
+				// supports paid or any other models before fetchAvailableModels.
+				supported = false
 			} else {
 				supported = m.authSupportsRouteModel(reg, cred.auth, modelID)
 			}
 			if !supported {
+				continue
+			}
+			if normProvider == "codex" && cred.auth.AuthKind() != AuthKindAPIKey && codexAuthPlanType(cred.auth) == "" {
+				continue
+			}
+			if isAuthModelUnsupportedByPlan(cred.auth, modelID, now) {
 				continue
 			}
 			summary.SupportingCredentials++
@@ -235,14 +240,14 @@ func (m *Manager) ProviderModelCatalog(ctx context.Context, provider string, now
 				summary.FreeTierSupported = true
 			}
 
-			blocked, _, next := m.evaluateCredentialAvailabilityForModel(ctx, cfg, cred.auth, normProvider, modelID, now)
-			if !blocked {
+			eval := m.evaluateStrictModelBudgetForCredential(ctx, cfg, reg, cred.auth, normProvider, modelID, isAntigravity, now)
+			if eval.status == credBudgetConfirmed {
 				summary.AvailableCredentials++
 				continue
 			}
-			if !next.IsZero() && next.After(now) {
-				if earliestRetry.IsZero() || next.Before(earliestRetry) {
-					earliestRetry = next
+			if eval.status == credBudgetBlocked && !eval.retryAt.IsZero() && eval.retryAt.After(now) {
+				if earliestRetry.IsZero() || eval.retryAt.Before(earliestRetry) {
+					earliestRetry = eval.retryAt
 				}
 			}
 		}

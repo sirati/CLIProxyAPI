@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
@@ -16,6 +17,12 @@ import (
 func TestRecoveryTracksModelAndCredentialAvailability(t *testing.T) {
 	const model = "recovery-test-model"
 	a, _ := guardedPair("claude", map[string]any{MetadataUseOnce: true, metadataUseOnceRetired: "stopped"})
+	a.Quota.Signals = map[string]string{
+		"Anthropic-Ratelimit-Unified-5h-Status":      "allowed",
+		"Anthropic-Ratelimit-Unified-5h-Utilization": "0.10",
+		"Anthropic-Ratelimit-Unified-7d-Status":      "allowed",
+		"Anthropic-Ratelimit-Unified-7d-Utilization": "0.20",
+	}
 	m, _, _ := newUsageGuardManager(t, "claude", model, a)
 	original := &Error{Code: "auth_unavailable", HTTPStatus: 503, Message: `{"error":{"message":"unavailable","type":"rate_limit_error"}}`}
 	tracked := m.TrackRecovery(original, []string{"claude"}, model)
@@ -56,7 +63,7 @@ func TestRecoveryTracksModelAndCredentialAvailability(t *testing.T) {
 		t.Fatalf("cooldown status: %+v", status)
 	}
 	status, _ = m.Recovery(id, retry.Add(time.Second))
-	if status.State != "available" {
+	if status.State != "available" || !status.BudgetConfirmed {
 		t.Fatalf("expired cooldown: %+v", status)
 	}
 	if _, ok := m.Recovery(id, now.Add(recoveryTicketTTL+time.Minute)); ok {
@@ -72,6 +79,12 @@ func TestRecoveryTracksModelAndCredentialAvailability(t *testing.T) {
 
 func TestRecoverySkipsAvailableAndTerminalErrors(t *testing.T) {
 	a, _ := guardedPair("claude", nil)
+	a.Quota.Signals = map[string]string{
+		"Anthropic-Ratelimit-Unified-5h-Status":      "allowed",
+		"Anthropic-Ratelimit-Unified-5h-Utilization": "0.10",
+		"Anthropic-Ratelimit-Unified-7d-Status":      "allowed",
+		"Anthropic-Ratelimit-Unified-7d-Utilization": "0.20",
+	}
 	m, _, _ := newUsageGuardManager(t, "claude", "recovery-ready-model", a)
 	err := &Error{HTTPStatus: 429, Message: "quota"}
 	if got := m.TrackRecovery(err, []string{"claude"}, "recovery-ready-model"); got != err {
@@ -135,6 +148,8 @@ func TestRecoveryTicketCapacityAndCleanup(t *testing.T) {
 }
 
 func TestTrackPassthroughRecoveryWithoutModelRegistry(t *testing.T) {
+	antigravityrelay.ResetQuotaForTest()
+	t.Cleanup(antigravityrelay.ResetQuotaForTest)
 	const model = "gemini-3-pro-high"
 	m := NewManager(nil, nil, nil)
 	now := time.Now()
@@ -159,6 +174,10 @@ func TestTrackPassthroughRecoveryWithoutModelRegistry(t *testing.T) {
 	if _, err := m.Register(context.Background(), auth); err != nil {
 		t.Fatal(err)
 	}
+	antigravityrelay.CaptureQuota(auth.ID, antigravityrelay.MethodFetchAvailableModels, []byte(`{"models":{
+		"gemini-3-pro-high":{"displayName":"Gemini 3 Pro High","quotaInfo":{"remainingFraction":0.8}},
+		"other-unregistered-model":{"displayName":"Other","quotaInfo":{"remainingFraction":0.8}}
+	}}`))
 	original := NewModelCooldownError(model, "antigravity", 30*time.Minute)
 	tracked := m.TrackPassthroughRecovery(original, []string{"antigravity"}, model)
 	marker := RecoveryMarker(tracked)
@@ -167,14 +186,14 @@ func TestTrackPassthroughRecoveryWithoutModelRegistry(t *testing.T) {
 	}
 	id := strings.TrimSuffix(strings.TrimPrefix(marker, " [cliproxy-recovery:"), "]")
 	status, ok := m.Recovery(id, now)
-	if !ok || status.State != "waiting" || status.RetryAt == nil || !status.RetryAt.Equal(retry) {
+	if !ok || status.State != "waiting" || status.BudgetConfirmed || status.RetryAt == nil || !status.RetryAt.Equal(retry) {
 		t.Fatalf("cooldown status = %+v (ok=%v), want waiting until %v", status, ok, retry)
 	}
 	status, ok = m.Recovery(id, retry.Add(time.Second))
-	if !ok || status.State != "available" {
-		t.Fatalf("post-cooldown status = %+v (ok=%v), want available", status, ok)
+	if !ok || status.State != "available" || !status.BudgetConfirmed {
+		t.Fatalf("post-cooldown status = %+v (ok=%v), want available+confirmed", status, ok)
 	}
-	// Once another credential is available (even without ModelRegistry entries),
+	// Once a credential has confirmed budget for another model (even without ModelRegistry entries),
 	// passthrough recovery skips issuing a ticket.
 	if got := m.TrackPassthroughRecovery(&Error{HTTPStatus: 429, Message: "quota"}, []string{"antigravity"}, "other-unregistered-model"); got != nil && RecoveryMarker(got) != "" {
 		t.Fatalf("available passthrough route should not receive ticket, got %v", got)
@@ -192,6 +211,8 @@ func (e stubDelayedRecoveryError) RecoveryNotBefore() time.Time { return e.notBe
 func (e stubDelayedRecoveryError) RecoverySourceAuthID() string { return e.fromAuthID }
 
 func TestTrackPassthroughRecoveryHonorsNotBeforeAndSourceRecovery(t *testing.T) {
+	antigravityrelay.ResetQuotaForTest()
+	t.Cleanup(antigravityrelay.ResetQuotaForTest)
 	const model = "gemini-4-neon-xhigh"
 	m := NewManager(nil, nil, nil)
 	now := time.Now().Truncate(time.Second)
@@ -226,6 +247,9 @@ func TestTrackPassthroughRecoveryHonorsNotBeforeAndSourceRecovery(t *testing.T) 
 	if _, err := m.Register(context.Background(), alternate); err != nil {
 		t.Fatal(err)
 	}
+	modelsJSON := []byte(`{"models":{"gemini-4-neon-xhigh":{"displayName":"Neon","quotaInfo":{"remainingFraction":0.8}}}}`)
+	antigravityrelay.CaptureQuota(bound.ID, antigravityrelay.MethodFetchAvailableModels, modelsJSON)
+	antigravityrelay.CaptureQuota(alternate.ID, antigravityrelay.MethodFetchAvailableModels, modelsJSON)
 
 	tracked := m.TrackPassthroughRecovery(stubDelayedRecoveryError{
 		notBefore:  switchAt,
@@ -280,7 +304,63 @@ func TestTrackPassthroughRecoveryHonorsNotBeforeAndSourceRecovery(t *testing.T) 
 		t.Fatal(err)
 	}
 	status, ok = m.Recovery(id, now.Add(2*time.Minute))
-	if !ok || status.State != "available" {
-		t.Fatalf("source-recovered status = %+v (ok=%v), want available", status, ok)
+	if !ok || status.State != "available" || !status.BudgetConfirmed {
+		t.Fatalf("source-recovered status = %+v (ok=%v), want available+confirmed", status, ok)
+	}
+}
+
+func TestRecovery_FailClosedUnverifiedAndFreeTierCredentials(t *testing.T) {
+	antigravityrelay.ResetQuotaForTest()
+	t.Cleanup(antigravityrelay.ResetQuotaForTest)
+
+	const model = "gemini-4-neon-xhigh"
+	m := NewManager(nil, nil, nil)
+	now := time.Now().UTC().Truncate(time.Second)
+	resetAt := now.Add(3 * time.Hour)
+
+	paid := &Auth{ID: "ag-paid-rec", Provider: "antigravity", Status: StatusActive}
+	if _, err := m.Register(context.Background(), paid); err != nil {
+		t.Fatal(err)
+	}
+	antigravityrelay.CaptureQuota(paid.ID, antigravityrelay.MethodFetchAvailableModels, []byte(`{"models":{
+		"gemini-4-neon-xhigh":{"displayName":"Neon","quotaInfo":{"remainingFraction":0,"resetTime":"`+resetAt.Format(time.RFC3339)+`"}}
+	}}`))
+
+	tracked := m.TrackPassthroughRecovery(NewModelCooldownError(model, "antigravity", 3*time.Hour), []string{"antigravity"}, model)
+	id := RecoveryTicketID(tracked)
+	if id == "" {
+		t.Fatal("expected recovery ticket when paid credential is exhausted")
+	}
+
+	// Registering an unprobed credential must NOT wake the waiting recovery ticket.
+	unprobed := &Auth{ID: "ag-unprobed-rec", Provider: "antigravity", Status: StatusActive}
+	if _, err := m.Register(context.Background(), unprobed); err != nil {
+		t.Fatal(err)
+	}
+	status, ok := m.Recovery(id, now)
+	if !ok || status.State != "waiting" || status.BudgetConfirmed || status.Reason != "quota_exhausted" || status.RetryAt == nil || !status.RetryAt.Equal(resetAt) {
+		t.Fatalf("unprobed credential woke recovery: %+v (ok=%v)", status, ok)
+	}
+
+	// Probing it as free-tier (without neon) still must NOT wake the ticket.
+	antigravityrelay.CaptureQuota(unprobed.ID, antigravityrelay.MethodFetchAvailableModels, []byte(`{"models":{
+		"gemini-helium":{"displayName":"Helium","quotaInfo":{"remainingFraction":1.0}}
+	}}`))
+	status, ok = m.Recovery(id, now)
+	if !ok || status.State != "waiting" || status.BudgetConfirmed || status.Reason != "quota_exhausted" {
+		t.Fatalf("free-tier credential woke recovery: %+v (ok=%v)", status, ok)
+	}
+
+	// Probing a second paid credential with positive remainingFraction wakes it with budget_confirmed=true.
+	paid2 := &Auth{ID: "ag-paid2-rec", Provider: "antigravity", Status: StatusActive}
+	if _, err := m.Register(context.Background(), paid2); err != nil {
+		t.Fatal(err)
+	}
+	antigravityrelay.CaptureQuota(paid2.ID, antigravityrelay.MethodFetchAvailableModels, []byte(`{"models":{
+		"gemini-4-neon-xhigh":{"displayName":"Neon","quotaInfo":{"remainingFraction":0.75}}
+	}}`))
+	status, ok = m.Recovery(id, now)
+	if !ok || status.State != "available" || !status.BudgetConfirmed || status.Reason != "ready" {
+		t.Fatalf("confirmed paid credential failed to wake recovery: %+v (ok=%v)", status, ok)
 	}
 }
