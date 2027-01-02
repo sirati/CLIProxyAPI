@@ -688,6 +688,61 @@ func hasAnyActiveModelQuotaCooldown(auth *Auth, now time.Time) bool {
 	return activeModelQuotaCooldownCount(auth, now) > 0
 }
 
+func passthroughStartupModelHint(opts cliproxyexecutor.Options) string {
+	if opts.Passthrough == nil || opts.Metadata == nil {
+		return ""
+	}
+	raw, ok := opts.Metadata[cliproxyexecutor.AntigravityStartupModelHintMetadataKey].(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(raw)
+}
+
+func isAuthBlockedForPassthroughStartupModelHint(ctx context.Context, auth *Auth, hintModel string, now time.Time) bool {
+	if auth == nil || hintModel == "" {
+		return false
+	}
+	for _, candidateModel := range antigravityrelay.EffortSiblingModels(hintModel) {
+		if blocked, _, _ := isAuthBlockedForModelForRequest(ctx, auth, candidateModel, now); blocked {
+			return true
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(auth.Provider), antigravityRelayProvider) {
+		if _, exhausted, _ := antigravityrelay.WeeklyBucketReset(auth.ID, hintModel, now); exhausted {
+			return true
+		}
+	}
+	return false
+}
+
+// selectPassthroughControlPlaneAuths narrows unbound control-plane passthrough
+// candidates (model == "", such as userinfo and loadCodeAssist). When the relay
+// URL carries a startup target model (/agy/<instance>/model/<model>/...), it
+// keeps credentials that can currently serve that model (even if another quota
+// bucket on that account is exhausted), falling back to the generic fewest-
+// exhausted-buckets preference only when no credential can serve the target.
+func selectPassthroughControlPlaneAuths(ctx context.Context, candidates []*Auth, opts cliproxyexecutor.Options, now time.Time) []*Auth {
+	if len(candidates) <= 1 {
+		return candidates
+	}
+	if hintModel := passthroughStartupModelHint(opts); hintModel != "" {
+		ready := make([]*Auth, 0, len(candidates))
+		for _, auth := range candidates {
+			if auth == nil {
+				continue
+			}
+			if !isAuthBlockedForPassthroughStartupModelHint(ctx, auth, hintModel, now) {
+				ready = append(ready, auth)
+			}
+		}
+		if len(ready) > 0 {
+			return ready
+		}
+	}
+	return preferUnexhaustedPassthroughControlPlaneAuths(candidates, now)
+}
+
 // preferUnexhaustedPassthroughControlPlaneAuths filters unbound control-plane
 // passthrough candidates (model == "", such as userinfo and loadCodeAssist) by
 // quota health:

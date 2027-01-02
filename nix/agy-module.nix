@@ -81,6 +81,8 @@ let
       unset AGY_PLACEHOLDER_SRC AGY_PLACEHOLDER_DST
       relay=${lib.escapeShellArg cfg.relayUrl}
       token_file="${cfg.tokenFile}"
+      target_model="''${AGY_RELAY_TARGET_MODEL-}"
+      unset AGY_RELAY_TARGET_MODEL
 
       # The data folder this agy will use: --gemini-dir (or GEMINI_HOME,
       # default ~/.gemini) joined with --app-data-dir (default antigravity-cli).
@@ -91,10 +93,12 @@ let
         case "$prev" in
           --gemini-dir | -gemini-dir | --gemini_dir | -gemini_dir) gemini_dir=$arg ;;
           --app-data-dir | -app-data-dir | --app_data_dir | -app_data_dir) app_dir=$arg ;;
+          --model | -model | -m) [ -n "$target_model" ] || target_model=$arg ;;
         esac
         case "$arg" in
           --gemini-dir=* | -gemini-dir=* | --gemini_dir=* | -gemini_dir=*) gemini_dir=''${arg#*=} ;;
           --app-data-dir=* | -app-data-dir=* | --app_data_dir=* | -app_data_dir=*) app_dir=''${arg#*=} ;;
+          --model=* | -model=* | -m=*) [ -n "$target_model" ] || target_model=''${arg#*=} ;;
         esac
         prev=$arg
       done
@@ -120,6 +124,9 @@ let
       if [ "$api_key_mode" = 0 ]; then
         instance=$(cat /proc/sys/kernel/random/uuid)
         relay_instance="$relay/agy/$instance"
+        if [ -n "$target_model" ] && [ "''${#target_model}" -le 128 ] && [[ $target_model =~ ^[A-Za-z0-9._-]+$ ]]; then
+          relay_instance="$relay_instance/model/$target_model"
+        fi
         export CLOUD_CODE_URL="$relay_instance"
         export AICODE_ENDPOINT_URL="$relay_instance"
         export BAICODE_ENDPOINT_URL="$relay_instance"
