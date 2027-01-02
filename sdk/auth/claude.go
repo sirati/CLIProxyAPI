@@ -235,6 +235,9 @@ func buildClaudeLoginRecord(authSvc *claude.ClaudeAuth, authBundle *claude.Claud
 	if len(tokenStorage.DeviceIDs) > 0 {
 		metadata[claude.ClaudeDeviceIDsMetadataKey] = append([]string(nil), tokenStorage.DeviceIDs...)
 	}
+	if authBundle != nil && strings.TrimSpace(authBundle.TokenData.RefreshExpire) != "" {
+		metadata["refresh_expires_at"] = strings.TrimSpace(authBundle.TokenData.RefreshExpire)
+	}
 
 	return &coreauth.Auth{
 		ID:       fileName,

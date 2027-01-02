@@ -36,12 +36,13 @@ import (
 
 // TokenResponse represents OAuth token response from Google
 type TokenResponse struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	ExpiresIn    int64  `json:"expires_in"`
-	TokenType    string `json:"token_type"`
-	Scope        string `json:"scope"`
-	OAuthClient  string `json:"oauth_client,omitempty"`
+	AccessToken           string `json:"access_token"`
+	RefreshToken          string `json:"refresh_token"`
+	ExpiresIn             int64  `json:"expires_in"`
+	RefreshTokenExpiresIn int64  `json:"refresh_token_expires_in,omitempty"`
+	TokenType             string `json:"token_type"`
+	Scope                 string `json:"scope"`
+	OAuthClient           string `json:"oauth_client,omitempty"`
 }
 
 // userInfo uses Google's OAuth2 v2 userinfo fields, not the OIDC sub/email_verified fields.
@@ -1252,6 +1253,9 @@ func (o *AntigravityAuth) ExchangeUnifiedCodeForTokensWithPKCE(ctx context.Conte
 		}
 		if refreshed.ExpiresIn > 0 {
 			token.ExpiresIn = refreshed.ExpiresIn
+		}
+		if refreshed.RefreshTokenExpiresIn > 0 {
+			token.RefreshTokenExpiresIn = refreshed.RefreshTokenExpiresIn
 		}
 		if strings.TrimSpace(refreshed.TokenType) != "" {
 			token.TokenType = refreshed.TokenType

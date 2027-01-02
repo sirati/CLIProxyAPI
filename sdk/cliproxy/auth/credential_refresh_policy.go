@@ -197,7 +197,7 @@ type CredentialRefreshCheck struct {
 // CredentialCheck resolves the next refresh from the credential, config and
 // runtime override. An empty Next removes the credential from the refresh loop.
 func (p RefreshPolicy) CredentialCheck(a *Auth, now time.Time, interval time.Duration, background bool, caps RefreshCapabilities) CredentialRefreshCheck {
-	if a == nil || (background && !p.Background(a.Provider) && !caps.RetryBlocked) ||
+	if a == nil ||
 		(p.SkipAntigravityTOS && hasAntigravityTOSViolation(a)) ||
 		(p.SkipSuspended && strings.EqualFold(strings.TrimSpace(a.Provider), "antigravity") && hasTerminalAccountSuspension(a)) ||
 		hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) || hasClaudeAccountOnHoldDisabled(a) ||
@@ -208,6 +208,12 @@ func (p RefreshPolicy) CredentialCheck(a *Auth, now time.Time, interval time.Dur
 	missingGrant := caps.claudeRefreshUnavailable(a) && !a.hasRenewalHint(claudeRenewalHintKey) ||
 		caps.codexRefreshUnavailable(a, now) && !a.hasRenewalHint(codexRenewalHintKey)
 	if missingGrant && (caps.PluginRenewal == nil || !caps.PluginRenewal.CanRefreshAuth(a)) {
+		return CredentialRefreshCheck{}
+	}
+	if background && !p.Background(a.Provider) && !caps.RetryBlocked {
+		if keepalive, ok := p.lazyRefreshKeepaliveDueAt(a); ok {
+			return CredentialRefreshCheck{Next: laterTime(now, laterTime(keepalive, a.NextRefreshAfter))}
+		}
 		return CredentialRefreshCheck{}
 	}
 	if !caps.RuntimeEvaluator && caps.QuotaRevalidation {
@@ -262,6 +268,12 @@ func (p RefreshPolicy) CredentialCheck(a *Auth, now time.Time, interval time.Dur
 		}
 	}
 	next, _ := NextTokenRefresh(now, last, expiry, preferred, lead)
+	if keepalive, ok := refreshTokenKeepaliveDueAtForAuth(a, lead); ok {
+		due := laterTime(keepalive, now)
+		if next.IsZero() || due.Before(next) {
+			next = due
+		}
+	}
 	return CredentialRefreshCheck{Next: next}
 }
 

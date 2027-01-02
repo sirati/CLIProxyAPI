@@ -922,6 +922,9 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 		if email != "" {
 			metadata["email"] = email
 		}
+		if tokenResp.RefreshTokenExpiresIn > 0 {
+			metadata["refresh_expires_at"] = now.Add(time.Duration(tokenResp.RefreshTokenExpiresIn) * time.Second).UTC().Format(time.RFC3339)
+		}
 		if projectID != "" {
 			metadata["project_id"] = projectID
 		}
