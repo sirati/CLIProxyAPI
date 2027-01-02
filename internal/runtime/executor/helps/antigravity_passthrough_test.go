@@ -8,6 +8,7 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1018,4 +1019,393 @@ func TestObserveRelaySSEStream_OversizedSingleLineSkippedCleanly(t *testing.T) {
 	if !gotObs.DecodeOK || !gotObs.Complete || !gotObs.HasUsage || gotObs.Usage.OutputTokens != 34 {
 		t.Fatalf("expected valid line after >4 MiB line to be observed, got %+v", gotObs)
 	}
+}
+
+func TestObserveRelaySSEStream_MultilineOversizedMiddleLineResetsAssembler(t *testing.T) {
+	oversizedMid := bytes.Repeat([]byte("M"), relayStreamMaxEventBytes+1024)
+	validUsageLine := []byte(`data: {"response":{"usageMetadata":{"promptTokenCount":15,"candidatesTokenCount":25,"totalTokenCount":40}}}` + "\n\n")
+	validErrorLine := []byte(`data: {"error":{"code":400,"status":"INVALID_ARGUMENT","message":"after oversized multiline"}}` + "\n\n")
+
+	buildMultilineDataStream := func(withTrailingBlank bool) []byte {
+		var buf bytes.Buffer
+		buf.WriteString("data: {\n")
+		buf.WriteString(`data:   "partial": "prefix",` + "\n")
+		buf.WriteString(`data:   "huge": "`)
+		buf.Write(oversizedMid)
+		buf.WriteString("\"\n")
+		buf.WriteString("data: }\n")
+		if withTrailingBlank {
+			buf.WriteByte('\n')
+		}
+		buf.Write(validUsageLine)
+		buf.Write(validErrorLine)
+		return buf.Bytes()
+	}
+
+	buildMultilineRawStream := func() []byte {
+		var buf bytes.Buffer
+		buf.WriteString("{\n")
+		buf.WriteString(`  "partial": "prefix",` + "\n")
+		buf.WriteString(`  "huge": "`)
+		buf.Write(oversizedMid)
+		buf.WriteString("\"\n")
+		buf.WriteString("}\n\n")
+		buf.WriteString(`{"response":{"usageMetadata":{"promptTokenCount":15,"candidatesTokenCount":25,"totalTokenCount":40}}}` + "\n\n")
+		buf.WriteString(`{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"after oversized multiline"}}` + "\n\n")
+		return buf.Bytes()
+	}
+
+	cases := []struct {
+		name      string
+		payload   []byte
+		chunkSize int
+	}{
+		{name: "data multiline buffered path without trailing blank", payload: buildMultilineDataStream(false), chunkSize: 32 << 10},
+		{name: "data multiline buffered path with trailing blank", payload: buildMultilineDataStream(true), chunkSize: 32 << 10},
+		{name: "data multiline fast path without trailing blank", payload: buildMultilineDataStream(false), chunkSize: len(oversizedMid) + (64 << 10)},
+		{name: "raw multiline buffered path", payload: buildMultilineRawStream(), chunkSize: 32 << 10},
+		{name: "raw multiline fast path", payload: buildMultilineRawStream(), chunkSize: len(oversizedMid) + (64 << 10)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotObs RelaySSEObservation
+			var called bool
+			wrapped := ObserveRelaySSEStream(io.NopCloser(bytes.NewReader(tc.payload)), RelaySSEObserverOptions{}, func(obs RelaySSEObservation) {
+				called = true
+				gotObs = obs
+			})
+
+			buf := make([]byte, tc.chunkSize)
+			var total int64
+			for {
+				n, errRead := wrapped.Read(buf)
+				total += int64(n)
+				if errRead == io.EOF {
+					break
+				}
+				if errRead != nil {
+					t.Fatalf("Read error = %v", errRead)
+				}
+			}
+			if total != int64(len(tc.payload)) {
+				t.Fatalf("read total = %d, want %d", total, len(tc.payload))
+			}
+			if !called || !gotObs.DecodeOK || !gotObs.Complete {
+				t.Fatalf("unexpected observation state: called=%v obs=%+v", called, gotObs)
+			}
+			if !gotObs.HasUsage || gotObs.Usage.InputTokens != 15 || gotObs.Usage.OutputTokens != 25 || gotObs.Usage.TotalTokens != 40 {
+				t.Fatalf("usage after oversized multiline = (has=%v, %+v), want 15/25/40", gotObs.HasUsage, gotObs.Usage)
+			}
+			if gotObs.ErrorFrame == nil || !strings.Contains(string(gotObs.ErrorFrame), "after oversized multiline") {
+				t.Fatalf("ErrorFrame after oversized multiline = %q, want INVALID_ARGUMENT frame", string(gotObs.ErrorFrame))
+			}
+		})
+	}
+}
+
+type gatedStepReadCloser struct {
+	mu      sync.Mutex
+	steps   []gatedReadStep
+	stepIdx int
+	closed  bool
+}
+
+type gatedReadStep struct {
+	entered chan struct{}
+	release chan struct{}
+	data    []byte
+	err     error
+}
+
+func (r *gatedStepReadCloser) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	if r.stepIdx >= len(r.steps) {
+		r.mu.Unlock()
+		return 0, io.EOF
+	}
+	step := r.steps[r.stepIdx]
+	r.stepIdx++
+	r.mu.Unlock()
+
+	if step.entered != nil {
+		close(step.entered)
+	}
+	if step.release != nil {
+		<-step.release
+	}
+	n := copy(p, step.data)
+	return n, step.err
+}
+
+func (r *gatedStepReadCloser) Close() error {
+	r.mu.Lock()
+	r.closed = true
+	r.mu.Unlock()
+	return nil
+}
+
+func TestObserveRelaySSEStream_ConcurrentReadAndClose(t *testing.T) {
+	sampleEvents := strings.Repeat("data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello world\"}]}}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15}}}\n\n", 16)
+	var gzBuf bytes.Buffer
+	gzw := gzip.NewWriter(&gzBuf)
+	_, _ = gzw.Write([]byte(sampleEvents))
+	_ = gzw.Close()
+	gzippedSample := gzBuf.Bytes()
+
+	t.Run("uncompressed concurrent Read and Close", func(t *testing.T) {
+		for iter := range 40 {
+			pr, pw := io.Pipe()
+			var doneCalls atomic.Int32
+			wrapped := ObserveRelaySSEStream(pr, RelaySSEObserverOptions{}, func(RelaySSEObservation) {
+				doneCalls.Add(1)
+			})
+
+			readStarted := make(chan struct{})
+			var readOnce sync.Once
+			var wg sync.WaitGroup
+			wg.Add(3)
+
+			// Producer feeds small chunks until EOF or pipe close.
+			go func() {
+				defer wg.Done()
+				defer func() { _ = pw.Close() }()
+				raw := []byte(sampleEvents)
+				for off := 0; off < len(raw); off += 37 {
+					end := min(off+37, len(raw))
+					if _, errW := pw.Write(raw[off:end]); errW != nil {
+						return
+					}
+				}
+			}()
+
+			// Reader reads continuously until EOF or error.
+			go func() {
+				defer wg.Done()
+				buf := make([]byte, 29)
+				for {
+					n, errRead := wrapped.Read(buf)
+					if n > 0 {
+						readOnce.Do(func() { close(readStarted) })
+					}
+					if errRead != nil {
+						readOnce.Do(func() { close(readStarted) })
+						return
+					}
+				}
+			}()
+
+			// Closer closes concurrently right after reading begins.
+			go func() {
+				defer wg.Done()
+				<-readStarted
+				_ = wrapped.Close()
+			}()
+
+			doneAll := make(chan struct{})
+			go func() {
+				wg.Wait()
+				close(doneAll)
+			}()
+			select {
+			case <-doneAll:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("iter %d: deadlock during concurrent uncompressed Read and Close", iter)
+			}
+			if got := doneCalls.Load(); got != 1 {
+				t.Fatalf("iter %d: doneCalls = %d, want 1", iter, got)
+			}
+		}
+	})
+
+	t.Run("compressed gzip concurrent Read and Close", func(t *testing.T) {
+		for iter := range 40 {
+			pr, pw := io.Pipe()
+			var doneCalls atomic.Int32
+			wrapped := ObserveRelaySSEStream(pr, RelaySSEObserverOptions{
+				ContentEncoding: "gzip",
+			}, func(RelaySSEObservation) {
+				doneCalls.Add(1)
+			})
+			obsBody, ok := wrapped.(*relayObservedSSEBody)
+			if !ok {
+				t.Fatalf("unexpected wrapper type %T", wrapped)
+			}
+
+			readStarted := make(chan struct{})
+			var readOnce sync.Once
+			var wg sync.WaitGroup
+			wg.Add(3)
+
+			go func() {
+				defer wg.Done()
+				defer func() { _ = pw.Close() }()
+				for off := 0; off < len(gzippedSample); off += 23 {
+					end := min(off+23, len(gzippedSample))
+					if _, errW := pw.Write(gzippedSample[off:end]); errW != nil {
+						return
+					}
+				}
+			}()
+
+			go func() {
+				defer wg.Done()
+				buf := make([]byte, 19)
+				for {
+					n, errRead := wrapped.Read(buf)
+					if n > 0 {
+						readOnce.Do(func() { close(readStarted) })
+					}
+					if errRead != nil {
+						readOnce.Do(func() { close(readStarted) })
+						return
+					}
+				}
+			}()
+
+			go func() {
+				defer wg.Done()
+				<-readStarted
+				_ = wrapped.Close()
+			}()
+
+			doneAll := make(chan struct{})
+			go func() {
+				wg.Wait()
+				close(doneAll)
+			}()
+			select {
+			case <-doneAll:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("iter %d: deadlock during concurrent compressed Read and Close", iter)
+			}
+			if got := doneCalls.Load(); got != 1 {
+				t.Fatalf("iter %d: doneCalls = %d, want 1", iter, got)
+			}
+			obsBody.mu.Lock()
+			doneCh := obsBody.doneCh
+			obsBody.mu.Unlock()
+			if doneCh != nil {
+				select {
+				case <-doneCh:
+				default:
+					t.Fatalf("iter %d: decoder goroutine still running after Close", iter)
+				}
+			}
+		}
+	})
+
+	t.Run("compressed post-Close Read does not spawn decoder goroutine", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		src := &gatedStepReadCloser{
+			steps: []gatedReadStep{
+				{entered: entered, release: release, data: gzippedSample, err: nil},
+			},
+		}
+		var doneCalls atomic.Int32
+		wrapped := ObserveRelaySSEStream(src, RelaySSEObserverOptions{
+			ContentEncoding: "gzip",
+		}, func(RelaySSEObservation) {
+			doneCalls.Add(1)
+		})
+		obsBody := wrapped.(*relayObservedSSEBody)
+
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			buf := make([]byte, len(gzippedSample))
+			_, _ = wrapped.Read(buf)
+		}()
+
+		// Wait until Read is blocked inside underlying body.Read, then Close first.
+		<-entered
+		if errClose := wrapped.Close(); errClose != nil {
+			t.Fatalf("Close error = %v", errClose)
+		}
+		if got := doneCalls.Load(); got != 1 {
+			t.Fatalf("doneCalls after Close = %d, want 1", got)
+		}
+
+		// Now let body.Read return bytes AFTER Close has completed.
+		close(release)
+		select {
+		case <-readDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Read did not return after release")
+		}
+
+		obsBody.mu.Lock()
+		closed := obsBody.closed
+		pw := obsBody.pw
+		doneCh := obsBody.doneCh
+		rawBytes := obsBody.rawBytes
+		obsBody.mu.Unlock()
+		if !closed || pw != nil || doneCh != nil || rawBytes != 0 {
+			t.Fatalf("post-Close Read leaked decoder state: closed=%v pw=%v doneCh=%v rawBytes=%d", closed, pw != nil, doneCh != nil, rawBytes)
+		}
+		if got := doneCalls.Load(); got != 1 {
+			t.Fatalf("doneCalls after post-Close Read = %d, want 1", got)
+		}
+	})
+
+	t.Run("compressed Close after first chunk shuts down decoder cleanly before second Read returns", func(t *testing.T) {
+		split := len(gzippedSample) / 2
+		entered2 := make(chan struct{})
+		release2 := make(chan struct{})
+		src := &gatedStepReadCloser{
+			steps: []gatedReadStep{
+				{data: gzippedSample[:split], err: nil},
+				{entered: entered2, release: release2, data: gzippedSample[split:], err: io.EOF},
+			},
+		}
+		var doneCalls atomic.Int32
+		wrapped := ObserveRelaySSEStream(src, RelaySSEObserverOptions{
+			ContentEncoding: "gzip",
+		}, func(RelaySSEObservation) {
+			doneCalls.Add(1)
+		})
+		obsBody := wrapped.(*relayObservedSSEBody)
+
+		// First Read starts the decoder goroutine.
+		buf1 := make([]byte, split)
+		if n, errRead := wrapped.Read(buf1); errRead != nil || n != split {
+			t.Fatalf("first Read = (%d, %v), want (%d, nil)", n, errRead, split)
+		}
+
+		// Second Read blocks inside underlying body.Read while Close runs.
+		read2Done := make(chan struct{})
+		go func() {
+			defer close(read2Done)
+			buf2 := make([]byte, len(gzippedSample)-split)
+			_, _ = wrapped.Read(buf2)
+		}()
+		<-entered2
+
+		if errClose := wrapped.Close(); errClose != nil {
+			t.Fatalf("Close error = %v", errClose)
+		}
+
+		obsBody.mu.Lock()
+		doneCh := obsBody.doneCh
+		obsBody.mu.Unlock()
+		if doneCh == nil {
+			t.Fatal("expected decoder goroutine to have started on chunk 1")
+		}
+		select {
+		case <-doneCh:
+		default:
+			t.Fatal("decoder goroutine did not exit before Close returned")
+		}
+
+		close(release2)
+		select {
+		case <-read2Done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("second Read did not return after release")
+		}
+		if got := doneCalls.Load(); got != 1 {
+			t.Fatalf("doneCalls = %d, want 1", got)
+		}
+	})
 }

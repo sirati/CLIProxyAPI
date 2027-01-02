@@ -252,3 +252,140 @@ func TestSessionAffinityPassthroughIgnoresRelayedBodyInOnResultAndPeek(t *testin
 		t.Fatalf("passthrough OnResult evicted body-keyed binding: cache.Get() = (%q, %v), want (\"ag-direct\", true)", gotAuth, ok)
 	}
 }
+
+type emptyBodyPassthroughStreamExecutor struct {
+	release <-chan struct{}
+}
+
+func (e *emptyBodyPassthroughStreamExecutor) Identifier() string { return "antigravity" }
+
+func (e *emptyBodyPassthroughStreamExecutor) Execute(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusNotImplemented, Message: "not implemented"}
+}
+
+func (e *emptyBodyPassthroughStreamExecutor) ExecuteStream(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	ch := make(chan cliproxyexecutor.StreamChunk, 2)
+	ch <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"ok\":true}\n\n")}
+	go func() {
+		if e.release != nil {
+			<-e.release
+		}
+		close(ch)
+	}()
+	return &cliproxyexecutor.StreamResult{
+		Headers: http.Header{"Content-Type": {"text/event-stream"}},
+		Chunks:  ch,
+	}, nil
+}
+
+func (e *emptyBodyPassthroughStreamExecutor) Refresh(_ context.Context, a *Auth) (*Auth, error) {
+	return a, nil
+}
+
+func (e *emptyBodyPassthroughStreamExecutor) CountTokens(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusNotImplemented, Message: "not implemented"}
+}
+
+func (e *emptyBodyPassthroughStreamExecutor) HttpRequest(context.Context, *Auth, *http.Request) (*http.Response, error) {
+	return nil, &Error{HTTPStatus: http.StatusNotImplemented, Message: "not implemented"}
+}
+
+type passthroughResultCaptureHook struct {
+	NoopHook
+	ch chan Result
+}
+
+func (h *passthroughResultCaptureHook) OnResult(_ context.Context, res Result) {
+	if res.Options.Passthrough != nil {
+		// Read fields that would race if caller mutated a shared PassthroughRequest in-place.
+		_ = len(res.Options.Passthrough.Body)
+		_ = res.Options.Passthrough.Call
+		_ = res.Options.Passthrough.RawQuery
+	}
+	h.ch <- res
+}
+
+func TestWrapStreamResultShallowCopiesEmptyBodyPassthrough(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{name: "nil body", body: nil},
+		{name: "empty slice body", body: []byte{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			m := NewManager(nil, nil, nil)
+			m.RegisterExecutor(&emptyBodyPassthroughStreamExecutor{release: release})
+			if _, err := m.Register(context.Background(), &Auth{
+				ID:       "ag-empty-sse",
+				Provider: "antigravity",
+				Status:   StatusActive,
+			}); err != nil {
+				t.Fatalf("Register: %v", err)
+			}
+
+			hook := &passthroughResultCaptureHook{ch: make(chan Result, 2)}
+			unhook := m.AddHook(hook)
+			t.Cleanup(unhook)
+
+			origPT := &cliproxyexecutor.PassthroughRequest{
+				Method:   http.MethodGet,
+				API:      antigravityrelay.APIAICode,
+				Call:     "watchSession",
+				RawQuery: "alt=sse",
+				Body:     tc.body,
+			}
+			opts := cliproxyexecutor.Options{
+				Stream:      true,
+				Passthrough: origPT,
+			}
+
+			streamRes, errExec := m.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{}, opts)
+			if errExec != nil {
+				t.Fatalf("ExecuteStream: %v", errExec)
+			}
+
+			// Mutate caller's PassthroughRequest concurrently with the running stream
+			// goroutine; without an unconditional shallow copy for empty bodies this
+			// races with recordExecutionResult and hooks.
+			close(release)
+			origPT.Body = []byte("mutated-by-caller")
+			origPT.Call = "mutated-call"
+
+			var payloads int
+			for chunk := range streamRes.Chunks {
+				if chunk.Err != nil {
+					t.Fatalf("unexpected chunk err: %v", chunk.Err)
+				}
+				if len(chunk.Payload) > 0 {
+					payloads++
+				}
+			}
+			if payloads != 1 {
+				t.Fatalf("payload chunks = %d, want 1", payloads)
+			}
+
+			select {
+			case res := <-hook.ch:
+				if !res.Success {
+					t.Fatalf("expected Success=true, got %+v", res)
+				}
+				if res.Options.Passthrough == nil {
+					t.Fatal("expected non-nil Passthrough on Result")
+				}
+				if res.Options.Passthrough == origPT {
+					t.Fatal("Result.Options.Passthrough aliases caller's PassthroughRequest on empty body")
+				}
+				if res.Options.Passthrough.Call != "watchSession" {
+					t.Fatalf("Result.Options.Passthrough.Call = %q, want watchSession", res.Options.Passthrough.Call)
+				}
+				if res.Options.Passthrough.Body != nil {
+					t.Fatalf("Result.Options.Passthrough.Body = %q, want nil", string(res.Options.Passthrough.Body))
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for OnResult hook")
+			}
+		})
+	}
+}

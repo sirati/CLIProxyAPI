@@ -510,7 +510,7 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 			writeAntigravityRelayFailure(c, manager, errExec, model)
 			return
 		}
-		pt.Body = nil
+		pt = nil
 		opts.Passthrough = nil
 		respStatus := status()
 		writeAntigravityRelayHeaders(c, result.Headers, respStatus)

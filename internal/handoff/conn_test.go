@@ -737,3 +737,138 @@ func TestHTTPFramerReleasesOversizedBuffers(t *testing.T) {
 		t.Fatalf("chunkLine buffer retained oversized cap=%d (> %d)", cap(f.chunkLine), maxRetainedHTTPChunkLineCap)
 	}
 }
+
+func TestConnOpaqueDropsRequestAndFramerBuffers(t *testing.T) {
+	t.Run("unsupported Transfer-Encoding clears request and framer buffers", func(t *testing.T) {
+		clientRaw, serverRaw := newLocalTCPPair(t)
+		conn := NewConn(serverRaw, ModeHTTPServer, nil)
+
+		bigHeader := strings.Repeat("h", maxRetainedHTTPHeaderCap+4096)
+		req := "POST /opaque HTTP/1.1\r\nHost: x\r\nX-Big: " + bigHeader + "\r\nTransfer-Encoding: gzip\r\n\r\npayload"
+		extra := "more-opaque-stream-bytes"
+		writeDone := make(chan error, 1)
+		go func() {
+			if _, err := clientRaw.Write([]byte(req)); err != nil {
+				writeDone <- err
+				return
+			}
+			_, err := clientRaw.Write([]byte(extra))
+			writeDone <- err
+		}()
+
+		buf := make([]byte, len(req))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			t.Fatalf("read opaque request: %v", err)
+		}
+		conn.mu.Lock()
+		opaque := conn.http.opaque
+		reqNil := conn.request == nil
+		reqCap := cap(conn.request)
+		hdrNil := conn.http.header == nil
+		hdrCap := cap(conn.http.header)
+		chunkNil := conn.http.chunkLine == nil
+		chunkCap := cap(conn.http.chunkLine)
+		conn.mu.Unlock()
+		if !opaque {
+			t.Fatal("expected connection to become opaque on Transfer-Encoding: gzip")
+		}
+		if !reqNil || reqCap != 0 {
+			t.Fatalf("expected conn.request nil on opaque conn, got nil=%v cap=%d", reqNil, reqCap)
+		}
+		if !hdrNil || hdrCap != 0 || !chunkNil || chunkCap != 0 {
+			t.Fatalf("expected framer buffers nil on opaque conn, got header=(nil=%v cap=%d) chunkLine=(nil=%v cap=%d)", hdrNil, hdrCap, chunkNil, chunkCap)
+		}
+
+		// Subsequent reads on the opaque connection must keep conn.request nil.
+		moreBuf := make([]byte, len(extra))
+		if _, err := io.ReadFull(conn, moreBuf); err != nil {
+			t.Fatalf("read subsequent bytes on opaque conn: %v", err)
+		}
+		if err := <-writeDone; err != nil {
+			t.Fatalf("client write: %v", err)
+		}
+		conn.mu.Lock()
+		stillNil := conn.request == nil && cap(conn.request) == 0
+		conn.mu.Unlock()
+		if !stillNil {
+			t.Fatal("conn.request grew after connection became opaque")
+		}
+		if conn.TryDetach() || conn.TryDetachForRerun() {
+			t.Fatal("opaque connection must not detach")
+		}
+	})
+
+	t.Run("oversized header clears request and framer header buffer", func(t *testing.T) {
+		clientRaw, serverRaw := newLocalTCPPair(t)
+		conn := NewConn(serverRaw, ModeHTTPServer, nil)
+
+		oversized := append([]byte("GET / HTTP/1.1\r\nX-Huge: "), bytes.Repeat([]byte("a"), maxHeaderBytes+1024)...)
+		writeErr := make(chan error, 1)
+		go func() {
+			_, err := clientRaw.Write(oversized)
+			writeErr <- err
+		}()
+
+		remaining := len(oversized)
+		buf := make([]byte, 32<<10)
+		for remaining > 0 {
+			n, err := conn.Read(buf[:min(len(buf), remaining)])
+			if err != nil {
+				t.Fatalf("read oversized header: %v", err)
+			}
+			remaining -= n
+		}
+		if err := <-writeErr; err != nil {
+			t.Fatalf("write oversized header: %v", err)
+		}
+
+		conn.mu.Lock()
+		opaque := conn.http.opaque
+		reqNil := conn.request == nil && cap(conn.request) == 0
+		hdrNil := conn.http.header == nil && cap(conn.http.header) == 0
+		chunkNil := conn.http.chunkLine == nil && cap(conn.http.chunkLine) == 0
+		conn.mu.Unlock()
+		if !opaque || !reqNil || !hdrNil || !chunkNil {
+			t.Fatalf("oversized header state: opaque=%v reqNil=%v hdrNil=%v chunkNil=%v", opaque, reqNil, hdrNil, chunkNil)
+		}
+	})
+
+	t.Run("oversized chunk line and framer error paths drop buffers", func(t *testing.T) {
+		cases := []struct {
+			name string
+			data []byte
+		}{
+			{
+				name: "oversized chunk line",
+				data: append([]byte("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"), bytes.Repeat([]byte("1"), maxHeaderBytes+1024)...),
+			},
+			{
+				name: "invalid content-length",
+				data: []byte("POST / HTTP/1.1\r\nContent-Length: not-a-number\r\n\r\n"),
+			},
+			{
+				name: "invalid chunk size",
+				data: []byte("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nZZZ\r\n"),
+			},
+			{
+				name: "invalid chunk data end",
+				data: []byte("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\naBAD\r\n"),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var f httpFramer
+				f.feed(tc.data)
+				if !f.opaque {
+					t.Fatalf("%s: expected f.opaque=true", tc.name)
+				}
+				if f.header != nil || cap(f.header) != 0 {
+					t.Fatalf("%s: f.header not cleared (cap=%d)", tc.name, cap(f.header))
+				}
+				if f.chunkLine != nil || cap(f.chunkLine) != 0 {
+					t.Fatalf("%s: f.chunkLine not cleared (cap=%d)", tc.name, cap(f.chunkLine))
+				}
+			})
+		}
+	})
+}

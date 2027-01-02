@@ -209,11 +209,18 @@ func (c *Conn) deliverableLocked(want int) int {
 func (c *Conn) consumeLocked(b []byte) {
 	switch c.mode {
 	case ModeHTTPServer:
+		if c.http.opaque {
+			c.request = nil
+			return
+		}
 		if c.http.atBoundary() {
 			c.request = nil
 		}
 		c.request = append(c.request, b...)
 		c.http.feed(b)
+		if c.http.opaque {
+			c.request = nil
+		}
 	case ModeWSServer, ModeWSClient:
 		c.frames.feed(b)
 	case ModeWSClientHandshake:

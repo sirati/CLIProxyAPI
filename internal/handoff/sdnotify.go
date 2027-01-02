@@ -61,8 +61,10 @@ func NotifyBarrier(timeout time.Duration) error {
 	if errRaw != nil {
 		return errRaw
 	}
+	var deadline time.Time
 	if timeout > 0 {
-		if errDeadline := conn.SetWriteDeadline(time.Now().Add(timeout)); errDeadline != nil {
+		deadline = time.Now().Add(timeout)
+		if errDeadline := conn.SetWriteDeadline(deadline); errDeadline != nil {
 			return errDeadline
 		}
 	}
@@ -81,8 +83,8 @@ func NotifyBarrier(timeout time.Duration) error {
 	}
 	// systemd closes its copy of the write end once it got this far. The
 	// read end is non-blocking, so os.File polls it and honours the deadline.
-	if timeout > 0 {
-		if errDeadline := readEnd.SetReadDeadline(time.Now().Add(timeout)); errDeadline != nil {
+	if !deadline.IsZero() {
+		if errDeadline := readEnd.SetReadDeadline(deadline); errDeadline != nil {
 			return errDeadline
 		}
 	}

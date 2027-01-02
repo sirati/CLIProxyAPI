@@ -2716,3 +2716,100 @@ func TestAntigravityRelayStreamReleasesRequestBodyAfter200WhilePreservingBinding
 		t.Fatalf("LookupLatestGenerateBinding = (%q, %v), want (ag-2, true)", gotAuth, okGen)
 	}
 }
+
+func TestAntigravityRelayEmptyBodySSEStreamNoDataRace(t *testing.T) {
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		if call.Token == "token-1" && strings.HasSuffix(call.Path, ":streamGenerateContent") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"error":{"code":500,"status":"INTERNAL","message":"transient 500"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]}}]}}\n\n")
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	})
+
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{
+		credentials: []*auth.Auth{
+			relayCredential("ag-1", "a1@example.com", "token-1"),
+			relayCredential("ag-2", "a2@example.com", "token-2"),
+		},
+	})
+
+	var hookResultsCh = make(chan auth.Result, 64)
+	hook := &relayResultBodyCheckHook{recordedCh: hookResultsCh}
+	unhook := rt.manager.AddHook(hook)
+	t.Cleanup(unhook)
+
+	// 1. Empty-body GET ?alt=sse passthrough streaming calls (exercises the
+	// len(body) == 0 path where stream completion races with post-ExecuteStream).
+	for i := range 10 {
+		resp, body := rt.agy(t, relayRequest{
+			method: http.MethodGet,
+			path:   fmt.Sprintf("/agy/inst-empty-get-%d/v1alpha:watchSession?alt=sse", i),
+			body:   "",
+		})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET empty ?alt=sse iter %d: status=%d body=%s", i, resp.StatusCode, body)
+		}
+		if !strings.Contains(body, `"ok"`) {
+			t.Fatalf("GET empty ?alt=sse iter %d: unexpected body %q", i, body)
+		}
+		select {
+		case res := <-hookResultsCh:
+			if !res.Success {
+				t.Fatalf("iter %d: expected success result, got %+v", i, res)
+			}
+			if res.Options.Passthrough == nil {
+				t.Fatalf("iter %d: expected non-nil Passthrough on Result", i)
+			}
+			if len(res.Options.Passthrough.Body) != 0 {
+				t.Fatalf("iter %d: expected empty Passthrough.Body, got %d bytes", i, len(res.Options.Passthrough.Body))
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("iter %d: timed out waiting for OnResult hook", i)
+		}
+	}
+
+	// 2. Empty-body POST ?alt=sse with a transient retry on ag-1 followed by
+	// success on ag-2, reading Passthrough.Body on every hook result concurrently.
+	resp, body := rt.agy(t, relayRequest{
+		method: http.MethodPost,
+		path:   "/agy/inst-empty-post/v1internal:streamGenerateContent?alt=sse",
+		body:   "",
+	})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"ok"`) {
+		t.Fatalf("POST empty ?alt=sse: status=%d body=%s", resp.StatusCode, body)
+	}
+
+	seenSuccess := false
+	deadline := time.After(3 * time.Second)
+	for !seenSuccess {
+		select {
+		case res := <-hookResultsCh:
+			if res.Options.Passthrough != nil {
+				_ = len(res.Options.Passthrough.Body)
+				_ = res.Options.Passthrough.Call
+			}
+			if res.Success && res.AuthID == "ag-2" {
+				seenSuccess = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for ag-2 success OnResult hook on empty-body POST")
+		}
+	}
+
+	// Verify hook snapshots remain readable without racing after all streams end.
+	hook.mu.Lock()
+	for idx, res := range hook.results {
+		if res.Options.Passthrough != nil && len(res.Options.Passthrough.Body) != 0 {
+			hook.mu.Unlock()
+			t.Fatalf("hook result %d retained %d body bytes", idx, len(res.Options.Passthrough.Body))
+		}
+	}
+	hook.mu.Unlock()
+}
