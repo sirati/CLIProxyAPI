@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -282,5 +283,94 @@ func TestGetRouteAvailabilitySSE_DoesNotWakeOnNewUnprobedOrFreeTierCredential(t 
 	second := <-events
 	if second.err != nil || second.event != "available" || !second.st.Available || !second.st.BudgetConfirmed || second.st.ConfirmedAvailableCredentials != 1 {
 		t.Fatalf("wake SSE event = %+v, want available/budget_confirmed=true/confirmed=1", second)
+	}
+}
+
+func TestGetRouteAvailabilityWatchExitsOnHandoffFreeze(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handoff.Unfreeze()
+	t.Cleanup(handoff.Unfreeze)
+	antigravityrelay.ResetQuotaForTest()
+	t.Cleanup(antigravityrelay.ResetQuotaForTest)
+
+	baseNow := time.Now().UTC().Truncate(time.Second)
+	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+	manager.SetConfig(&config.Config{})
+
+	paid := &coreauth.Auth{ID: "ag-freeze-sse.json", FileName: "ag-freeze-sse.json", Provider: "antigravity", Status: coreauth.StatusActive}
+	if _, errReg := manager.Register(coreauth.WithSkipPersist(context.Background()), paid); errReg != nil {
+		t.Fatal(errReg)
+	}
+	resetLater := baseNow.Add(6 * time.Hour).Format(time.RFC3339)
+	antigravityrelay.CaptureQuota(paid.ID, antigravityrelay.MethodLoadCodeAssist, []byte(`{"paidTier":{"id":"g1-pro-tier"}}`))
+	antigravityrelay.CaptureQuota(paid.ID, antigravityrelay.MethodFetchAvailableModels, []byte(`{"models":{
+		"gemini-4-neon-high":{"displayName":"Gemini 4 Neon (High)","quotaInfo":{"remainingFraction":0,"resetTime":"`+resetLater+`"}}
+	}}`))
+
+	h := NewHandler(manager)
+	engine := gin.New()
+	engine.GET("/v8/management/routing/availability", h.GetRouteAvailability)
+	srv := httptest.NewServer(engine)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, errReq := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/v8/management/routing/availability?provider=antigravity&model=gemini-4-neon-high&watch=true", nil)
+	if errReq != nil {
+		t.Fatal(errReq)
+	}
+	resp, errDo := http.DefaultClient.Do(req)
+	if errDo != nil {
+		t.Fatalf("watch SSE connect: %v", errDo)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	reader := bufio.NewReader(resp.Body)
+	var gotInitial bool
+	for {
+		line, errRead := reader.ReadString('\n')
+		if errRead != nil {
+			t.Fatalf("read initial SSE event: %v", errRead)
+		}
+		if strings.TrimSpace(line) == "" && gotInitial {
+			break
+		}
+		if strings.HasPrefix(line, "event: waiting") {
+			gotInitial = true
+		}
+	}
+
+	eofCh := make(chan error, 1)
+	go func() {
+		for {
+			_, errRead := reader.ReadString('\n')
+			if errRead != nil {
+				eofCh <- errRead
+				return
+			}
+		}
+	}()
+
+	handoff.Freeze(nil)
+
+	select {
+	case errEOF := <-eofCh:
+		if errEOF == nil {
+			t.Fatal("expected EOF after handoff freeze")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("route availability SSE stream did not exit promptly after handoff.Freeze")
+	}
+
+	// A new ?watch=true request arriving while already frozen must return 503 and set RequestMarker.HitFrozen().
+	frozenCtx, marker := handoff.WithRequestMarker(context.Background())
+	rec := httptest.NewRecorder()
+	frozenReq := httptest.NewRequest(http.MethodGet, "/v8/management/routing/availability?provider=antigravity&model=gemini-4-neon-high&watch=true", nil).WithContext(frozenCtx)
+	engine.ServeHTTP(rec, frozenReq)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("frozen watch status = %d, want 503", rec.Code)
+	}
+	if !marker.HitFrozen() {
+		t.Fatal("expected frozen watch request to mark RequestMarker.HitFrozen()")
 	}
 }

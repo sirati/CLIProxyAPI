@@ -7,6 +7,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
 )
 
 // GetRecovery supports polling and a single long-lived SSE subscription. All
@@ -31,6 +32,12 @@ func (h *Handler) GetRecovery(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	if c.Query("watch") != "true" {
 		c.JSON(http.StatusOK, status)
+		return
+	}
+	frozenCh := handoff.FrozenCh()
+	if handoff.Frozen() {
+		_ = handoff.NoteFrozen(c.Request.Context())
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "proxy is restarting"})
 		return
 	}
 	c.Header("Content-Type", "text/event-stream")
@@ -92,6 +99,8 @@ func (h *Handler) GetRecovery(c *gin.Context) {
 	for {
 		select {
 		case <-c.Request.Context().Done():
+			return
+		case <-frozenCh:
 			return
 		case _, open := <-changes:
 			if !open {

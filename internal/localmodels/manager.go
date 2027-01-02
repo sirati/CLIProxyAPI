@@ -150,6 +150,10 @@ func (m *Manager) Stop() {
 			toStop = append(toStop, rt)
 		}
 	}
+	for id, ch := range m.watchers {
+		delete(m.watchers, id)
+		close(ch)
+	}
 	m.mu.Unlock()
 
 	for _, rt := range toStop {

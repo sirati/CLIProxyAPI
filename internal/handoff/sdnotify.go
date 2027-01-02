@@ -2,6 +2,7 @@ package handoff
 
 import (
 	"errors"
+	"io"
 	"net"
 	"os"
 	"syscall"
@@ -47,21 +48,50 @@ func NotifyBarrier(timeout time.Duration) error {
 	}
 	readEnd := os.NewFile(uintptr(pipe[0]), "notify-barrier")
 	defer func() { _ = readEnd.Close() }()
-	_, _, errWrite := conn.WriteMsgUnix([]byte("BARRIER=1"), syscall.UnixRights(pipe[1]), nil)
-	_ = syscall.Close(pipe[1])
-	if errWrite != nil {
-		return errWrite
+	writeFD := pipe[1]
+	closeWriteFD := func() {
+		if writeFD >= 0 {
+			_ = syscall.Close(writeFD)
+			writeFD = -1
+		}
+	}
+	defer closeWriteFD()
+
+	rawConn, errRaw := conn.SyscallConn()
+	if errRaw != nil {
+		return errRaw
+	}
+	if timeout > 0 {
+		if errDeadline := conn.SetWriteDeadline(time.Now().Add(timeout)); errDeadline != nil {
+			return errDeadline
+		}
+	}
+	oob := syscall.UnixRights(writeFD)
+	var errSend error
+	errCtrl := rawConn.Write(func(fd uintptr) bool {
+		errSend = syscall.Sendmsg(int(fd), []byte("BARRIER=1"), oob, nil, 0)
+		return !errors.Is(errSend, syscall.EAGAIN) && !errors.Is(errSend, syscall.EINTR)
+	})
+	closeWriteFD()
+	if errCtrl != nil {
+		return errCtrl
+	}
+	if errSend != nil {
+		return errSend
 	}
 	// systemd closes its copy of the write end once it got this far. The
 	// read end is non-blocking, so os.File polls it and honours the deadline.
-	if errDeadline := readEnd.SetReadDeadline(time.Now().Add(timeout)); errDeadline != nil {
-		return errDeadline
+	if timeout > 0 {
+		if errDeadline := readEnd.SetReadDeadline(time.Now().Add(timeout)); errDeadline != nil {
+			return errDeadline
+		}
 	}
 	buf := make([]byte, 1)
-	if _, errRead := readEnd.Read(buf); errRead != nil && !errors.Is(errRead, os.ErrClosed) {
+	if _, errRead := readEnd.Read(buf); errRead != nil && !errors.Is(errRead, io.EOF) && !errors.Is(errRead, os.ErrClosed) {
 		if errors.Is(errRead, os.ErrDeadlineExceeded) {
 			return errors.New("handoff: systemd did not confirm the notification")
 		}
+		return errRead
 	}
 	return nil
 }

@@ -476,11 +476,18 @@ func (h *GeminiAPIHandler) handleGenAIStream(c *gin.Context, flusher http.Flushe
 		// The client sees headers before its header timeout, and nothing else
 		// until the upstream answers.
 		commit(nil)
+		frozenCh := handoff.FrozenCh()
 		timer := time.NewTimer(wait)
 		select {
 		case <-clientGone:
 			timer.Stop()
 			cliCancel(c.Request.Context().Err())
+			return
+		case <-frozenCh:
+			timer.Stop()
+			_, _ = c.Writer.Write(genaiErrorLine(errMsg))
+			flusher.Flush()
+			cliCancel(handoff.ErrFrozen)
 			return
 		case <-timer.C:
 		}

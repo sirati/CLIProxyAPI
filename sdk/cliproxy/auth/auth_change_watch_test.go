@@ -77,3 +77,21 @@ func TestAuthChangeWatchCoversNativeMutationsAndReload(t *testing.T) {
 		t.Fatal("watcher retained after unsubscribe")
 	}
 }
+
+func TestFreezeForHandoffClosesAvailabilityWatchers(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	ch1, unwatch1 := manager.WatchAvailabilityChanges()
+	ch2, unwatch2 := manager.WatchAvailabilityChanges()
+
+	_ = manager.FreezeForHandoff()
+
+	if _, open := <-ch1; open {
+		t.Fatal("expected ch1 to close on FreezeForHandoff")
+	}
+	if _, open := <-ch2; open {
+		t.Fatal("expected ch2 to close on FreezeForHandoff")
+	}
+	// Calling unwatch after CloseAvailabilityWatchers must not panic.
+	unwatch1()
+	unwatch2()
+}

@@ -18,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/localmodels"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
@@ -298,6 +299,13 @@ func (s *Server) serveLocalModelsCatalog(c *gin.Context, includeGatewayToken boo
 		return
 	}
 
+	frozenCh := handoff.FrozenCh()
+	if handoff.Frozen() {
+		_ = handoff.NoteFrozen(c.Request.Context())
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "proxy is restarting"})
+		return
+	}
+
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Connection", "keep-alive")
 	c.Header("X-Accel-Buffering", "no")
@@ -333,6 +341,8 @@ func (s *Server) serveLocalModelsCatalog(c *gin.Context, includeGatewayToken boo
 	for {
 		select {
 		case <-c.Request.Context().Done():
+			return
+		case <-frozenCh:
 			return
 		case _, ok := <-watchCh:
 			if !ok {

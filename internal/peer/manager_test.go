@@ -472,3 +472,44 @@ func TestInlineBackoffQuotaAndClockSkewImmunity(t *testing.T) {
 		t.Fatalf("expected propagated claude_7d_util=0.72, got %q", updated.Quota.Signals["claude_7d_util"])
 	}
 }
+
+func TestPeerManagerStopConcurrentBroadcastSubscribersRaceFree(t *testing.T) {
+	mgr := NewManager(nil, nil)
+	mgr.Start(context.Background(), &config.Config{ServerID: "race-node"})
+
+	subCh, unsub := mgr.SubscribeEvents("inbound-1")
+	defer unsub()
+
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					mgr.broadcastSubscribersNow()
+				}
+			}
+		}()
+	}
+
+	mgr.Stop()
+	close(stopCh)
+	wg.Wait()
+
+	// Drain any buffered signal and confirm the subscriber channel was closed by Stop.
+	for {
+		select {
+		case _, open := <-subCh:
+			if !open {
+				return
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("subscriber channel was not closed by Manager.Stop()")
+		}
+	}
+}
