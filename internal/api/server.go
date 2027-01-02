@@ -552,6 +552,9 @@ func (s *Server) Stop(ctx context.Context) error {
 	}
 	s.stopPeerListeners(ctx)
 	s.stopRemoteOAuthListener(ctx)
+	if s.tailscalePairing != nil {
+		s.tailscalePairing.Close()
+	}
 
 	if s.codexLiveHandler != nil {
 		s.codexLiveHandler.Close()

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 )
@@ -278,6 +279,7 @@ func (c *TailscaleServeConfig) RemoveFunnelProxy(port int, hostPort, targetProxy
 // LocalTailscaleClient talks to tailscaled over its Unix domain socket.
 type LocalTailscaleClient struct {
 	socketPath string
+	transport  *http.Transport
 	httpClient *http.Client
 }
 
@@ -289,12 +291,24 @@ func NewLocalTailscaleClient(socketPath string) *LocalTailscaleClient {
 			var d net.Dialer
 			return d.DialContext(ctx, "unix", socketPath)
 		},
-		DisableKeepAlives: false,
+		DisableKeepAlives:   false,
+		MaxIdleConns:        2,
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     30 * time.Second,
 	}
 	return &LocalTailscaleClient{
 		socketPath: socketPath,
+		transport:  transport,
 		httpClient: &http.Client{Transport: transport},
 	}
+}
+
+// Close releases idle Unix domain socket connections held by this client.
+func (c *LocalTailscaleClient) Close() {
+	if c == nil || c.transport == nil {
+		return
+	}
+	c.transport.CloseIdleConnections()
 }
 
 type rawTailscalePeer struct {

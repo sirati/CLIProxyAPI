@@ -33,6 +33,10 @@ type remoteOAuthListenerManager struct {
 	started             bool
 	status              managementHandlers.RemoteOAuthRuntimeStatus
 	funnelClientFactory func(socketPath string) peer.TailscaleFunnelClient
+	cachedFunnelSocket  string
+	cachedFunnelClient  peer.TailscaleFunnelClient
+	stopCtx             context.Context
+	stopCancel          context.CancelFunc
 	lastLogSignature    string
 	certVerifiedDomain  string
 	certAttemptedAt     time.Time
@@ -48,12 +52,62 @@ type remoteOAuthListenerManager struct {
 }
 
 func newRemoteOAuthListenerManager() *remoteOAuthListenerManager {
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	return &remoteOAuthListenerManager{
-		stopCh: make(chan struct{}),
+		stopCh:     make(chan struct{}),
+		stopCtx:    stopCtx,
+		stopCancel: stopCancel,
 		funnelClientFactory: func(socketPath string) peer.TailscaleFunnelClient {
 			return peer.NewLocalTailscaleClient(socketPath)
 		},
 	}
+}
+
+func closeTailscaleFunnelClient(client peer.TailscaleFunnelClient) {
+	if client == nil {
+		return
+	}
+	if closer, ok := client.(interface{ Close() }); ok && closer != nil {
+		closer.Close()
+	}
+}
+
+func (m *remoteOAuthListenerManager) funnelClientForSocket(socketPath string) peer.TailscaleFunnelClient {
+	socketPath = strings.TrimSpace(socketPath)
+	m.mu.Lock()
+	if m.stopped || m.funnelClientFactory == nil {
+		m.mu.Unlock()
+		return nil
+	}
+	if m.cachedFunnelClient != nil && m.cachedFunnelSocket == socketPath {
+		client := m.cachedFunnelClient
+		m.mu.Unlock()
+		return client
+	}
+	factory := m.funnelClientFactory
+	m.mu.Unlock()
+
+	created := factory(socketPath)
+
+	m.mu.Lock()
+	if m.stopped || m.funnelClientFactory == nil {
+		m.mu.Unlock()
+		closeTailscaleFunnelClient(created)
+		return nil
+	}
+	if m.cachedFunnelClient != nil && m.cachedFunnelSocket == socketPath {
+		winner := m.cachedFunnelClient
+		m.mu.Unlock()
+		closeTailscaleFunnelClient(created)
+		return winner
+	}
+	oldClient := m.cachedFunnelClient
+	m.cachedFunnelSocket = socketPath
+	m.cachedFunnelClient = created
+	m.mu.Unlock()
+
+	closeTailscaleFunnelClient(oldClient)
+	return created
 }
 
 // SetRemoteOAuthFunnelClientFactory overrides the Tailscale Funnel LocalAPI
@@ -64,7 +118,11 @@ func (s *Server) SetRemoteOAuthFunnelClientFactory(fn func(socketPath string) pe
 	}
 	s.remoteOAuthListener.mu.Lock()
 	s.remoteOAuthListener.funnelClientFactory = fn
+	oldClient := s.remoteOAuthListener.cachedFunnelClient
+	s.remoteOAuthListener.cachedFunnelClient = nil
+	s.remoteOAuthListener.cachedFunnelSocket = ""
 	s.remoteOAuthListener.mu.Unlock()
+	closeTailscaleFunnelClient(oldClient)
 }
 
 // RemoteOAuthRuntimeStatus returns the latest isolated listener and Tailscale Funnel status.
@@ -153,6 +211,8 @@ func (s *Server) reconcileRemoteOAuthListener() {
 		var oldSocket, oldHostPort, oldProxy string
 		var oldPort int
 		var factory func(string) peer.TailscaleFunnelClient
+		var cachedClient peer.TailscaleFunnelClient
+		var cachedSocket string
 
 		m.mu.Lock()
 		if m.stopped {
@@ -163,6 +223,8 @@ func (s *Server) reconcileRemoteOAuthListener() {
 		m.server, m.listener, m.addr = nil, nil, ""
 		oldSocket, oldPort, oldHostPort, oldProxy = m.managedFunnelSocket, m.managedFunnelPort, m.managedFunnelHostPort, m.managedFunnelProxy
 		m.managedFunnelSocket, m.managedFunnelPort, m.managedFunnelHostPort, m.managedFunnelProxy = "", 0, "", ""
+		cachedClient, cachedSocket = m.cachedFunnelClient, m.cachedFunnelSocket
+		m.cachedFunnelClient, m.cachedFunnelSocket = nil, ""
 		factory = m.funnelClientFactory
 		listenDefault := config.DefaultRemoteOAuthListen
 		funnelEnabled := false
@@ -186,8 +248,20 @@ func (s *Server) reconcileRemoteOAuthListener() {
 		if oldLn != nil {
 			_ = oldLn.Close()
 		}
-		if oldHostPort != "" && oldProxy != "" && factory != nil {
-			cleanupManagedTailscaleFunnel(factory(oldSocket), oldPort, oldHostPort, oldProxy)
+		if oldHostPort != "" && oldProxy != "" {
+			if cachedClient != nil && cachedSocket == strings.TrimSpace(oldSocket) {
+				cleanupManagedTailscaleFunnel(cachedClient, oldPort, oldHostPort, oldProxy)
+				closeTailscaleFunnelClient(cachedClient)
+			} else {
+				closeTailscaleFunnelClient(cachedClient)
+				if factory != nil {
+					tmp := factory(oldSocket)
+					cleanupManagedTailscaleFunnel(tmp, oldPort, oldHostPort, oldProxy)
+					closeTailscaleFunnelClient(tmp)
+				}
+			}
+		} else {
+			closeTailscaleFunnelClient(cachedClient)
 		}
 		return
 	}
@@ -283,7 +357,10 @@ func (s *Server) reconcileRemoteOAuthListener() {
 			proxyTarget = "http://" + boundAddr
 		}
 
-		tsClient := factory(socketPath)
+		tsClient := m.funnelClientForSocket(socketPath)
+		if tsClient == nil {
+			return
+		}
 		derivedBase, newHostPort, funnelStatus := reconcileTailscaleFunnel(tsClient, funnelPort, proxyTarget)
 		status.TailscaleState = funnelStatus.tailscaleState
 		status.DNSName = funnelStatus.dnsName
@@ -298,9 +375,15 @@ func (s *Server) reconcileRemoteOAuthListener() {
 			status.PublicBaseURL = derivedBase
 		}
 
-		// Clean up an old managed Funnel route if port or proxy target changed.
-		if prevHostPort != "" && (prevHostPort != newHostPort || prevPort != funnelPort || prevProxy != proxyTarget || prevSocket != socketPath) {
-			cleanupManagedTailscaleFunnel(factory(prevSocket), prevPort, prevHostPort, prevProxy)
+		// Clean up an old managed Funnel route if port, proxy target, or socket changed.
+		if prevHostPort != "" && (prevHostPort != newHostPort || prevPort != funnelPort || prevProxy != proxyTarget || strings.TrimSpace(prevSocket) != strings.TrimSpace(socketPath)) {
+			if strings.TrimSpace(prevSocket) == strings.TrimSpace(socketPath) {
+				cleanupManagedTailscaleFunnel(tsClient, prevPort, prevHostPort, prevProxy)
+			} else if factory != nil {
+				prevClient := factory(prevSocket)
+				cleanupManagedTailscaleFunnel(prevClient, prevPort, prevHostPort, prevProxy)
+				closeTailscaleFunnelClient(prevClient)
+			}
 		}
 
 		ensurer, supportsCertEnsure := tsClient.(peer.TailscaleCertEnsurer)
@@ -308,6 +391,7 @@ func (s *Server) reconcileRemoteOAuthListener() {
 
 		var needCertEnsure bool
 		var certDomain string
+		var stopCtx context.Context
 		m.mu.Lock()
 		if funnelStatus.funnelConfigured && newHostPort != "" {
 			m.managedFunnelSocket = socketPath
@@ -318,7 +402,7 @@ func (s *Server) reconcileRemoteOAuthListener() {
 			m.managedFunnelSocket, m.managedFunnelPort, m.managedFunnelHostPort, m.managedFunnelProxy = "", 0, "", ""
 		}
 		certReady := !supportsCertEnsure || (funnelStatus.dnsName != "" && m.certVerifiedDomain == funnelStatus.dnsName)
-		needCertEnsure = funnelStatus.funnelActive && funnelStatus.dnsName != "" &&
+		needCertEnsure = !m.stopped && funnelStatus.funnelActive && funnelStatus.dnsName != "" &&
 			supportsCertEnsure &&
 			!certReady &&
 			!m.certEnsuring &&
@@ -328,6 +412,7 @@ func (s *Server) reconcileRemoteOAuthListener() {
 			m.certEnsuring = true
 			m.certError = ""
 			certDomain = funnelStatus.dnsName
+			stopCtx = m.stopCtx
 		}
 		status.CertReady = funnelStatus.funnelActive && certReady
 		status.CertProvisioning = funnelStatus.funnelActive && m.certEnsuring
@@ -365,8 +450,11 @@ func (s *Server) reconcileRemoteOAuthListener() {
 		// Spawn ACME certificate verification/provisioning after m.status is published
 		// so fast completions cannot race with and be overwritten by m.status = status.
 		if needCertEnsure {
-			go func(domain string, certClient peer.TailscaleCertEnsurer, hasExplicitBase bool) {
-				certCtx, cancelCert := context.WithTimeout(context.Background(), remoteOAuthCertEnsureTimeout)
+			go func(baseCtx context.Context, domain string, certClient peer.TailscaleCertEnsurer, hasExplicitBase bool) {
+				if baseCtx == nil {
+					baseCtx = context.Background()
+				}
+				certCtx, cancelCert := context.WithTimeout(baseCtx, remoteOAuthCertEnsureTimeout)
 				errCert := certClient.EnsureCert(certCtx, domain)
 				cancelCert()
 
@@ -398,14 +486,32 @@ func (s *Server) reconcileRemoteOAuthListener() {
 				}
 				m.mu.Unlock()
 				log.Infof("remote oauth: verified Tailscale TLS certificate for %s", domain)
-			}(certDomain, ensurer, explicitPublicBaseURL)
+			}(stopCtx, certDomain, ensurer, explicitPublicBaseURL)
 		}
 		return
-	} else if !cfg.RemoteOAuth.TailscaleFunnel && prevHostPort != "" && prevProxy != "" && factory != nil {
-		cleanupManagedTailscaleFunnel(factory(prevSocket), prevPort, prevHostPort, prevProxy)
+	} else if !cfg.RemoteOAuth.TailscaleFunnel {
 		m.mu.Lock()
-		m.managedFunnelSocket, m.managedFunnelPort, m.managedFunnelHostPort, m.managedFunnelProxy = "", 0, "", ""
+		cachedClient, cachedSocket := m.cachedFunnelClient, m.cachedFunnelSocket
+		m.cachedFunnelClient, m.cachedFunnelSocket = nil, ""
+		if prevHostPort != "" && prevProxy != "" {
+			m.managedFunnelSocket, m.managedFunnelPort, m.managedFunnelHostPort, m.managedFunnelProxy = "", 0, "", ""
+		}
 		m.mu.Unlock()
+		if prevHostPort != "" && prevProxy != "" {
+			if cachedClient != nil && cachedSocket == strings.TrimSpace(prevSocket) {
+				cleanupManagedTailscaleFunnel(cachedClient, prevPort, prevHostPort, prevProxy)
+				closeTailscaleFunnelClient(cachedClient)
+			} else {
+				closeTailscaleFunnelClient(cachedClient)
+				if factory != nil {
+					tmp := factory(prevSocket)
+					cleanupManagedTailscaleFunnel(tmp, prevPort, prevHostPort, prevProxy)
+					closeTailscaleFunnelClient(tmp)
+				}
+			}
+		} else {
+			closeTailscaleFunnelClient(cachedClient)
+		}
 	}
 
 	status.Ready = status.ListenerActive && status.PublicBaseURL != ""
@@ -582,10 +688,19 @@ func (s *Server) stopRemoteOAuthListener(ctx context.Context) {
 	close(m.stopCh)
 	srv := m.server
 	ln := m.listener
+	cachedClient := m.cachedFunnelClient
+	stopCancel := m.stopCancel
 	m.server = nil
 	m.listener = nil
 	m.addr = ""
+	m.cachedFunnelClient = nil
+	m.cachedFunnelSocket = ""
 	m.mu.Unlock()
+
+	if stopCancel != nil {
+		stopCancel()
+	}
+	closeTailscaleFunnelClient(cachedClient)
 
 	if srv != nil {
 		if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
