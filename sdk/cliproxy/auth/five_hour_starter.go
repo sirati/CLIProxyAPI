@@ -179,6 +179,20 @@ func (u *usageGuard) fiveHourExpiredAnchor(key fiveHourStarterKey, snap budgetWi
 	return anchor
 }
 
+func (u *usageGuard) pendingFiveHourStarterAt(authID, channel string, now time.Time) (time.Time, bool) {
+	if u == nil || strings.TrimSpace(authID) == "" || strings.TrimSpace(channel) == "" {
+		return time.Time{}, false
+	}
+	key := fiveHourStarterKey{authID: authID, channel: channel}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	pending, ok := u.fiveHourPending[key]
+	if !ok || pending == nil || !pending.fireAt.After(now) {
+		return time.Time{}, false
+	}
+	return pending.fireAt.UTC(), true
+}
+
 func (u *usageGuard) cancelPendingFiveHourStarter(key fiveHourStarterKey, reason string) bool {
 	if u == nil {
 		return false

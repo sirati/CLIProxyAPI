@@ -378,7 +378,21 @@ func bestScoredCandidateIndex(cohort []scoredWeeklyCandidate, scores []float64) 
 	return bestIdx
 }
 
-func scoreWeeklyCohortCandidate(tracker *quotaBurnTracker, authID string, snap budgetWindowSnapshot, minReset, now time.Time) float64 {
+type weeklyScoreBreakdown struct {
+	WeeklyDeltaHours     float64
+	UDeadline            float64
+	M5h                  float64
+	Score                float64
+	BurnRatePerHour      float64
+	TargetRatePerHour    float64
+	PacingRho            float64
+	PendingStart         bool
+	UnstartedFiveHour    bool
+	TinyHeadroomScaled   bool
+	FinishingSoonBoosted bool
+}
+
+func evaluateWeeklyCohortScore(tracker *quotaBurnTracker, authID string, snap budgetWindowSnapshot, minReset, now time.Time) weeklyScoreBreakdown {
 	minDw := max(0.25, minReset.Sub(now).Hours())
 	dw := max(0.25, snap.WeeklyResetAt.Sub(now).Hours())
 	delta := max(0.0, snap.WeeklyResetAt.Sub(minReset).Hours())
@@ -389,15 +403,25 @@ func scoreWeeklyCohortCandidate(tracker *quotaBurnTracker, authID string, snap b
 	uDeadline := math.Pow((minDw+weeklyDeadlineProxFloorHrs)/(dw+weeklyDeadlineProxFloorHrs), weeklyDeadlineProxExp) *
 		math.Exp(-weeklyDeadlineDeltaDecay*delta/weeklyCohortMaxSpread.Hours())
 
-	m5h := fiveHourNoLimitFactor
+	out := weeklyScoreBreakdown{
+		WeeklyDeltaHours: delta,
+		UDeadline:        uDeadline,
+		M5h:              fiveHourNoLimitFactor,
+	}
 	if snap.HasFiveHour {
 		burn := tracker.EstimateBurnRatePerHour(authID, snap, now)
-		unstarted := (!snap.FiveHourRunning || !snap.FiveHourResetAt.After(now)) && !tracker.IsPendingStart(authID, snap, now)
+		pendingStart := tracker.IsPendingStart(authID, snap, now)
+		unstarted := (!snap.FiveHourRunning || !snap.FiveHourResetAt.After(now)) && !pendingStart
+		out.BurnRatePerHour = burn
+		out.PendingStart = pendingStart
+		out.UnstartedFiveHour = unstarted
 		if unstarted {
 			dhEff := min(fiveHourWindowDuration.Hours(), dw)
 			rTarget := 1.0 / max(0.25, dhEff)
 			rho := burn / rTarget
-			m5h = fiveHourUnstartedStartBonus * fiveHourPacingFactor(rho)
+			out.TargetRatePerHour = rTarget
+			out.PacingRho = rho
+			out.M5h = fiveHourUnstartedStartBonus * fiveHourPacingFactor(rho)
 		} else {
 			dh := fiveHourWindowDuration.Hours()
 			hRem := 1.0
@@ -409,22 +433,32 @@ func scoreWeeklyCohortCandidate(tracker *quotaBurnTracker, authID string, snap b
 			targetHorizon := max(0.25, dhEff-fiveHourFinishLeadHours)
 			rTarget := hRem / targetHorizon
 			rho := burn / max(0.01, rTarget)
-			m5h = fiveHourPacingFactor(rho)
+			m5h := fiveHourPacingFactor(rho)
 
 			// Protect brand-new sticky sessions from landing on an account with
 			// tiny 5h headroom while substantial time remains before 5h reset.
 			if hRem < fiveHourTinyHeadroomThreshold && dhEff > fiveHourTinyHeadroomHorizon {
 				m5h *= max(0.05, hRem/fiveHourTinyHeadroomThreshold)
+				out.TinyHeadroomScaled = true
 			}
 
 			// Gently prefer finishing an under-paced 5h window that resets soon
 			// so its usage approaches 0 right before 5h renewal.
 			if rho < 0.85 && hRem >= fiveHourTinyHeadroomThreshold && dhEff < fiveHourFinishingSoonHorizon {
 				m5h *= 1.0 + fiveHourFinishingSoonMaxBoost*(1.0-dhEff/fiveHourFinishingSoonHorizon)*(1.0-rho)
+				out.FinishingSoonBoosted = true
 			}
+			out.TargetRatePerHour = rTarget
+			out.PacingRho = rho
+			out.M5h = m5h
 		}
 	}
-	return uDeadline * m5h
+	out.Score = out.UDeadline * out.M5h
+	return out
+}
+
+func scoreWeeklyCohortCandidate(tracker *quotaBurnTracker, authID string, snap budgetWindowSnapshot, minReset, now time.Time) float64 {
+	return evaluateWeeklyCohortScore(tracker, authID, snap, minReset, now).Score
 }
 
 // fiveHourPacingFactor smoothly maps rho = observedBurnRate / targetSustainableRate
