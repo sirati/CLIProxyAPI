@@ -1990,7 +1990,14 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 
 	// Explicit harness identities are absolute authority. The LCP matcher is only
 	// consulted when no header, body, or execution-session identity is present.
-	explicitID, explicitFallbackID, explicitAliasIDs := extractExplicitSessionIDsWithAliases(opts.Headers, opts.OriginalRequest, opts.Metadata)
+	// Passthrough relay requests carry their own per-instance session header and
+	// must never have their relayed body inspected for direct-Gemini agy:<uuid>
+	// conversation IDs.
+	sessionPayload := opts.OriginalRequest
+	if opts.Passthrough != nil {
+		sessionPayload = nil
+	}
+	explicitID, explicitFallbackID, explicitAliasIDs := extractExplicitSessionIDsWithAliases(opts.Headers, sessionPayload, opts.Metadata)
 	if explicitID == "" {
 		if auth, handled, errLCP := s.pickLCP(ctx, provider, model, opts, auths, entry, &reservation, isKeepalive, canPropagateSelectionID); handled || errLCP != nil {
 			return auth, errLCP
@@ -2017,7 +2024,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	isExplicitSession := explicitID != ""
 	primaryID, fallbackID := explicitID, explicitFallbackID
 	if primaryID == "" {
-		primaryID, fallbackID = extractSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
+		primaryID, fallbackID = extractSessionIDs(opts.Headers, sessionPayload, opts.Metadata)
 	}
 	var aliasIDs []string
 	if primaryID != "" {
@@ -4216,7 +4223,11 @@ func (s *SessionAffinitySelector) onResultWithExplicitBinding(res Result) (*expl
 		return nil, false
 	}
 
-	explicitID, explicitFallbackID, explicitAliasIDs := extractExplicitSessionIDsWithAliases(res.Options.Headers, res.Options.OriginalRequest, res.Options.Metadata)
+	resPayload := res.Options.OriginalRequest
+	if res.Options.Passthrough != nil {
+		resPayload = nil
+	}
+	explicitID, explicitFallbackID, explicitAliasIDs := extractExplicitSessionIDsWithAliases(res.Options.Headers, resPayload, res.Options.Metadata)
 	if explicitID != "" {
 		explicitID = cliproxysession.BoundSessionIdentity(explicitID)
 		if explicitFallbackID != "" {

@@ -403,13 +403,15 @@ func (e *AntigravityExecutor) sendPassthrough(ctx context.Context, call *antigra
 				return nil, retErr
 			}
 		}
-		if retryable, retryAfter := e.shouldAntigravitySameAuthMicroRetry(ctx, call.auth, httpResp.StatusCode, httpResp.Header, decoded); retryable && attempt < helps.AntigravityMaxTPURetriesFor(ctx) {
-			backoff := helps.AntigravityTPURetryBackoff(attempt, retryAfter)
-			log.Debugf("antigravity relay: same-auth micro-retry %d/%d on status %d (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, httpResp.StatusCode, backoff)
-			if errSleep := antigravityTPURetrySleep(ctx, backoff); errSleep != nil {
-				return nil, errSleep
+		if !antigravity.IsAntigravityTransientNotFoundError(httpResp.StatusCode, decoded) {
+			if retryable, retryAfter := e.shouldAntigravitySameAuthMicroRetry(ctx, call.auth, httpResp.StatusCode, httpResp.Header, decoded); retryable && attempt < helps.AntigravityMaxTPURetriesFor(ctx) {
+				backoff := helps.AntigravityTPURetryBackoff(attempt, retryAfter)
+				log.Debugf("antigravity relay: same-auth micro-retry %d/%d on status %d (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetriesFor(ctx), httpResp.StatusCode, backoff)
+				if errSleep := antigravityTPURetrySleep(ctx, backoff); errSleep != nil {
+					return nil, errSleep
+				}
+				continue
 			}
-			continue
 		}
 		var failedAICode []string
 		if usingAICode {

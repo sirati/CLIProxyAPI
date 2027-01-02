@@ -2843,7 +2843,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 						if !eligibility.allows(cand, model) {
 							continue
 						}
-						if modelKey != "" && !m.authSupportsRouteModel(registryRef, cand, model) {
+						if modelKey != "" && !m.authServesRouteModel(ctx, registryRef, cand, model) {
 							continue
 						}
 						liveAffinity = append(liveAffinity, cand)
@@ -3435,7 +3435,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 						if !eligibility.allows(cand, model) {
 							continue
 						}
-						if modelKey != "" && !m.authSupportsRouteModel(registryRef, cand, model) {
+						if modelKey != "" && !m.authServesRouteModel(ctx, registryRef, cand, model) {
 							continue
 						}
 						liveAffinity = append(liveAffinity, cand)
