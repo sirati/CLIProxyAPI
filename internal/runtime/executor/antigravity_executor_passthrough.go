@@ -17,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -161,6 +162,11 @@ func (e *AntigravityExecutor) executePassthroughStream(ctx context.Context, auth
 	if errSend != nil {
 		return nil, errSend
 	}
+	if call.pt != nil {
+		ptMeta := *call.pt
+		ptMeta.Body = nil
+		call.pt = &ptMeta
+	}
 	encoding := httpResp.Header.Get("Content-Encoding")
 	publishCtx := context.WithoutCancel(ctx)
 	// failure and thought-signature/project recording run synchronously on the
@@ -170,38 +176,65 @@ func (e *AntigravityExecutor) executePassthroughStream(ctx context.Context, auth
 	var lastReadErr error
 	var bytesRead int64
 	observed := false
-	body := helps.ObserveRelayBody(httpResp.Body, func(copied []byte, complete bool) {
-		observed = true
-		decoded, ok := helps.DecodeRelayBody(copied, encoding)
-		if !ok {
-			if call.generate {
-				logAntigravityRelayDecodeFailure(call, httpResp.Header, encoding, len(copied), complete, lastReadErr, ctx.Err())
+	var body io.ReadCloser
+	if call.generate {
+		sigScope := ""
+		if call.auth != nil {
+			sigScope = antigravitySignatureOwnershipScope(call.auth)
+		}
+		body = helps.ObserveRelaySSEStream(httpResp.Body, helps.RelaySSEObserverOptions{
+			ContentEncoding: encoding,
+			SignatureCtx:    publishCtx,
+			SignatureScope:  sigScope,
+		}, func(obs helps.RelaySSEObservation) {
+			observed = true
+			if !obs.DecodeOK {
+				logAntigravityRelayDecodeFailure(call, httpResp.Header, encoding, int(obs.RawBytes), obs.Complete, lastReadErr, ctx.Err())
+				return
 			}
-			return
-		}
-		if call.generate && call.auth != nil {
-			helps.RecordRelayResponseThoughtSignatures(publishCtx, antigravitySignatureOwnershipScope(call.auth), decoded, true)
-		}
-		// Inspect for in-band error frames even when !complete: clients such as
-		// agy abort and close the stream immediately upon receiving an SSE error
-		// event, cancelling ctx before upstream reaches io.EOF.
-		failure = e.passthroughInBandError(publishCtx, call, httpResp.Header, decoded, complete)
-		if !complete {
-			if failure != nil {
-				if call.generate && call.reporter != nil {
-					detail, _ := helps.RelayUsage(decoded, call.stream)
-					call.reporter.PublishFailureWithDetail(publishCtx, detail, *failure)
+			if obs.ErrorFrame != nil {
+				failure = e.classifyPassthroughInBandErrorFrame(publishCtx, call, httpResp.Header, obs.ErrorFrame, obs.Usage, obs.HasUsage, obs.Complete)
+			}
+			if !obs.Complete {
+				if failure != nil {
+					if call.reporter != nil {
+						call.reporter.PublishFailureWithDetail(publishCtx, obs.Usage, *failure)
+					}
+				} else {
+					logAntigravityRelayIncompleteStream(call, httpResp.Header, httpResp.Trailer, encoding, int(obs.RawBytes), lastReadErr, ctx.Err())
 				}
-			} else if call.generate {
-				logAntigravityRelayIncompleteStream(call, httpResp.Header, httpResp.Trailer, encoding, len(copied), lastReadErr, ctx.Err())
+				return
 			}
-			return
-		}
-		if failure == nil && call.generate {
-			logAntigravityRelayGRPCErrorTrailer(call, httpResp.Header, httpResp.Trailer)
-		}
-		e.observePassthroughAnswer(publishCtx, call, decoded, failure)
-	})
+			if failure == nil {
+				logAntigravityRelayGRPCErrorTrailer(call, httpResp.Header, httpResp.Trailer)
+			}
+			if call.reporter == nil {
+				return
+			}
+			if failure != nil {
+				call.reporter.PublishFailureWithDetail(publishCtx, obs.Usage, *failure)
+				return
+			}
+			if obs.HasUsage {
+				call.reporter.Publish(publishCtx, obs.Usage)
+				return
+			}
+			call.reporter.EnsurePublished(publishCtx)
+		})
+	} else {
+		body = helps.ObserveRelayBody(httpResp.Body, func(copied []byte, complete bool) {
+			observed = true
+			decoded, ok := helps.DecodeRelayBody(copied, encoding)
+			if !ok {
+				return
+			}
+			failure = e.passthroughInBandError(publishCtx, call, httpResp.Header, decoded, complete)
+			if !complete {
+				return
+			}
+			e.observePassthroughAnswer(publishCtx, call, decoded, failure)
+		})
+	}
 	out := make(chan cliproxyexecutor.StreamChunk)
 	releaseOwned = true
 	go func() {
@@ -370,11 +403,12 @@ func (e *AntigravityExecutor) sendPassthrough(ctx context.Context, call *antigra
 			return nil, errReq
 		}
 		cliproxyauth.RecordAntigravityBusinessExecutionAttempt(ctx, antigravityAuthID(call.auth))
-		httpResp, errDo := traced.Do(httpReq)
+		httpResp, errDo := (helps.StreamRequestClient{Client: &traced}).Do(httpReq)
 		if errDo != nil {
 			return nil, errDo
 		}
 		if httpResp.StatusCode < http.StatusBadRequest {
+			httpResp.Request = nil
 			return httpResp, nil
 		}
 		raw, errRead := io.ReadAll(io.LimitReader(httpResp.Body, antigravityPassthroughErrorBodyLimit))
@@ -551,12 +585,28 @@ func (e *AntigravityExecutor) passthroughInBandError(ctx context.Context, call *
 	if frame == nil {
 		return nil
 	}
+	detail, hasUsage := helps.RelayUsage(body, call.stream)
+	return e.classifyPassthroughInBandErrorFrame(ctx, call, header, frame, detail, hasUsage, complete)
+}
+
+func (e *AntigravityExecutor) classifyPassthroughInBandErrorFrame(
+	ctx context.Context,
+	call *antigravityPassthroughCall,
+	header http.Header,
+	frame []byte,
+	detail usage.Detail,
+	hasUsage bool,
+	complete bool,
+) *statusErr {
+	if !call.generate || len(frame) == 0 {
+		return nil
+	}
 	errorResult, okErr := extractAntigravityInBandError(frame)
 	if !okErr {
 		return nil
 	}
 	status := antigravityInBandErrorStatusCode(errorResult)
-	logAntigravityRelayInBandError(call, header, status, frame, body, complete)
+	logAntigravityRelayInBandError(call, header, status, frame, detail, hasUsage, complete)
 	failure := e.applyAntigravityRiskGuards(ctx, call.auth, newAntigravityStatusErr(status, frame))
 	return &failure
 }
@@ -583,7 +633,7 @@ func appendAntigravityRelayHeaderDiagnostics(details []string, header http.Heade
 	return details
 }
 
-func logAntigravityRelayInBandError(call *antigravityPassthroughCall, header http.Header, errorStatus int, frame, fullBody []byte, complete bool) {
+func logAntigravityRelayInBandError(call *antigravityPassthroughCall, header http.Header, errorStatus int, frame []byte, detail usage.Detail, hasUsage bool, complete bool) {
 	rpcStatus, summary := helps.CompactRelayErrorSummary(frame, antigravityRelayErrorLogLimit)
 	details := []string{
 		fmt.Sprintf("api=%s", call.pt.API),
@@ -598,7 +648,7 @@ func logAntigravityRelayInBandError(call *antigravityPassthroughCall, header htt
 	if rpcStatus != "" {
 		details = append(details, fmt.Sprintf("rpc_status=%s", rpcStatus))
 	}
-	if detail, ok := helps.RelayUsage(fullBody, call.stream); ok {
+	if hasUsage {
 		details = append(details,
 			fmt.Sprintf("input_tokens=%d", detail.InputTokens),
 			fmt.Sprintf("cached_tokens=%d", detail.CachedTokens),

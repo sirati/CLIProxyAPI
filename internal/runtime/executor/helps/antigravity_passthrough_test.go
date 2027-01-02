@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
+	"io"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -670,5 +671,351 @@ func TestPrepareAntigravityRelayRequest_SingleSignaturePassOnSameAccountAndRespo
 	}
 	if got := counting.casCalls.Load(); got != 2 {
 		t.Fatalf("signature KVCompareAndSwap calls = %d, want 2 (1 per unique sig)", got)
+	}
+}
+
+func TestObserveRelaySSEStream_UncompressedUsageSignaturesAndError(t *testing.T) {
+	baseStore, errOpen := kvstore.OpenBoltStore(
+		filepath.Join(t.TempDir(), "sse-stream-obs.db"),
+		kvstore.WithSweepInterval(0),
+		kvstore.WithTTLRefreshThreshold(0.5),
+	)
+	if errOpen != nil {
+		t.Fatal(errOpen)
+	}
+	t.Cleanup(func() { _ = baseStore.Close() })
+
+	counting := &countingSigKVClient{KVClient: baseStore}
+	prevHome := kvstore.RegisterHomeProvider(func() (kvstore.KVClient, bool, error) {
+		return counting, true, nil
+	})
+	t.Cleanup(func() { kvstore.RegisterHomeProvider(prevHome) })
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+
+	const scope = "antigravity:sse-stream-uncompressed"
+	sig1 := signaturetest.AntigravityCAQSWithChannel(801)
+	sig2 := signaturetest.AntigravityCAQSWithChannel(802)
+
+	streamPayload := strings.Join([]string{
+		`data: {"response":{"candidates":[{"content":{"parts":[{"thoughtSignature":"` + sig1 + `"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}}}`,
+		"",
+		`data: {"response":{"candidates":[{"content":{"parts":[{"thoughtSignature":"` + sig1 + `"},{"thoughtSignature":"` + sig2 + `"}]}}],"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":4,"candidatesTokenCount":25,"totalTokenCount":35}}}`,
+		"",
+		`data: {`,
+		`data:   "error": {`,
+		`data:     "code": 400,`,
+		`data:     "status": "INVALID_ARGUMENT",`,
+		`data:     "message": "multiline stream error"`,
+		`data:   }`,
+		`data: }`,
+		"",
+	}, "\n")
+
+	var gotObs RelaySSEObservation
+	var called bool
+	var sigsRecordedBeforeReturn bool
+	wrapped := ObserveRelaySSEStream(io.NopCloser(strings.NewReader(streamPayload)), RelaySSEObserverOptions{
+		SignatureCtx:   context.Background(),
+		SignatureScope: scope,
+	}, func(obs RelaySSEObservation) {
+		called = true
+		gotObs = obs
+		sigsRecordedBeforeReturn = counting.setCalls.Load() == 2
+	})
+
+	// Read in tiny odd-sized pieces to exercise partial line buffering across chunk boundaries.
+	var forwarded bytes.Buffer
+	buf := make([]byte, 17)
+	for {
+		n, errRead := wrapped.Read(buf)
+		if n > 0 {
+			forwarded.Write(buf[:n])
+		}
+		if errRead == io.EOF {
+			break
+		}
+		if errRead != nil {
+			t.Fatalf("wrapped.Read error = %v", errRead)
+		}
+	}
+	if !called {
+		t.Fatal("done callback did not run synchronously before Read returned io.EOF")
+	}
+	if !sigsRecordedBeforeReturn {
+		t.Fatalf("expected 2 deduplicated signature writes before EOF callback, got %d", counting.setCalls.Load())
+	}
+	if forwarded.String() != streamPayload {
+		t.Fatalf("forwarded bytes mismatch: len=%d want=%d", forwarded.Len(), len(streamPayload))
+	}
+	if !gotObs.DecodeOK || !gotObs.Complete {
+		t.Fatalf("expected DecodeOK && Complete, got %+v", gotObs)
+	}
+	if !gotObs.HasUsage || gotObs.Usage.InputTokens != 10 || gotObs.Usage.CachedTokens != 4 || gotObs.Usage.OutputTokens != 25 || gotObs.Usage.TotalTokens != 35 {
+		t.Fatalf("unexpected final usage: has=%v usage=%+v", gotObs.HasUsage, gotObs.Usage)
+	}
+	if gotObs.ErrorFrame == nil || !strings.Contains(string(gotObs.ErrorFrame), `"multiline stream error"`) {
+		t.Fatalf("unexpected ErrorFrame: %q", string(gotObs.ErrorFrame))
+	}
+	if !cache.HasAntigravityCredentialSignatureContext(context.Background(), scope, sig1) ||
+		!cache.HasAntigravityCredentialSignatureContext(context.Background(), scope, sig2) {
+		t.Fatal("expected both thought signatures to be recorded in ownership cache")
+	}
+}
+
+func TestObserveRelaySSEStream_CompressedAndTruncatedGzip(t *testing.T) {
+	const sample = "data: {\"response\":{\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":42,\"totalTokenCount\":142}}}\n\n" +
+		"data: {\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"bad stream\"}}\n\n"
+
+	encode := func(t *testing.T, enc string, truncate bool) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		switch enc {
+		case "gzip":
+			w := gzip.NewWriter(&buf)
+			_, _ = w.Write([]byte(sample))
+			if truncate {
+				if err := w.Flush(); err != nil {
+					t.Fatalf("gzip Flush: %v", err)
+				}
+			} else {
+				_ = w.Close()
+			}
+		case "deflate":
+			w := zlib.NewWriter(&buf)
+			_, _ = w.Write([]byte(sample))
+			_ = w.Close()
+		case "br":
+			w := brotli.NewWriter(&buf)
+			_, _ = w.Write([]byte(sample))
+			_ = w.Close()
+		case "zstd":
+			w, err := zstd.NewWriter(&buf)
+			if err != nil {
+				t.Fatalf("zstd.NewWriter: %v", err)
+			}
+			_, _ = w.Write([]byte(sample))
+			_ = w.Close()
+		default:
+			t.Fatalf("unknown encoding %q", enc)
+		}
+		return buf.Bytes()
+	}
+
+	for _, enc := range []string{"gzip", "deflate", "br", "zstd"} {
+		t.Run(enc, func(t *testing.T) {
+			raw := encode(t, enc, false)
+			var gotObs RelaySSEObservation
+			var called bool
+			wrapped := ObserveRelaySSEStream(io.NopCloser(bytes.NewReader(raw)), RelaySSEObserverOptions{
+				ContentEncoding: enc,
+			}, func(obs RelaySSEObservation) {
+				called = true
+				gotObs = obs
+			})
+			out, errRead := io.ReadAll(wrapped)
+			if errRead != nil {
+				t.Fatalf("ReadAll(%s): %v", enc, errRead)
+			}
+			if !bytes.Equal(out, raw) {
+				t.Fatalf("raw stream bytes altered for %s", enc)
+			}
+			if !called || !gotObs.DecodeOK || !gotObs.Complete {
+				t.Fatalf("%s: called=%v obs=%+v", enc, called, gotObs)
+			}
+			if !gotObs.HasUsage || gotObs.Usage.OutputTokens != 42 {
+				t.Fatalf("%s: unexpected usage %+v (has=%v)", enc, gotObs.Usage, gotObs.HasUsage)
+			}
+			if gotObs.ErrorFrame == nil || !strings.Contains(string(gotObs.ErrorFrame), "INVALID_ARGUMENT") {
+				t.Fatalf("%s: unexpected ErrorFrame %q", enc, string(gotObs.ErrorFrame))
+			}
+		})
+	}
+
+	t.Run("truncated flushed gzip closed before EOF", func(t *testing.T) {
+		raw := encode(t, "gzip", true)
+		// Deliver raw bytes once, then block/abort by closing before EOF.
+		pr, pw := io.Pipe()
+		go func() {
+			_, _ = pw.Write(raw)
+		}()
+		var gotObs RelaySSEObservation
+		var called bool
+		wrapped := ObserveRelaySSEStream(pr, RelaySSEObserverOptions{
+			ContentEncoding: "gzip",
+		}, func(obs RelaySSEObservation) {
+			called = true
+			gotObs = obs
+		})
+		buf := make([]byte, len(raw))
+		if _, errRead := io.ReadFull(wrapped, buf); errRead != nil {
+			t.Fatalf("ReadFull truncated gzip: %v", errRead)
+		}
+		if errClose := wrapped.Close(); errClose != nil {
+			t.Fatalf("Close truncated gzip: %v", errClose)
+		}
+		_ = pw.Close()
+		if !called {
+			t.Fatal("done callback did not run synchronously on Close")
+		}
+		if !gotObs.DecodeOK || gotObs.Complete {
+			t.Fatalf("expected DecodeOK=true Complete=false, got %+v", gotObs)
+		}
+		if !gotObs.HasUsage || gotObs.Usage.OutputTokens != 42 {
+			t.Fatalf("expected usage from flushed gzip frame, got has=%v usage=%+v", gotObs.HasUsage, gotObs.Usage)
+		}
+		if gotObs.ErrorFrame == nil || !strings.Contains(string(gotObs.ErrorFrame), "INVALID_ARGUMENT") {
+			t.Fatalf("expected error frame from flushed gzip frame, got %q", string(gotObs.ErrorFrame))
+		}
+	})
+}
+
+func TestObserveRelaySSEStream_InvalidCompressedStreamDoesNotFailClientRead(t *testing.T) {
+	garbage := bytes.Repeat([]byte("not-actually-gzip-data-"), 2000)
+	var gotObs RelaySSEObservation
+	var called bool
+	wrapped := ObserveRelaySSEStream(io.NopCloser(bytes.NewReader(garbage)), RelaySSEObserverOptions{
+		ContentEncoding: "gzip",
+	}, func(obs RelaySSEObservation) {
+		called = true
+		gotObs = obs
+	})
+	out, errRead := io.ReadAll(wrapped)
+	if errRead != nil {
+		t.Fatalf("ReadAll must not fail on invalid gzip payload: %v", errRead)
+	}
+	if !bytes.Equal(out, garbage) {
+		t.Fatal("client did not receive verbatim raw bytes on invalid compressed stream")
+	}
+	if !called || gotObs.DecodeOK || !gotObs.Complete || gotObs.RawBytes != int64(len(garbage)) {
+		t.Fatalf("unexpected obs on invalid gzip: called=%v obs=%+v", called, gotObs)
+	}
+}
+
+type chunkedRepeatReader struct {
+	chunks    [][]byte
+	idx       int
+	offset    int
+	repeatCnt int
+	repeatIdx int
+	repeatBuf []byte
+	tail      []byte
+	tailOff   int
+}
+
+func (r *chunkedRepeatReader) Read(p []byte) (int, error) {
+	if r.repeatIdx < r.repeatCnt {
+		rem := r.repeatBuf[r.offset:]
+		n := copy(p, rem)
+		r.offset += n
+		if r.offset >= len(r.repeatBuf) {
+			r.offset = 0
+			r.repeatIdx++
+		}
+		return n, nil
+	}
+	if r.tailOff < len(r.tail) {
+		n := copy(p, r.tail[r.tailOff:])
+		r.tailOff += n
+		return n, nil
+	}
+	return 0, io.EOF
+}
+
+func (r *chunkedRepeatReader) Close() error { return nil }
+
+func TestObserveRelaySSEStream_LargeStreamBoundedMemory(t *testing.T) {
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+
+	const scope = "antigravity:sse-large-stream"
+	sig := signaturetest.AntigravityCAQSWithChannel(803)
+	// Each repeated SSE event is ~4 KiB; 6144 repetitions = ~24 MiB (> old 16 MiB relayCopyLimit).
+	fillerChunk := []byte(`data: {"response":{"candidates":[{"content":{"parts":[{"text":"` + strings.Repeat("x", 4000) + `"}]}}]}}` + "\n\n")
+	tailChunk := []byte(`data: {"response":{"candidates":[{"content":{"parts":[{"thoughtSignature":"` + sig + `"}]}}],"usageMetadata":{"promptTokenCount":500,"candidatesTokenCount":999,"totalTokenCount":1499}}}` + "\n\n")
+
+	reader := &chunkedRepeatReader{
+		repeatBuf: fillerChunk,
+		repeatCnt: 6144,
+		tail:      tailChunk,
+	}
+
+	var gotObs RelaySSEObservation
+	wrapped := ObserveRelaySSEStream(reader, RelaySSEObserverOptions{
+		SignatureCtx:   context.Background(),
+		SignatureScope: scope,
+	}, func(obs RelaySSEObservation) {
+		gotObs = obs
+	})
+
+	buf := make([]byte, 32<<10)
+	var totalRead int64
+	for {
+		n, errRead := wrapped.Read(buf)
+		totalRead += int64(n)
+		if errRead == io.EOF {
+			break
+		}
+		if errRead != nil {
+			t.Fatalf("Read large stream: %v", errRead)
+		}
+	}
+
+	if totalRead <= relayCopyLimit {
+		t.Fatalf("test stream len = %d, want > %d", totalRead, relayCopyLimit)
+	}
+	if !gotObs.DecodeOK || !gotObs.Complete || !gotObs.HasUsage || gotObs.Usage.OutputTokens != 999 {
+		t.Fatalf("large stream observation failed: %+v", gotObs)
+	}
+	if !cache.HasAntigravityCredentialSignatureContext(context.Background(), scope, sig) {
+		t.Fatal("expected thought signature at >24 MiB offset to be recorded")
+	}
+	obsBody, ok := wrapped.(*relayObservedSSEBody)
+	if !ok {
+		t.Fatalf("unexpected wrapper type %T", wrapped)
+	}
+	if cap(obsBody.parser.lineBuf) > relayStreamRetainLineCap {
+		t.Fatalf("lineBuf retained oversized cap=%d (> %d)", cap(obsBody.parser.lineBuf), relayStreamRetainLineCap)
+	}
+}
+
+func TestObserveRelaySSEStream_OversizedSingleLineSkippedCleanly(t *testing.T) {
+	// Construct a >4 MiB single SSE data line followed by a normal usageMetadata line.
+	oversizedPrefix := []byte(`data: {"response":{"candidates":[{"content":{"parts":[{"text":"`)
+	oversizedChunk := bytes.Repeat([]byte("A"), 64<<10)
+	oversizedSuffix := []byte(`"}]}}]}}` + "\n\n")
+	validLine := []byte(`data: {"response":{"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":34,"totalTokenCount":46}}}` + "\n\n")
+
+	var stream bytes.Buffer
+	stream.Write(oversizedPrefix)
+	for range 70 { // 70 * 64 KiB = 4.48 MiB > relayStreamMaxEventBytes (4 MiB)
+		stream.Write(oversizedChunk)
+	}
+	stream.Write(oversizedSuffix)
+	stream.Write(validLine)
+
+	var gotObs RelaySSEObservation
+	wrapped := ObserveRelaySSEStream(io.NopCloser(bytes.NewReader(stream.Bytes())), RelaySSEObserverOptions{}, func(obs RelaySSEObservation) {
+		gotObs = obs
+	})
+
+	// Read in 32 KiB chunks to exercise multi-chunk oversized skipping.
+	buf := make([]byte, 32<<10)
+	var total int64
+	for {
+		n, errRead := wrapped.Read(buf)
+		total += int64(n)
+		if errRead == io.EOF {
+			break
+		}
+		if errRead != nil {
+			t.Fatalf("Read oversized line stream: %v", errRead)
+		}
+	}
+	if total != int64(stream.Len()) {
+		t.Fatalf("read total = %d, want %d", total, stream.Len())
+	}
+	if !gotObs.DecodeOK || !gotObs.Complete || !gotObs.HasUsage || gotObs.Usage.OutputTokens != 34 {
+		t.Fatalf("expected valid line after >4 MiB line to be observed, got %+v", gotObs)
 	}
 }

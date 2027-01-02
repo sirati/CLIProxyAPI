@@ -1780,3 +1780,58 @@ func TestRequestLoggingMiddlewareReleasesMemoryOnStreaming200AndMarksMidStreamEr
 		}
 	}
 }
+
+func TestReleaseDeferredRequestBodyFreesMemoryAndKeepsCompletionState(t *testing.T) {
+	logsDir := t.TempDir()
+	logger := logging.NewFileRequestLogger(false, logsDir, "", 10)
+	payload := bytes.Repeat([]byte("R"), 2<<20)
+
+	var (
+		lenBefore     int
+		lenAfter      int
+		capAfter      int
+		completeAfter bool
+		connHdr       string
+	)
+
+	router := gin.New()
+	router.Use(RequestLoggingMiddleware(logger))
+	router.POST("/agy/test/v1internal:streamGenerateContent", func(c *gin.Context) {
+		if _, errRead := io.ReadAll(c.Request.Body); errRead != nil {
+			t.Errorf("read request body: %v", errRead)
+			return
+		}
+		capture, ok := c.Request.Body.(*deferredRequestBodyCapture)
+		if !ok || capture == nil {
+			t.Error("expected deferredRequestBodyCapture")
+			return
+		}
+		lenBefore = capture.memBuf.Len()
+		ReleaseDeferredRequestBody(c)
+		lenAfter = capture.memBuf.Len()
+		capAfter = capture.memBuf.Cap()
+		completeAfter = capture.isComplete()
+		c.Header("Content-Type", "application/octet-stream")
+		c.Writer.WriteHeader(http.StatusOK)
+		_, _ = c.Writer.Write([]byte("ok"))
+		connHdr = c.Writer.Header().Get("Connection")
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/agy/test/v1internal:streamGenerateContent", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if lenBefore != len(payload) {
+		t.Fatalf("memBuf len before ReleaseDeferredRequestBody = %d, want %d", lenBefore, len(payload))
+	}
+	if lenAfter != 0 || capAfter != 0 {
+		t.Fatalf("memBuf not freed after ReleaseDeferredRequestBody: len=%d cap=%d", lenAfter, capAfter)
+	}
+	if !completeAfter {
+		t.Fatal("expected capture.isComplete() to remain true after ReleaseDeferredRequestBody")
+	}
+	if strings.EqualFold(connHdr, "close") {
+		t.Fatalf("unexpected Connection: close header after ReleaseDeferredRequestBody")
+	}
+}

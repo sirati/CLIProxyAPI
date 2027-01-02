@@ -520,6 +520,18 @@ in
       description = "Extra environment variables for cliproxyapi.service inside the container.";
     };
 
+    goMemLimit = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = "768MiB";
+      example = "512MiB";
+      description = ''
+        Soft Go memory limit (GOMEMLIMIT) passed to cliproxyapi.service inside the
+        container so Go scavenges idle heap spans after burst spikes instead of
+        retaining 2.2x peak heap. Set to null to disable GOMEMLIMIT. Explicit
+        GOMEMLIMIT in services.cliproxyapi-container.environment overrides this option.
+      '';
+    };
+
     # External CLIs that CLIProxyAPI features run inside the container
     # (routing.codex-weekly-starter, routing.gemini-weekly-starter,
     # routing.agy-3p-weekly-starter, routing.agy-usage-polling). None is
@@ -697,6 +709,9 @@ in
             environment =
               lib.optionalAttrs cfg.seamlessUpgrade {
                 CLIPROXY_HANDOFF_SOCKET = handoffSocket;
+              }
+              // lib.optionalAttrs (cfg.goMemLimit != null && cfg.goMemLimit != "") {
+                GOMEMLIMIT = cfg.goMemLimit;
               }
               // cfg.environment
               // lib.optionalAttrs (cfg.managementPanel != null) {

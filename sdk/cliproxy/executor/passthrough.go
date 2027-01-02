@@ -27,6 +27,12 @@ type PassthroughRequest struct {
 	Header http.Header
 	// Body is the client's request body.
 	Body []byte
+	// CascadeID, RootCascadeID, and SessionID cache the conversation identifiers
+	// extracted from Body so long-lived streaming result hooks can drop Body once
+	// streaming starts without losing conversation, generate, or ban tracking.
+	CascadeID     string
+	RootCascadeID string
+	SessionID     string
 	// Response, when set, receives the status and headers of the upstream
 	// answer the executor returns as a success.
 	Response func(status int, header http.Header)

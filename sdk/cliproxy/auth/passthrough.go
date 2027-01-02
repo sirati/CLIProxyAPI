@@ -141,6 +141,19 @@ func passthroughSessionKey(opts cliproxyexecutor.Options) string {
 	return cliproxysession.BoundSessionIdentity(primaryID)
 }
 
+func passthroughConversationIDs(pt *cliproxyexecutor.PassthroughRequest) (cascadeID, rootCascadeID, sessionID string) {
+	if pt == nil {
+		return "", "", ""
+	}
+	if pt.CascadeID != "" || pt.RootCascadeID != "" || pt.SessionID != "" {
+		return pt.CascadeID, pt.RootCascadeID, pt.SessionID
+	}
+	if len(pt.Body) == 0 {
+		return "", "", ""
+	}
+	return antigravityrelay.ExtractConversationIDs(pt.Body)
+}
+
 // recordPassthroughSessionState persists active passthrough session bindings
 // and terminal-ban tombstones in KV so proxy restarts and restarted agy
 // processes keep active sessions sticky and never move a suspended session or
@@ -150,16 +163,17 @@ func (m *Manager) recordPassthroughSessionState(res Result) {
 		return
 	}
 	sessionKey := passthroughSessionKey(res.Options)
+	cascadeID, rootCascadeID, sessionID := passthroughConversationIDs(res.Options.Passthrough)
 	isGenerate := res.Options.Passthrough.API != antigravityrelay.APIUserinfo &&
 		antigravityrelay.GenerateMethod(res.Options.Passthrough.Call)
 	if res.Success {
 		if sessionKey != "" {
 			antigravityrelay.RecordSessionBinding(sessionKey, res.AuthID)
 		}
-		antigravityrelay.RecordConversationBinding(res.Options.Passthrough.Body, res.AuthID)
+		antigravityrelay.RecordConversationBindingIDs(cascadeID, rootCascadeID, sessionID, res.AuthID)
 		if isGenerate {
-			antigravityrelay.RecordGenerateBinding(sessionKey, res.Options.Passthrough.Body, res.AuthID, passthroughNow())
-			antigravityrelay.ClearSwitchoverGate(sessionKey, res.Options.Passthrough.Body)
+			antigravityrelay.RecordGenerateBindingIDs(sessionKey, cascadeID, rootCascadeID, sessionID, res.AuthID, passthroughNow())
+			antigravityrelay.ClearSwitchoverGateIDs(sessionKey, cascadeID, sessionID)
 		}
 		return
 	}
@@ -167,7 +181,7 @@ func (m *Manager) recordPassthroughSessionState(res Result) {
 		if sessionKey != "" {
 			antigravityrelay.RecordSessionBinding(sessionKey, res.AuthID)
 		}
-		antigravityrelay.RecordSuspendedSession(sessionKey, res.Options.Passthrough.Body, res.AuthID)
+		antigravityrelay.RecordSuspendedSessionIDs(sessionKey, cascadeID, rootCascadeID, sessionID, res.AuthID)
 	}
 }
 

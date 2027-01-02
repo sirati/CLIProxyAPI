@@ -26,6 +26,7 @@ const (
 	maxDeferredErrorRequestBodyBytes           int64  = 32 << 20 // 32 MiB
 	maxCapturedZstdWindowBytes                        = 8 << 20  // 8 MiB: covers every zstd level up to 19
 	authenticatedRequestBodyCapturerContextKey string = "CPA_AUTHENTICATED_REQUEST_BODY_CAPTURER"
+	deferredRequestBodyCaptureContextKey       string = "CPA_DEFERRED_REQUEST_BODY_CAPTURE"
 )
 
 // RequestLoggingMiddleware creates a Gin middleware that logs HTTP requests and responses.
@@ -75,11 +76,15 @@ func RequestLoggingMiddleware(logger logging.RequestLogger) gin.HandlerFunc {
 		c.Writer = wrapper
 		attachRequestLogSources(c, logger, loggerEnabled && hasMatchedRoute)
 		deferredCapture := attachDeferredRequestBodyCapture(c.Request, logger, requestInfo, false, false)
+		if !loggerEnabled && deferredCapture != nil {
+			c.Set(deferredRequestBodyCaptureContextKey, deferredCapture)
+		}
 		if captureBody {
 			c.Set(authenticatedRequestBodyCapturerContextKey, func() {
 				if deferredCapture != nil && deferredCapture.bytesRead == 0 {
 					c.Request.Body = deferredCapture.body
 					requestInfo.deferredBodyCapture = nil
+					c.Set(deferredRequestBodyCaptureContextKey, nil)
 					deferredCapture.Cleanup()
 					deferredCapture = nil
 				}
@@ -237,6 +242,24 @@ func (c *deferredRequestBodyCapture) ReleaseMemoryForStreamingOK() {
 	c.releasedForStreamingOK = true
 	c.finished = true
 	c.memBuf = bytes.Buffer{}
+}
+
+// ReleaseDeferredRequestBody frees error-only buffered request body memory for
+// handlers that have already committed a streaming 2xx response and will not
+// emit an error log on finalize. It is a no-op when full request logging is on.
+func ReleaseDeferredRequestBody(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	value, exists := c.Get(deferredRequestBodyCaptureContextKey)
+	if !exists {
+		return
+	}
+	capture, ok := value.(*deferredRequestBodyCapture)
+	if !ok || capture == nil {
+		return
+	}
+	capture.ReleaseMemoryForStreamingOK()
 }
 
 func (c *deferredRequestBodyCapture) Bytes() ([]byte, string, error) {
