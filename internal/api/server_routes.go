@@ -74,6 +74,7 @@ func (s *Server) setupRoutes() {
 			c.Set(handlers.ModelDetailIDContextKey, strings.TrimPrefix(c.Param("model"), "/"))
 			s.unifiedModelsHandler(openaiHandlers, claudeCodeHandlers)(c)
 		})
+		v1.GET("/local/models", s.getClientLocalModels)
 		v1.POST("/decisions", openaiHandlers.Decisions)
 		v1.POST("/files", openaiResponsesHandlers.UploadVideo)
 		v1.DELETE("/files/:file_id", openaiResponsesHandlers.DeleteVideo)
@@ -160,6 +161,9 @@ func (s *Server) setupRoutes() {
 
 	// Antigravity CLI relay (Cloud Code v1internal, aicode v1alpha and userinfo calls)
 	s.registerAntigravityRelayRoutes()
+
+	// Local-only Antigravity gateway (/local/agy/*) isolated from Google OAuth accounts
+	s.registerLocalAgyRoutes(geminiHandlers, openaiHandlers)
 
 	// Peer-to-peer proxy side-channel routes (/peer/v1/*)
 	s.registerPeerRoutes()

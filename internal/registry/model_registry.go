@@ -117,6 +117,20 @@ type ModelInfo struct {
 	// IsCompat enables compatibility handling for this configured API-key model.
 	// It is internal metadata and is not exposed in model listings.
 	IsCompat bool `json:"-"`
+
+	// ExposedHarnesses restricts which client harnesses can discover and invoke
+	// this model (used for provider-independent local models). Empty means
+	// unrestricted (standard behavior for all non-local models).
+	ExposedHarnesses []string `json:"-"`
+
+	// LocalProvider identifies the configured local-providers name backing this
+	// model when Type == "local".
+	LocalProvider string `json:"-"`
+
+	// AliasOnly marks secondary alias routes (such as "local" pointing to a
+	// discovered default local model) that should be routable without appearing
+	// as duplicate entries in /v1/models listings.
+	AliasOnly bool `json:"-"`
 }
 
 // ModelConfig holds optional runtime overrides for a model definition.
@@ -989,6 +1003,9 @@ func CloneModelInfo(model *ModelInfo) *ModelInfo {
 			copyCapabilities.ToolSearch = &toolSearch
 		}
 		copyModel.NativeCapabilities = &copyCapabilities
+	}
+	if len(model.ExposedHarnesses) > 0 {
+		copyModel.ExposedHarnesses = append([]string(nil), model.ExposedHarnesses...)
 	}
 	if len(model.SupportedGenerationMethods) > 0 {
 		copyModel.SupportedGenerationMethods = append([]string(nil), model.SupportedGenerationMethods...)
@@ -2034,14 +2051,19 @@ func (r *ModelRegistry) buildAvailableModelsLocked(handlerType string, now time.
 			continue
 		}
 
-		id := registration.Info.ID
+		info := selectModelInfoForHandlerType(registration, handlerType)
+		if info == nil {
+			continue
+		}
+
+		id := info.ID
 		if id == "" {
 			id = modelID
 		}
 		entries = append(entries, availableModelEntry{
 			key:  modelID,
 			id:   id,
-			info: registration.Info,
+			info: info,
 		})
 	}
 
@@ -2066,6 +2088,108 @@ func (r *ModelRegistry) buildAvailableModelsLocked(handlerType string, now time.
 	}
 
 	return models, expiresAt
+}
+
+func harnessForHandlerType(handlerType string) string {
+	switch strings.ToLower(strings.TrimSpace(handlerType)) {
+	case "claude", "claude-code":
+		return "claude-code"
+	case "codex", "openai-response":
+		return "codex"
+	case "openai":
+		return "openai"
+	case "gemini":
+		return "gemini"
+	case "antigravity-local", "antigravity":
+		return "antigravity"
+	default:
+		return ""
+	}
+}
+
+func modelInfoExposedToHarness(info *ModelInfo, harness string, localOnly bool, includeAlias bool) bool {
+	if info == nil {
+		return false
+	}
+	if !includeAlias && info.AliasOnly {
+		return false
+	}
+	if localOnly {
+		if !strings.EqualFold(strings.TrimSpace(info.Type), "local") || len(info.ExposedHarnesses) == 0 {
+			return false
+		}
+	} else if len(info.ExposedHarnesses) == 0 {
+		return true
+	}
+	if harness == "" {
+		return false
+	}
+	for _, h := range info.ExposedHarnesses {
+		if strings.EqualFold(strings.TrimSpace(h), harness) {
+			return true
+		}
+	}
+	return false
+}
+
+func selectModelInfoForHandlerType(registration *ModelRegistration, handlerType string) *ModelInfo {
+	if registration == nil {
+		return nil
+	}
+	localOnly := strings.EqualFold(strings.TrimSpace(handlerType), "antigravity-local")
+	harness := harnessForHandlerType(handlerType)
+	if localOnly {
+		if registration.InfoByProvider != nil {
+			if localInfo := registration.InfoByProvider["local"]; modelInfoExposedToHarness(localInfo, harness, true, false) {
+				return localInfo
+			}
+		}
+		if modelInfoExposedToHarness(registration.Info, harness, true, false) {
+			return registration.Info
+		}
+		return nil
+	}
+	if modelInfoExposedToHarness(registration.Info, harness, false, false) {
+		return registration.Info
+	}
+	if registration.InfoByProvider != nil {
+		for provider, pInfo := range registration.InfoByProvider {
+			if registration.Providers[provider] <= 0 {
+				continue
+			}
+			if modelInfoExposedToHarness(pInfo, harness, false, false) {
+				return pInfo
+			}
+		}
+	}
+	return nil
+}
+
+// ModelExposedToHarness reports whether modelID under provider is exposed to
+// harness. Non-local models (without ExposedHarnesses) always return true.
+func (r *ModelRegistry) ModelExposedToHarness(modelID, provider, harness string) bool {
+	if r == nil {
+		return true
+	}
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+
+	reg := r.models[modelID]
+	if reg == nil {
+		return true
+	}
+	normProv := strings.ToLower(strings.TrimSpace(provider))
+	var info *ModelInfo
+	if normProv != "" && reg.InfoByProvider != nil {
+		info = reg.InfoByProvider[normProv]
+	}
+	if info == nil {
+		info = reg.Info
+	}
+	if info == nil || len(info.ExposedHarnesses) == 0 {
+		return true
+	}
+	return modelInfoExposedToHarness(info, harnessForHandlerType(harness), false, true)
 }
 
 func cloneModelMaps(models []map[string]any) []map[string]any {
@@ -2372,7 +2496,7 @@ func (r *ModelRegistry) convertModelToMap(model *ModelInfo, handlerType string) 
 	}
 
 	switch handlerType {
-	case "openai":
+	case "openai", "codex":
 		result := map[string]any{
 			"id":       model.ID,
 			"object":   "model",
@@ -2434,7 +2558,7 @@ func (r *ModelRegistry) convertModelToMap(model *ModelInfo, handlerType string) 
 		result["max_tokens"] = maxOutput
 		return result
 
-	case "gemini":
+	case "gemini", "antigravity-local":
 		result := map[string]any{}
 		if model.Name != "" {
 			result["name"] = model.Name

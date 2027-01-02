@@ -12,6 +12,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/localmodels"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/peer"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher"
@@ -122,6 +123,9 @@ type Service struct {
 
 	// peerManager coordinates peer-to-peer proxy linking and virtual remote accounts.
 	peerManager *peer.Manager
+
+	// localModels discovers provider-independent local LLM catalogs and tracks live serving states.
+	localModels *localmodels.Manager
 
 	// copilotCatalogs owns provider-local discovery; protected by cfgMu.
 	copilotCatalogs *copilotCatalogRefresher

@@ -316,6 +316,7 @@ func baselineExecutorAuths() []*coreauth.Auth {
 		"copilot",
 		"devin",
 		"meta",
+		constant.Local,
 		"openai-compatibility",
 	}
 	auths := make([]*coreauth.Auth, 0, len(providers))
@@ -440,6 +441,17 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 		s.registerExecutor(executor.NewDevinExecutor(cfg))
 	case "meta":
 		s.registerExecutor(executor.NewMetaExecutor(cfg))
+	case constant.Local:
+		if existing, found := s.ownedExecutor(constant.Local); found {
+			if previous, ok := existing.(*executor.LocalExecutor); ok && !forceReplace && previous.UsesConfig(cfg) {
+				return
+			}
+			if previous, ok := existing.(*executor.LocalExecutor); ok {
+				s.registerExecutor(previous.WithConfig(cfg))
+				return
+			}
+		}
+		s.registerExecutor(executor.NewLocalExecutor(cfg, s.localModels))
 	default:
 		providerKey := strings.ToLower(strings.TrimSpace(a.Provider))
 		if providerKey == "" {

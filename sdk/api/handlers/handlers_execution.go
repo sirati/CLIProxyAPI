@@ -75,6 +75,9 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	} else {
 		providers, normalizedModel, errMsg = h.providersForExecution(modelName, originalRequestedModel, allowImageModel, routeDecision, execOptions, ctx)
 		if errMsg == nil {
+			providers, errMsg = filterLocalProviderForHarness(ctx, entryProtocol, normalizedModel, providers)
+		}
+		if errMsg == nil {
 			providers = adjustExecutionProvidersForEntryProtocol(entryProtocol, providers)
 			explicitProvider := strings.TrimSpace(execOptions.ForcedProvider) != "" || strings.TrimSpace(routeDecision.Provider) != ""
 			providers, errMsg = filterExecutionProvidersForOpenAIImage(entryProtocol, normalizedModel, originalRequestedModel, providers, explicitProvider)
@@ -179,6 +182,10 @@ func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handle
 		return h.countWithPluginExecutor(ctx, handlerType, modelName, originalRequestedModel, rawJSON, alt, routeDecision.ExecutorPluginID, execOptions)
 	}
 	providers, normalizedModel, errMsg := h.providersForExecution(modelName, originalRequestedModel, false, routeDecision, execOptions, ctx)
+	if errMsg != nil {
+		return nil, nil, errMsg
+	}
+	providers, errMsg = filterLocalProviderForHarness(ctx, handlerType, normalizedModel, providers)
 	if errMsg != nil {
 		return nil, nil, errMsg
 	}

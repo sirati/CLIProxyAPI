@@ -184,6 +184,9 @@ func (h *BaseAPIHandler) resolveClientPreferredForExecution(ctx context.Context,
 	if (want == "" && parentSessionID == "") || h == nil || h.AuthManager == nil || meta == nil {
 		return
 	}
+	if len(providers) == 1 && strings.EqualFold(strings.TrimSpace(providers[0]), "local") {
+		return
+	}
 	if pinnedAuthIDFromMeta(meta) != "" {
 		return
 	}

@@ -110,12 +110,16 @@ let
       case "$gemini_dir" in /*) ;; *) gemini_dir="$HOME/$gemini_dir" ;; esac
       case "$app_dir" in /*) data_dir=$app_dir ;; *) data_dir="$gemini_dir/$app_dir" ;; esac
 
-      # API-key mode (GEMINI_API_KEY, or "gemini-api-key" in settings.json)
-      # talks to the proxy's Gemini API and is left exactly as it is; only
-      # Google-account mode goes through the relay.
+      # API-key and gateway modes (GEMINI_API_KEY, AGY_LLM_GATEWAY_URL, or
+      # "gemini-api-key" in settings.json) bypass Google-account relay
+      # injection while still running inside agy-namespace with telemetry
+      # disabled.
       api_key_mode=0
-      if [ -n "''${GEMINI_API_KEY-}" ] || grep -q -E '"type"[[:space:]]*:[[:space:]]*"gemini-api-key"' "$data_dir/settings.json" 2>/dev/null; then
+      if [ -n "''${GEMINI_API_KEY-}" ] || [ -n "''${AGY_LLM_GATEWAY_URL-}" ] || grep -q -E '"type"[[:space:]]*:[[:space:]]*"gemini-api-key"' "$data_dir/settings.json" 2>/dev/null; then
         api_key_mode=1
+      fi
+      if [ -n "''${AGY_LLM_GATEWAY_URL-}" ]; then
+        unset CLOUD_CODE_URL AICODE_ENDPOINT_URL BAICODE_ENDPOINT_URL USER_INFO_OVERRIDE_URL
       fi
 
       # The placeholder login. agy accepts it as signed in, never refreshes

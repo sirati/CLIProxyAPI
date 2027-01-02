@@ -25,6 +25,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/musecode"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/githubauth"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/localmodels"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/managementasset"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/peer"
@@ -101,6 +102,9 @@ type Server struct {
 
 	// peerManager coordinates peer-to-peer proxy links and routing.
 	peerManager *peer.Manager
+
+	// localModels discovers and tracks provider-independent local LLM catalogs and live serving states.
+	localModels *localmodels.Manager
 
 	// peerListeners manages optional dedicated peer-only HTTP listeners (e.g. Tailscale / extra interfaces).
 	peerListeners *peerListenerGroup
@@ -197,6 +201,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 		wsRoutes:                     make(map[string]struct{}),
 		pluginHost:                   optionState.pluginHost,
 		peerManager:                  optionState.peerManager,
+		localModels:                  optionState.localModels,
 		peerListeners:                newPeerListenerGroup(),
 		configReloadHook:             optionState.configReloadHook,
 		exampleAPIKeySafeModeEnabled: optionState.exampleAPIKeySafeMode,
@@ -273,6 +278,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	// Initialize management handler
 	s.mgmt = managementHandlers.NewHandler(cfg, configFilePath, authManager)
 	s.mgmtV8 = managementv8.NewHandler(authManager)
+	s.mgmtV8.SetLocalModels(s.localModels, s.localGatewayToken)
 	s.mgmt.SetPluginHost(optionState.pluginHost)
 	s.mgmt.SetConfigReloadHook(optionState.configReloadHook)
 	s.mgmt.SetPluginModelRefreshHook(optionState.pluginModelRefreshHook)
