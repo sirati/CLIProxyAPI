@@ -834,6 +834,9 @@ func TestBuildConfigChangeDetails_APIKeyConnectionPool(t *testing.T) {
 }
 
 func TestBuildConfigChangeDetails_KVStore(t *testing.T) {
+	zeroThreshold := 0.0
+	quarterThreshold := 0.25
+	defaultThreshold := config.DefaultKVStoreTTLRefreshThreshold
 	oldCfg := &config.Config{
 		AuthDir: "/tmp/auth-a",
 		KVStore: config.KVStoreConfig{
@@ -847,27 +850,27 @@ func TestBuildConfigChangeDetails_KVStore(t *testing.T) {
 			Disabled:            true,
 			Path:                " ./data/kv.db ",
 			ThoughtSignatureTTL: " 48h ",
-			SyncMode:            " Periodic ",
+			SyncMode:            " Sync ",
 			SyncInterval:        " 10s ",
-			TTLRefreshThreshold: 0.5,
+			TTLRefreshThreshold: &quarterThreshold,
 		},
 	}
 	changes := BuildConfigChangeDetails(oldCfg, newCfg)
 	expectContains(t, changes, "kv-store.disabled: false -> true")
 	expectContains(t, changes, "kv-store.path: "+oldCfg.EffectiveKVStorePath()+" -> ./data/kv.db")
 	expectContains(t, changes, "kv-store.thought-signature-ttl: 168h0m0s -> 48h0m0s")
-	expectContains(t, changes, "kv-store.sync-mode: sync -> periodic")
-	expectContains(t, changes, "kv-store.sync-interval: 5s -> 10s")
-	expectContains(t, changes, "kv-store.ttl-refresh-threshold: 0 -> 0.5")
+	expectContains(t, changes, "kv-store.sync-mode: periodic -> sync")
+	expectContains(t, changes, "kv-store.sync-interval: 30s -> 10s")
+	expectContains(t, changes, "kv-store.ttl-refresh-threshold: 0.5 -> 0.25")
 	samePathTrimmed := &config.Config{
 		AuthDir: "/tmp/auth-a",
 		KVStore: config.KVStoreConfig{
 			Disabled:            true,
 			Path:                "./data/kv.db",
 			ThoughtSignatureTTL: "48h",
-			SyncMode:            "periodic",
+			SyncMode:            "sync",
 			SyncInterval:        "10s",
-			TTLRefreshThreshold: 0.5,
+			TTLRefreshThreshold: &quarterThreshold,
 		},
 	}
 	if unchanged := BuildConfigChangeDetails(newCfg, samePathTrimmed); len(unchanged) != 0 {
@@ -876,14 +879,22 @@ func TestBuildConfigChangeDetails_KVStore(t *testing.T) {
 	defaultEquivalent := &config.Config{
 		AuthDir: "/tmp/auth-a",
 		KVStore: config.KVStoreConfig{
-			Disabled:     false,
-			SyncMode:     "sync",
-			SyncInterval: "5s",
+			Disabled:            false,
+			SyncMode:            "periodic",
+			SyncInterval:        "30s",
+			TTLRefreshThreshold: &defaultThreshold,
 		},
 	}
 	if unchangedDefault := BuildConfigChangeDetails(oldCfg, defaultEquivalent); len(unchangedDefault) != 0 {
 		t.Fatalf("default-equivalent kv-store config produced changes: %v", unchangedDefault)
 	}
+	explicitZeroCfg := &config.Config{
+		AuthDir: "/tmp/auth-a",
+		KVStore: config.KVStoreConfig{
+			TTLRefreshThreshold: &zeroThreshold,
+		},
+	}
+	expectContains(t, BuildConfigChangeDetails(oldCfg, explicitZeroCfg), "kv-store.ttl-refresh-threshold: 0.5 -> 0")
 }
 
 func TestBuildConfigChangeDetails_SensitiveWordsReplace(t *testing.T) {

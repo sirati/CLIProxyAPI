@@ -536,6 +536,96 @@ func (c *countingRelayKVClient) KVDel(ctx context.Context, keys ...string) (int6
 	return c.KVClient.KVDel(ctx, keys...)
 }
 
+func TestCaptureQuotaSkipsRedundantKVWritesWhenContentUnchanged(t *testing.T) {
+	baseStore, errOpen := kvstore.OpenBoltStore(filepath.Join(t.TempDir(), "quota-dedup.db"), kvstore.WithSweepInterval(0))
+	if errOpen != nil {
+		t.Fatal(errOpen)
+	}
+	t.Cleanup(func() { _ = baseStore.Close() })
+
+	counting := &countingRelayKVClient{KVClient: baseStore}
+	prevHome := kvstore.RegisterHomeProvider(func() (kvstore.KVClient, bool, error) {
+		return counting, true, nil
+	})
+	t.Cleanup(func() { kvstore.RegisterHomeProvider(prevHome) })
+	ResetQuotaForTest()
+	t.Cleanup(ResetQuotaForTest)
+
+	now := time.Date(2026, 12, 26, 20, 0, 0, 0, time.UTC)
+	t.Cleanup(SetQuotaClockForTest(func() time.Time { return now }))
+
+	bodyA := []byte(`{"models":{"gemini-4-neon-high":{"quotaInfo":{"remainingFraction":0.5,"resetTime":"2026-12-31T12:00:00Z"}}}}`)
+	bodyB := []byte(`{"models":{"gemini-4-neon-high":{"quotaInfo":{"remainingFraction":0.48,"resetTime":"2026-12-31T12:00:00Z"}}}}`)
+
+	if !CaptureQuota("ag-dedup", MethodFetchAvailableModels, bodyA) {
+		t.Fatal("initial CaptureQuota returned false")
+	}
+	if got := counting.setCalls.Load(); got != 1 {
+		t.Fatalf("initial KVSet calls = %d, want 1", got)
+	}
+
+	// Identical quota 30s later updates in-memory QueriedAt without rewriting KV.
+	now = now.Add(30 * time.Second)
+	if !CaptureQuota("ag-dedup", MethodFetchAvailableModels, bodyA) {
+		t.Fatal("second CaptureQuota returned false")
+	}
+	if got := counting.setCalls.Load(); got != 1 {
+		t.Fatalf("KVSet calls after unchanged CaptureQuota within 5m = %d, want 1", got)
+	}
+	if gotAt := Quota("ag-dedup").Models.QueriedAt; gotAt == nil || *gotAt != now.Format(time.RFC3339) {
+		t.Fatalf("in-memory QueriedAt = %v, want %s", gotAt, now.Format(time.RFC3339))
+	}
+
+	// Semantic quota change persists immediately.
+	now = now.Add(10 * time.Second)
+	if !CaptureQuota("ag-dedup", MethodFetchAvailableModels, bodyB) {
+		t.Fatal("changed CaptureQuota returned false")
+	}
+	if got := counting.setCalls.Load(); got != 2 {
+		t.Fatalf("KVSet calls after semantic change = %d, want 2", got)
+	}
+
+	// Unchanged quota once the 5m refresh window elapses persists fresh QueriedAt.
+	now = now.Add(quotaQueriedAtPersistInterval)
+	if !CaptureQuota("ag-dedup", MethodFetchAvailableModels, bodyB) {
+		t.Fatal("post-interval CaptureQuota returned false")
+	}
+	if got := counting.setCalls.Load(); got != 3 {
+		t.Fatalf("KVSet calls after 5m refresh window = %d, want 3", got)
+	}
+}
+
+func TestClearSwitchoverGateSkipsNotifyWhenAbsent(t *testing.T) {
+	if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+		t.Fatal(errShutdown)
+	}
+	if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "clear-gate.db")); errConfigure != nil {
+		t.Fatal(errConfigure)
+	}
+	t.Cleanup(func() { _ = kvstore.ShutdownLocal() })
+	ResetQuotaForTest()
+	t.Cleanup(ResetQuotaForTest)
+
+	var notifyCount atomic.Int32
+	SetAvailabilityChangeCallback(func() { notifyCount.Add(1) })
+	t.Cleanup(func() { SetAvailabilityChangeCallback(nil) })
+
+	body := []byte(`{"request":{"labels":{"cascade_id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}}}`)
+	ClearSwitchoverGate("header:agy-relay:s:no-gate", body)
+	if got := notifyCount.Load(); got != 0 {
+		t.Fatalf("notifyAvailabilityChange calls when no gate existed = %d, want 0", got)
+	}
+
+	now := time.Date(2026, 12, 26, 20, 0, 0, 0, time.UTC)
+	EnsureSwitchoverGate("header:agy-relay:s:no-gate", body, "ag-1", now, now, 5*time.Minute)
+	notifyCount.Store(0)
+
+	ClearSwitchoverGate("header:agy-relay:s:no-gate", body)
+	if got := notifyCount.Load(); got != 1 {
+		t.Fatalf("notifyAvailabilityChange calls when clearing active gate = %d, want 1", got)
+	}
+}
+
 func TestLookupLatestGenerateBindingAcrossKeysAndForkParent(t *testing.T) {
 	if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
 		t.Fatal(errShutdown)

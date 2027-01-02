@@ -772,10 +772,30 @@ func TestBoltStore_DefaultSyncBehaviorUnchanged(t *testing.T) {
 		return now
 	}
 
-	dbPath := filepath.Join(t.TempDir(), "default-sync.db")
-	store, errOpen := OpenBoltStore(dbPath, WithNowFunc(currentNow), WithSweepInterval(0))
+	// Default OpenBoltStore uses periodic sync mode (NoSync + NoFreelistSync).
+	defaultPath := filepath.Join(t.TempDir(), "default-periodic.db")
+	defaultStore, errDefault := OpenBoltStore(defaultPath, WithNowFunc(currentNow), WithSweepInterval(0))
+	if errDefault != nil {
+		t.Fatalf("OpenBoltStore(default) error = %v", errDefault)
+	}
+	t.Cleanup(func() {
+		_ = defaultStore.Close()
+	})
+	if defaultStore.SyncMode() != config.KVStoreSyncModePeriodic {
+		t.Fatalf("default SyncMode() = %q, want %q", defaultStore.SyncMode(), config.KVStoreSyncModePeriodic)
+	}
+	if defaultStore.SyncInterval() != config.DefaultKVStoreSyncInterval {
+		t.Fatalf("default SyncInterval() = %v, want %v", defaultStore.SyncInterval(), config.DefaultKVStoreSyncInterval)
+	}
+	if !defaultStore.db.NoSync || !defaultStore.db.NoFreelistSync {
+		t.Fatalf("default periodic bbolt options = NoSync:%v NoFreelistSync:%v, want both true", defaultStore.db.NoSync, defaultStore.db.NoFreelistSync)
+	}
+
+	// Explicit sync mode with threshold 0 preserves strict per-tx fsync and always-refresh TTL.
+	dbPath := filepath.Join(t.TempDir(), "explicit-sync.db")
+	store, errOpen := OpenBoltStore(dbPath, WithNowFunc(currentNow), WithSweepInterval(0), WithSyncMode(config.KVStoreSyncModeSync))
 	if errOpen != nil {
-		t.Fatalf("OpenBoltStore() error = %v", errOpen)
+		t.Fatalf("OpenBoltStore(sync) error = %v", errOpen)
 	}
 	t.Cleanup(func() {
 		_ = store.Close()
@@ -791,7 +811,7 @@ func TestBoltStore_DefaultSyncBehaviorUnchanged(t *testing.T) {
 		t.Fatalf("TTLRefreshThreshold() = %v, want 0", store.TTLRefreshThreshold())
 	}
 	if store.db.NoSync || store.db.NoFreelistSync {
-		t.Fatalf("default bbolt options = NoSync:%v NoFreelistSync:%v, want both false", store.db.NoSync, store.db.NoFreelistSync)
+		t.Fatalf("explicit sync bbolt options = NoSync:%v NoFreelistSync:%v, want both false", store.db.NoSync, store.db.NoFreelistSync)
 	}
 
 	ctx := context.Background()
@@ -1242,5 +1262,95 @@ func TestBoltStore_TTLRefreshThresholdSkipsRedundantWrites(t *testing.T) {
 	}
 	if _, errOverflowCAS := store.KVCompareAndSwap(ctx, "k-cas", []byte("owner-a"), true, []byte("owner-a"), time.Duration(math.MaxInt64)); errOverflowCAS == nil {
 		t.Fatal("KVCompareAndSwap(MaxInt64) with threshold = nil, want overflow error")
+	}
+}
+
+func TestBoltStore_ReadOnlyFastPathsSkipWriteTransactions(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	var clockMu sync.RWMutex
+	currentNow := func() time.Time {
+		clockMu.RLock()
+		defer clockMu.RUnlock()
+		return now
+	}
+
+	for _, mode := range []string{config.KVStoreSyncModeSync, config.KVStoreSyncModePeriodic} {
+		t.Run(mode, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), mode+".db")
+			var updateCalls atomic.Int32
+			store, errOpen := OpenBoltStore(dbPath, WithNowFunc(currentNow), WithSweepInterval(0), WithSyncMode(mode))
+			if errOpen != nil {
+				t.Fatalf("OpenBoltStore(%s) error = %v", mode, errOpen)
+			}
+			t.Cleanup(func() {
+				_ = store.Close()
+			})
+			origRunUpdate := store.runUpdate
+			store.runUpdate = func(fn func(*bbolt.Tx) error) error {
+				updateCalls.Add(1)
+				return origRunUpdate(fn)
+			}
+
+			ctx := context.Background()
+			// Seed one live key.
+			if written, errSet := store.KVSetNX(ctx, "live-key", []byte("v1"), time.Hour); errSet != nil || !written {
+				t.Fatalf("KVSetNX(live-key) = %v, %v; want true, nil", written, errSet)
+			}
+			updateCalls.Store(0)
+
+			// Deleting missing keys must never open a write transaction.
+			if deleted, errDel := store.KVDel(ctx, "missing-1", "missing-2"); errDel != nil || deleted != 0 {
+				t.Fatalf("KVDel(missing) = %d, %v; want 0, nil", deleted, errDel)
+			}
+			if got := updateCalls.Load(); got != 0 {
+				t.Fatalf("updateCalls for missing KVDel in %s mode = %d, want 0", mode, got)
+			}
+
+			// No-op conditional writes roll back via errNoMutation instead of committing a meta page.
+			txBefore := store.db.Stats().TxN
+			if written, errNX := store.KVSetNX(ctx, "live-key", []byte("v2"), time.Hour); errNX != nil || written {
+				t.Fatalf("KVSetNX(existing) = %v, %v; want false, nil", written, errNX)
+			}
+			if written, errXX := store.KVSet(ctx, "missing-xx", []byte("v2"), KVSetOptions{XX: true, EX: time.Hour}); errXX != nil || written {
+				t.Fatalf("KVSet(XX missing) = %v, %v; want false, nil", written, errXX)
+			}
+			if txAfter := store.db.Stats().TxN; txAfter != txBefore {
+				t.Fatalf("no-op conditional writes committed %d write txs in %s mode, want 0", txAfter-txBefore, mode)
+			}
+
+			// Deleting an existing key still works and executes a single write transaction.
+			updateCalls.Store(0)
+			if deleted, errDel := store.KVDel(ctx, "live-key"); errDel != nil || deleted != 1 {
+				t.Fatalf("KVDel(live-key) = %d, %v; want 1, nil", deleted, errDel)
+			}
+			if got := updateCalls.Load(); got != 1 {
+				t.Fatalf("updateCalls after real KVDel = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestBoltStore_QuarantinesAndRecreatesCorruptFile(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "corrupt.db")
+	if errWrite := os.WriteFile(dbPath, []byte("not-a-valid-bbolt-file-header"), 0o600); errWrite != nil {
+		t.Fatalf("write corrupt file: %v", errWrite)
+	}
+
+	store, errOpen := OpenBoltStore(dbPath, WithSweepInterval(0))
+	if errOpen != nil {
+		t.Fatalf("OpenBoltStore(corrupt) error = %v, want automatic quarantine + recreate", errOpen)
+	}
+	t.Cleanup(func() {
+		_ = store.Close()
+	})
+
+	ctx := context.Background()
+	if written, errSet := store.KVSet(ctx, "k", []byte("ok"), KVSetOptions{}); errSet != nil || !written {
+		t.Fatalf("KVSet after recreate = %v, %v; want true, nil", written, errSet)
+	}
+	matches, errGlob := filepath.Glob(dbPath + ".corrupt.*")
+	if errGlob != nil || len(matches) != 1 {
+		t.Fatalf("expected 1 quarantined corrupt backup matching %s.corrupt.*, got %v (err=%v)", dbPath, matches, errGlob)
 	}
 }

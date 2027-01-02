@@ -34,7 +34,7 @@ type RequestInfo struct {
 	Body                []byte                      // Body is the raw request body.
 	RequestID           string                      // RequestID is the unique identifier for the request.
 	Timestamp           time.Time                   // Timestamp is when the request was received.
-	deferredBodyCapture *deferredRequestBodyCapture // deferredBodyCapture spools large error-only request bodies.
+	deferredBodyCapture *deferredRequestBodyCapture // deferredBodyCapture buffers error-only request bodies in memory.
 }
 
 // ResponseWriterWrapper wraps the standard gin.ResponseWriter to intercept and log response data.
@@ -234,6 +234,15 @@ func (w *ResponseWriterWrapper) WriteHeader(statusCode int) {
 	// Detect streaming based on Content-Type
 	contentType := w.ResponseWriter.Header().Get("Content-Type")
 	w.isStreaming = w.detectStreaming(contentType) || w.streamWriter != nil
+
+	// Release RAM-buffered error-only request body capture immediately once a
+	// streaming 2xx/3xx response starts so long-lived SSE streams do not pin up
+	// to 32 MiB of request payload memory.
+	if w.isStreaming && (w.logger == nil || !w.logger.IsEnabled()) && w.logOnErrorOnly &&
+		statusCode >= http.StatusOK && statusCode < http.StatusBadRequest &&
+		w.requestInfo != nil && w.requestInfo.deferredBodyCapture != nil {
+		w.requestInfo.deferredBodyCapture.ReleaseMemoryForStreamingOK()
+	}
 
 	// If streaming, initialize streaming log writer once and refresh uncommitted status updates.
 	if !w.finalized && w.isStreaming && w.logger != nil && w.logger.IsEnabled() {
@@ -808,12 +817,6 @@ func (w *ResponseWriterWrapper) extractRequestBodyOrWriter(c *gin.Context) ([]by
 		return nil, nil
 	}
 	statusMarker := capture.statusMarker()
-	if capture.source != nil {
-		return nil, &deferredRequestBodyWriter{
-			source:       capture.source,
-			statusMarker: statusMarker,
-		}
-	}
 	var memBytes []byte
 	if capture.memBuf.Len() > 0 {
 		memBytes = capture.memBuf.Bytes()

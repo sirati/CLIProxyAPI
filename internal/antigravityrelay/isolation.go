@@ -12,6 +12,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
+	log "github.com/sirupsen/logrus"
 )
 
 const (
@@ -989,14 +990,23 @@ func ClearSwitchoverGate(sessionKey string, body []byte) {
 		return
 	}
 	kvKeys := make([]string, 0, len(keys))
+	deletedMem := false
 	isolationMu.Lock()
 	for _, key := range keys {
-		switchoverGates.Delete(key)
+		if _, exists := switchoverGates.Get(key); exists {
+			switchoverGates.Delete(key)
+			deletedMem = true
+		}
 		kvKeys = append(kvKeys, switchoverGateKVPrefix+kvstore.HashKeyPart(key))
 	}
 	isolationMu.Unlock()
-	kvstore.KVDelBestEffort(context.Background(), kvKeys...)
-	notifyAvailabilityChange()
+	kvMode, deletedKV, errDel := kvstore.KVDelRequired(context.Background(), kvKeys...)
+	if errDel != nil {
+		log.Warnf("antigravity relay: clear switchover gate failed: %v", errDel)
+	}
+	if deletedMem || (kvMode && deletedKV > 0) {
+		notifyAvailabilityChange()
+	}
 }
 
 type persistedGenerateBinding struct {

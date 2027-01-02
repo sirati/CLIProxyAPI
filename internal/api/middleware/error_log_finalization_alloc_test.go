@@ -438,25 +438,13 @@ func TestErrorLogStreamingMatchesBufferedFormatAndEdgeCases(t *testing.T) {
 				c.Status(http.StatusInternalServerError)
 				return
 			}
-			// Force a source-side read failure while keeping the log directory writable by replacing
-			// the captured part file with a directory (fails open/read on both Unix and Windows, including root).
+			// Force a capture-side read failure on the RAM-only deferredRequestBodyCapture
+			// without spilling any temporary files to disk.
 			capture, okCapture := c.Request.Body.(*deferredRequestBodyCapture)
-			if !okCapture || capture == nil || capture.source == nil {
-				t.Fatal("expected spilled deferredRequestBodyCapture source")
+			if !okCapture || capture == nil {
+				t.Fatal("expected deferredRequestBodyCapture")
 			}
-			if errFinish := capture.Finish(); errFinish != nil {
-				t.Fatalf("Finish: %v", errFinish)
-			}
-			paths := capture.source.Paths()
-			if len(paths) != 1 {
-				t.Fatalf("expected 1 capture part path, got %d", len(paths))
-			}
-			if errRemove := os.Remove(paths[0]); errRemove != nil {
-				t.Fatalf("remove capture part: %v", errRemove)
-			}
-			if errMkdir := os.Mkdir(paths[0], 0o755); errMkdir != nil {
-				t.Fatalf("replace capture part with dir: %v", errMkdir)
-			}
+			capture.captureErr = errors.New("simulated capture read failure")
 
 			executorCtx := context.WithValue(c.Request.Context(), "gin", c)
 			helps.RecordAPIRequest(executorCtx, cfg, helps.UpstreamRequestLog{
