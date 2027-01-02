@@ -109,6 +109,10 @@ type Server struct {
 	// peerListeners manages optional dedicated peer-only HTTP listeners (e.g. Tailscale / extra interfaces).
 	peerListeners *peerListenerGroup
 
+	// remoteOAuthListener manages the optional isolated 404-default HTTP listener
+	// and Tailscale Funnel reconciler for async remote OAuth handoff invites.
+	remoteOAuthListener *remoteOAuthListenerManager
+
 	// tailscalePairing coordinates Tailscale device discovery and 6-digit SAS mutual pairing.
 	tailscalePairing *peer.TailscalePairingManager
 
@@ -203,6 +207,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 		peerManager:                  optionState.peerManager,
 		localModels:                  optionState.localModels,
 		peerListeners:                newPeerListenerGroup(),
+		remoteOAuthListener:          newRemoteOAuthListenerManager(),
 		configReloadHook:             optionState.configReloadHook,
 		exampleAPIKeySafeModeEnabled: optionState.exampleAPIKeySafeMode,
 	}
@@ -277,6 +282,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	applyClaudeToolSearchConfig(cfg)
 	// Initialize management handler
 	s.mgmt = managementHandlers.NewHandler(cfg, configFilePath, authManager)
+	s.mgmt.SetRemoteOAuthStatusProvider(s.RemoteOAuthRuntimeStatus)
 	s.mgmtV8 = managementv8.NewHandler(authManager)
 	s.mgmtV8.SetLocalModels(s.localModels, s.localGatewayToken)
 	s.mgmt.SetPluginHost(optionState.pluginHost)
@@ -412,6 +418,7 @@ func (s *Server) Start() error {
 	s.listenerMu.Unlock()
 
 	s.startPeerListeners()
+	s.startRemoteOAuthListener()
 
 	httpErrCh := make(chan error, 1)
 	acceptErrCh := make(chan error, 1)
@@ -544,6 +551,7 @@ func (s *Server) Stop(ctx context.Context) error {
 		}
 	}
 	s.stopPeerListeners(ctx)
+	s.stopRemoteOAuthListener(ctx)
 
 	if s.codexLiveHandler != nil {
 		s.codexLiveHandler.Close()

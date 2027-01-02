@@ -82,6 +82,10 @@ type Config struct {
 	// Peers configures peer-to-peer linking with other CLIProxyAPI instances.
 	Peers PeersConfig `yaml:"peers,omitempty" json:"peers,omitempty"`
 
+	// RemoteOAuth configures the isolated listener and optional Tailscale Funnel
+	// exposure for async remote OAuth handoff invites.
+	RemoteOAuth RemoteOAuthConfig `yaml:"remote-oauth,omitempty" json:"remote-oauth,omitempty"`
+
 	// CommercialMode disables high-overhead request logging and HTTP middleware features to minimize per-request memory usage.
 	CommercialMode bool `yaml:"commercial-mode" json:"commercial-mode"`
 

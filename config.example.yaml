@@ -1257,6 +1257,18 @@ oauth:
   # When > 0, overrides the default worker count (16).
   # auth-auto-refresh-workers: 16
 
+  # Isolated HTTP listener for async remote OAuth invites (e.g. via Tailscale Funnel).
+  # Serves HTTP 404 for every path except active invite UUIDs and requires a 6-digit
+  # verification code before starting or revealing any OAuth flow.
+  # remote-handoff:
+  #   enabled: false
+  #   listen: "127.0.0.1:8319"
+  #   tailscale-funnel: true
+  #   tailscale-funnel-port: 443 # 443, 8443, or 10000
+  #   tailscale-socket: "/var/run/tailscale/tailscaled.sock"
+  #   public-base-url: "" # optional override; derived automatically from Tailscale DNSName when empty
+  #   ttl: "24h"
+
   # Global OAuth model name aliases (per channel)
   # These aliases rename model IDs for both model listing and request routing.
   # Supported channels include vertex, aistudio, antigravity, claude, codex, kimi, xai, meta, copilot, and devin.
