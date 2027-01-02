@@ -90,6 +90,11 @@ type relaySSEStreamParser struct {
 	errorFrame []byte
 }
 
+func (p *relaySSEStreamParser) dropOversizedLine() {
+	p.processFrames(p.asm.Drain())
+	p.asm.Reset()
+}
+
 func (p *relaySSEStreamParser) Write(chunk []byte) {
 	for len(chunk) > 0 {
 		idx := bytes.IndexByte(chunk, '\n')
@@ -106,6 +111,8 @@ func (p *relaySSEStreamParser) Write(chunk []byte) {
 			chunk = chunk[idx+1:]
 			if len(line) <= relayStreamMaxEventBytes {
 				p.processLine(line)
+			} else {
+				p.dropOversizedLine()
 			}
 			continue
 		}
@@ -120,6 +127,7 @@ func (p *relaySSEStreamParser) Write(chunk []byte) {
 		}
 		if len(p.lineBuf)+len(part) > relayStreamMaxEventBytes {
 			p.lineBuf = nil
+			p.dropOversizedLine()
 			if !hasNewline {
 				p.skipLine = true
 			}
@@ -139,6 +147,11 @@ func (p *relaySSEStreamParser) Write(chunk []byte) {
 
 func (p *relaySSEStreamParser) processLine(line []byte) {
 	line = bytes.TrimSuffix(line, []byte{'\r'})
+	frames := p.asm.PushFrames(line)
+	if len(frames) > 0 {
+		p.processFrames(frames)
+		return
+	}
 	trimmed := bytes.TrimSpace(line)
 	if bytes.HasPrefix(trimmed, []byte("data:")) {
 		if detail, ok := ParseAntigravityStreamUsage(trimmed); ok {
@@ -146,8 +159,6 @@ func (p *relaySSEStreamParser) processLine(line []byte) {
 			p.hasUsage = true
 		}
 	}
-	frames := p.asm.PushFrames(line)
-	p.processFrames(frames)
 }
 
 func (p *relaySSEStreamParser) processFrames(frames [][]byte) {
@@ -188,6 +199,8 @@ type relayObservedSSEBody struct {
 	compressed   bool
 	done         func(RelaySSEObservation)
 	once         sync.Once
+	mu           sync.Mutex
+	closed       bool
 	parser       relaySSEStreamParser
 	rawBytes     int64
 	decodedBytes int64
@@ -237,17 +250,27 @@ func (b *relayObservedSSEBody) startDecoderLocked() {
 func (b *relayObservedSSEBody) Read(p []byte) (int, error) {
 	n, err := b.body.Read(p)
 	if n > 0 {
+		b.mu.Lock()
+		if b.closed {
+			b.mu.Unlock()
+			return n, err
+		}
 		b.rawBytes += int64(n)
 		if !b.compressed {
 			b.decodedBytes += int64(n)
 			b.parser.Write(p[:n])
+			b.mu.Unlock()
 		} else {
 			if b.pw == nil {
 				b.startDecoderLocked()
 			}
-			if !b.pipeFailed {
-				if _, errW := b.pw.Write(p[:n]); errW != nil {
+			pw, skip := b.pw, b.pipeFailed
+			b.mu.Unlock()
+			if !skip && pw != nil {
+				if _, errW := pw.Write(p[:n]); errW != nil {
+					b.mu.Lock()
 					b.pipeFailed = true
+					b.mu.Unlock()
 				}
 			}
 		}
@@ -266,16 +289,25 @@ func (b *relayObservedSSEBody) Close() error {
 
 func (b *relayObservedSSEBody) finish(complete bool) {
 	b.once.Do(func() {
-		if b.pw != nil {
-			_ = b.pw.Close()
-			<-b.doneCh
+		b.mu.Lock()
+		b.closed = true
+		pw, doneCh := b.pw, b.doneCh
+		b.mu.Unlock()
+
+		if pw != nil {
+			_ = pw.Close()
 		}
+		if doneCh != nil {
+			<-doneCh
+		}
+
+		b.mu.Lock()
 		b.parser.Finish()
 		decodeOK := true
 		if b.compressed {
 			decodeOK = b.rawBytes == 0 || b.decodeErr == nil || b.decodedBytes > 0
 		}
-		b.done(RelaySSEObservation{
+		obs := RelaySSEObservation{
 			Usage:        b.parser.usage,
 			HasUsage:     b.parser.hasUsage,
 			ErrorFrame:   b.parser.errorFrame,
@@ -283,7 +315,10 @@ func (b *relayObservedSSEBody) finish(complete bool) {
 			DecodedBytes: b.decodedBytes,
 			DecodeOK:     decodeOK,
 			Complete:     complete,
-		})
+		}
+		b.mu.Unlock()
+
+		b.done(obs)
 	})
 }
 

@@ -442,9 +442,9 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 			opts.OriginalRequest = nil
 		}
 	}
-	if opts.Passthrough != nil && len(opts.Passthrough.Body) > 0 {
+	if opts.Passthrough != nil {
 		trimmed := *opts.Passthrough
-		if trimmed.CascadeID == "" && trimmed.RootCascadeID == "" && trimmed.SessionID == "" {
+		if len(trimmed.Body) > 0 && trimmed.CascadeID == "" && trimmed.RootCascadeID == "" && trimmed.SessionID == "" {
 			trimmed.CascadeID, trimmed.RootCascadeID, trimmed.SessionID = antigravityrelay.ExtractConversationIDs(trimmed.Body)
 		}
 		trimmed.Body = nil

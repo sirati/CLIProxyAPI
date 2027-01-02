@@ -39,6 +39,12 @@ const (
 
 func (f *httpFramer) atBoundary() bool { return f.state == httpIdle && !f.opaque }
 
+func (f *httpFramer) markOpaque() {
+	f.opaque = true
+	f.header = nil
+	f.chunkLine = nil
+}
+
 // feed advances over delivered bytes.
 func (f *httpFramer) feed(b []byte) {
 	for len(b) > 0 && !f.opaque {
@@ -59,7 +65,7 @@ func (f *httpFramer) feed(b []byte) {
 				}
 			}
 			if len(f.header) > maxHeaderBytes {
-				f.opaque = true
+				f.markOpaque()
 			}
 		case httpBody, httpChunkData:
 			n := int(min(int64(len(b)), f.remaining))
@@ -79,7 +85,7 @@ func (f *httpFramer) feed(b []byte) {
 				f.chunkLine = append(f.chunkLine, b...)
 				b = nil
 				if len(f.chunkLine) > maxHeaderBytes {
-					f.opaque = true
+					f.markOpaque()
 				}
 				continue
 			}
@@ -115,7 +121,7 @@ func (f *httpFramer) headerDone() {
 		case "content-length":
 			parsed, errParse := strconv.ParseInt(value, 10, 64)
 			if errParse != nil || parsed < 0 {
-				f.opaque = true
+				f.markOpaque()
 				return
 			}
 			contentLength = parsed
@@ -123,7 +129,7 @@ func (f *httpFramer) headerDone() {
 			if strings.Contains(strings.ToLower(value), "chunked") {
 				chunked = true
 			} else {
-				f.opaque = true
+				f.markOpaque()
 				return
 			}
 		}
@@ -146,7 +152,7 @@ func (f *httpFramer) lineDone(line string) {
 		sizeText, _, _ := strings.Cut(line, ";")
 		size, errParse := strconv.ParseInt(strings.TrimSpace(sizeText), 16, 64)
 		if errParse != nil || size < 0 {
-			f.opaque = true
+			f.markOpaque()
 			return
 		}
 		if size == 0 {
@@ -157,7 +163,7 @@ func (f *httpFramer) lineDone(line string) {
 		f.remaining = size
 	case httpChunkDataEnd:
 		if line != "" {
-			f.opaque = true
+			f.markOpaque()
 			return
 		}
 		f.state = httpChunkSize
