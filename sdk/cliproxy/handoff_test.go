@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
 	sdkhandoff "github.com/router-for-me/CLIProxyAPI/v8/sdk/handoff"
 )
 
@@ -93,6 +94,7 @@ func TestBeginHandoffTakeoverBuffersEarlyConnectionItems(t *testing.T) {
 		peerErrCh <- nil
 	}()
 
+	prevEnabled := handoff.Enabled()
 	svc := &Service{}
 	svc.EnableHandoff(HandoffConfig{
 		SocketPath: sockPath,
@@ -100,6 +102,7 @@ func TestBeginHandoffTakeoverBuffersEarlyConnectionItems(t *testing.T) {
 		Binary:     "new-binary",
 	})
 	t.Cleanup(func() {
+		handoff.SetEnabled(prevEnabled)
 		svc.handoff.closeEarlyItems()
 		if svc.handoff.ctrl != nil {
 			_ = svc.handoff.ctrl.Close()

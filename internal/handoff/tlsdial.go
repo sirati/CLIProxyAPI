@@ -38,7 +38,17 @@ func InstallTLSDial(d *websocket.Dialer) {
 		base = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	}
 	tlsConfig := d.TLSClientConfig
-	d.Proxy = nil
+	if proxyFor != nil {
+		// NetDialTLSContext handles HTTP CONNECT for wss/https itself so the
+		// plaintext TLS stream wraps in a detachable Conn; keep d.Proxy active
+		// for plain ws/http dials so they still honor configured proxies.
+		d.Proxy = func(req *http.Request) (*url.URL, error) {
+			if req != nil && req.URL != nil && (req.URL.Scheme == "https" || req.URL.Scheme == "wss") {
+				return nil, nil
+			}
+			return proxyFor(req)
+		}
+	}
 	d.NetDialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, _, errSplit := net.SplitHostPort(addr)
 		if errSplit != nil {
