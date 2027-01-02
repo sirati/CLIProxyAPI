@@ -26,6 +26,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -544,6 +545,9 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 			continuitySession.priorAttemptSeen = true
 			return resp, nil
 		}
+		if errors.Is(errExec, handoff.ErrFrozen) {
+			return cliproxyexecutor.Response{}, errExec
+		}
 		if isTerminalRequestStopError(errExec) {
 			if isAntigravityCredentialReplayError(errExec) && (lastErr != nil || preferredUpstreamErr != nil) {
 				return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
@@ -718,6 +722,9 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 		if errExec == nil {
 			return resp, nil
 		}
+		if errors.Is(errExec, handoff.ErrFrozen) {
+			return cliproxyexecutor.Response{}, errExec
+		}
 		if isTerminalRequestStopError(errExec) {
 			if isAntigravityCredentialReplayError(errExec) && (lastErr != nil || preferredUpstreamErr != nil) {
 				return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
@@ -857,6 +864,9 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		if errStream == nil {
 			continuitySession.priorAttemptSeen = true
 			return result, nil
+		}
+		if errors.Is(errStream, handoff.ErrFrozen) {
+			return nil, errStream
 		}
 		if isTerminalRequestStopError(errStream) {
 			if isAntigravityCredentialReplayError(errStream) && (lastErr != nil || preferredUpstreamErr != nil) {
@@ -1968,8 +1978,18 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	lastAttemptedAuthID := ""
 	var lastErr error
 	var upstreamErr error
+	outageLoop := newOutageFailoverLoop(m, ctx, homeMode, tried)
+	defer outageLoop.cleanup()
 	for {
-		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
+		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials && !outageLoop.hasReady() {
+			if outageLoop.hasDeferred() {
+				if errWait := outageLoop.waitDeferred(ctx, m, false); errWait != nil {
+					return cliproxyexecutor.Response{}, errWait
+				}
+				if outageLoop.hasReady() {
+					continue
+				}
+			}
 			if lastErr != nil {
 				return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, upstreamErr)
 			}
@@ -1999,11 +2019,17 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			pickOpts = withHomeAuthCount(pickOpts, homeAuthCount)
 			pickOpts = withHomeExcludedAuthIDs(pickOpts, tried)
 		}
-		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
+		auth, executor, provider, outageReady, errPick := m.pickMixedWithOutageLoop(ctx, providers, routeModel, &pickOpts, tried, outageLoop)
 		if errPick == nil {
 			updateInFlightScopeProvider(ctx, provider)
 		}
 		if errPick != nil {
+			allowRecheck := maxRetryCredentials == 0 || len(attempted) < maxRetryCredentials
+			if retryLoop, errOutage := outageLoop.onPickFailed(ctx, m, outageReady, errPick, tried, allowRecheck); errOutage != nil {
+				return cliproxyexecutor.Response{}, errOutage
+			} else if retryLoop {
+				continue
+			}
 			if shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
 				return cliproxyexecutor.Response{}, roundPickFailureError(lastErr, upstreamErr, errPick)
 			}
@@ -2027,6 +2053,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 
 		models, pooled, aliasResult, routing := m.preparedExecutionModelsWithAliasForRequest(execCtx, auth, routeModel, pickOpts.Headers)
 		if len(models) == 0 {
+			outageLoop.markPermanentFailure(auth.ID, tried)
 			continue
 		}
 		if isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, requestRefusedAuthsFromContext(ctx), requestAttemptedAuthsFromContext(ctx), auth.ID) {
@@ -2044,6 +2071,11 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		prepareSeq := m.nextExecutionSeq()
 		preparedAuth, errPrepare := m.prepareRequestAuth(execCtx, executor, auth)
 		if errPrepare != nil {
+			if errors.Is(errPrepare, handoff.ErrFrozen) {
+				outageLoop.releaseActive()
+				return cliproxyexecutor.Response{}, errPrepare
+			}
+			outageLoop.markPermanentFailure(auth.ID, tried)
 			if preparedAuth != nil {
 				auth = preparedAuth
 			}
@@ -2159,6 +2191,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				})
 			}
 			execCtx = refreshExecCtx(withUpstreamAttemptProvider(syncMetadataSessionToContext(execCtx, execOpts.Metadata), provider))
+			execCtx = outageLoop.prepareDispatchContext(execCtx, outageReady)
 			executionSeq := m.nextExecutionSeq()
 			startExec := time.Now()
 			attemptStart := startExec
@@ -2171,6 +2204,14 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				})
 			}
 			syncActiveAuth()
+			if errors.Is(errExec, handoff.ErrFrozen) {
+				outageLoop.releaseActive()
+				return cliproxyexecutor.Response{}, errExec
+			}
+			if isOutageDeferredError(errExec) {
+				authErr = errExec
+				break
+			}
 			errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 			if errIntercept == nil && !executorReportsAntigravityBusinessAttempt(executor) && (errExec == nil || hasUpstreamExecutionAttempt(errExec)) {
 				recordRequestExecutedAuth(ctx, auth.ID)
@@ -2193,6 +2234,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					didRefreshOnUnauthorized = true
 					execCtx = refreshExecCtx(withUpstreamAttemptProvider(m.newUpstreamAttemptContext(execCtx), provider))
 					execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
+					execCtx = outageLoop.prepareDispatchContext(execCtx, nil)
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					attemptStart = startRetry
@@ -2200,6 +2242,14 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 						return executor.Execute(ctx, auth, execReq, execOpts)
 					})
 					syncActiveAuth()
+					if errors.Is(errExec, handoff.ErrFrozen) {
+						outageLoop.releaseActive()
+						return cliproxyexecutor.Response{}, errExec
+					}
+					if isOutageDeferredError(errExec) {
+						authErr = errExec
+						break
+					}
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 					if !executorReportsAntigravityBusinessAttempt(executor) && (errExec == nil || hasUpstreamExecutionAttempt(errExec)) {
 						recordRequestExecutedAuth(ctx, auth.ID)
@@ -2286,6 +2336,10 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			return resp, nil
 		}
 		if authErr != nil {
+			if outageLoop.handleDeferredError(auth.ID, authErr, attempted, &lastAttemptedAuthID) {
+				continue
+			}
+			outageLoop.markPermanentFailure(auth.ID, tried)
 			if isCredentialTerminatedError(authErr) {
 				lastErr = authErr
 				if homeMode {
@@ -2714,9 +2768,19 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 	var lastErr error
 	var upstreamErr error
 	var roundTiming homeRetryRoundTiming
+	outageLoop := newOutageFailoverLoop(m, ctx, homeMode, tried)
+	defer outageLoop.cleanup()
 	for {
 		allowSameAuthRetry := homeMode && homeSameAuthRetryPending && lastHomeAuthID != "" && homeSameAuthRetries[lastHomeAuthID] == 0
-		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials && !allowSameAuthRetry {
+		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials && !allowSameAuthRetry && !outageLoop.hasReady() {
+			if outageLoop.hasDeferred() {
+				if errWait := outageLoop.waitDeferred(ctx, m, false); errWait != nil {
+					return nil, errWait
+				}
+				if outageLoop.hasReady() {
+					continue
+				}
+			}
 			if lastErr != nil {
 				preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
 				if homeMode && !isCredentialTerminatedError(preferredErr) {
@@ -2756,6 +2820,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		var executor ProviderExecutor
 		var provider string
 		var errPick error
+		var outageReady *outageReadyTarget
 		if homeMode {
 			pickOpts = withHomeAffinityProvider(pickOpts, providers)
 			selection, errPick = m.pickHomeDispatchSelection(ctx, routeModel, pickOpts)
@@ -2765,12 +2830,18 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				provider = selection.Provider
 			}
 		} else {
-			auth, executor, provider, errPick = m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
+			auth, executor, provider, outageReady, errPick = m.pickMixedWithOutageLoop(ctx, providers, routeModel, &pickOpts, tried, outageLoop)
 			if errPick == nil {
 				updateInFlightScopeProvider(ctx, provider)
 			}
 		}
 		if errPick != nil {
+			allowRecheck := maxRetryCredentials == 0 || len(attempted) < maxRetryCredentials
+			if retryLoop, errOutage := outageLoop.onPickFailed(ctx, m, outageReady, errPick, tried, allowRecheck); errOutage != nil {
+				return nil, errOutage
+			} else if retryLoop {
+				continue
+			}
 			preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
 			var homeCooldown *homeDispatchRetryAfterError
 			if homeMode && lastErr != nil && errors.As(errPick, &homeCooldown) && homeCooldown != nil {
@@ -2924,6 +2995,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			aliasResult.OriginalAlias = responseAlias
 		}
 		if len(models) == 0 {
+			outageLoop.markPermanentFailure(auth.ID, tried)
 			if selection != nil {
 				homeExcludedAuthIDs[auth.ID] = struct{}{}
 				lastHomeAuthID = auth.ID
@@ -2967,6 +3039,11 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			preparedAuth, errPrepare = m.prepareRequestAuth(execCtx, executor, auth)
 		}
 		if errPrepare != nil {
+			if errors.Is(errPrepare, handoff.ErrFrozen) {
+				outageLoop.releaseActive()
+				return nil, errPrepare
+			}
+			outageLoop.markPermanentFailure(auth.ID, tried)
 			if preparedAuth != nil {
 				auth = preparedAuth
 			}
@@ -3144,8 +3221,17 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				}
 			}
 		}
-		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, onHomeStreamAttempt)
+		streamExecCtx := outageLoop.prepareDispatchContext(execCtx, outageReady)
+		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(streamExecCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, onHomeStreamAttempt)
 		if errStream != nil {
+			if errors.Is(errStream, handoff.ErrFrozen) {
+				outageLoop.releaseActive()
+				return nil, errStream
+			}
+			if outageLoop.handleDeferredError(auth.ID, errStream, attempted, &lastAttemptedAuthID) {
+				continue
+			}
+			outageLoop.markPermanentFailure(auth.ID, tried)
 			errStream = markAttemptProvider(errStream, provider)
 			if statusCodeFromError(errStream) == http.StatusPaymentRequired && auth != nil {
 				recordRequestRefusedAuth(ctx, auth.ID)

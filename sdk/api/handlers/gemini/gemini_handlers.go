@@ -212,6 +212,10 @@ func (h *GeminiAPIHandler) handleStreamGenerateContent(c *gin.Context, modelName
 		})
 		return
 	}
+	if alt == "" && isGenAIClient(c) {
+		h.handleGenAIStream(c, flusher, modelName, rawJSON)
+		return
+	}
 
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
 	setSSEHeaders := func() {
