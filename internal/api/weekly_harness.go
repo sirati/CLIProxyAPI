@@ -120,7 +120,7 @@ func weeklyCLI(ctx context.Context, cfg *config.Config, provider, model, base, k
 	}
 	if provider == "antigravity" {
 		relay := base + "/agy/" + uuid.NewString()
-		env = append(env, "CLOUD_CODE_URL="+relay, "AICODE_ENDPOINT_URL="+relay, "BAICODE_ENDPOINT_URL="+relay, "USER_INFO_OVERRIDE_URL="+relay+"/oauth2/v2/userinfo", "AGY_ACP_FORCE_FILE_STORAGE=1", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
+		env = append(env, "CLOUD_CODE_URL="+relay, "AICODE_ENDPOINT_URL="+relay, "BAICODE_ENDPOINT_URL="+relay, "USER_INFO_OVERRIDE_URL="+relay+"/oauth2/v2/userinfo", "AGY_ACP_FORCE_FILE_STORAGE=1", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1", "AGY_CLI_DISABLE_AUTO_UPDATE=1")
 		data := filepath.Join(dir, ".gemini", "antigravity-cli")
 		if err := os.MkdirAll(data, 0700); err != nil {
 			return err
