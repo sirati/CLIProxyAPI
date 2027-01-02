@@ -415,7 +415,7 @@ func (m *Manager) ObserveGeminiSummary(id string) {
 	if !ok || !m.agyUsageEnabled(a) {
 		return
 	}
-	now := time.Now()
+	now := g.now()
 	summary := antigravityrelay.Quota(id).Summary
 	if w := antigravitySummaryWeek(summary, "gemini-weekly", now); w != nil {
 		m.observeWeekChannel(g.ctx, g, a, "", *w)
