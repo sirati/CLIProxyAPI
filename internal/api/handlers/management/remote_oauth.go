@@ -979,7 +979,7 @@ func (h *Handler) CreateRemoteOAuthInvite(c *gin.Context) {
 	provider := strings.TrimSpace(req.Provider)
 	domain := firstNonEmpty(req.Domain, req.Channel)
 	if provider != "" {
-		normalizedProvider, okProvider := normalizeOAuthProviderWithDomain(provider, domain)
+		normalizedProvider, okProvider := sdkAuth.NormalizeOAuthProviderWithDomain(provider, domain)
 		if !okProvider {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid domain"})
 			return
@@ -1013,10 +1013,20 @@ func (h *Handler) CreateRemoteOAuthInvite(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "auth file not found"})
 			return
 		}
+		targetProvider := sdkAuth.ResolveOAuthIdentity(targetAuth, sdkAuth.OAuthFileCompatibility).Provider
+		portals := oauthTargetPortals(targetAuth)
+		if host := h.pluginHostSnapshot(); host != nil {
+			for _, portal := range portals {
+				if host.HasAuthProvider(portal) {
+					targetProvider = portal
+					break
+				}
+			}
+		}
 		if provider == "" {
-			provider = h.resolveTargetOAuthProvider(targetAuth)
+			provider = targetProvider
 			if domain != "" {
-				normalizedProvider, okProvider := normalizeOAuthProviderWithDomain(provider, domain)
+				normalizedProvider, okProvider := sdkAuth.NormalizeOAuthProviderWithDomain(provider, domain)
 				if !okProvider {
 					c.JSON(http.StatusBadRequest, gin.H{"error": "provider does not match target credential"})
 					return
@@ -1024,7 +1034,7 @@ func (h *Handler) CreateRemoteOAuthInvite(c *gin.Context) {
 				provider = normalizedProvider
 			}
 		}
-		if provider != "" && !h.oauthTargetAuthMatches(targetAuth, provider) {
+		if provider != "" && !h.oauthTargetAuthMatches(targetProvider, portals, provider) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "provider does not match target credential"})
 			return
 		}
