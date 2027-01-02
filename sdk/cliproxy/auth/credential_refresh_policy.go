@@ -11,6 +11,7 @@ import (
 // RefreshPolicy holds provider-specific overrides, independent of a host's refresh lease.
 type RefreshPolicy struct {
 	SkipAntigravityTOS bool
+	SkipSuspended      bool
 	mode               string
 	lead               time.Duration
 }
@@ -18,10 +19,15 @@ type RefreshPolicy struct {
 // RefreshPolicyForConfig reads provider refresh settings from the SDK configuration.
 func RefreshPolicyForConfig(cfg *config.Config) RefreshPolicy {
 	if cfg == nil {
-		return RefreshPolicy{}
+		return RefreshPolicy{SkipSuspended: true}
 	}
 	lead, _ := time.ParseDuration(cfg.Antigravity.RefreshLead)
-	return RefreshPolicy{SkipAntigravityTOS: cfg.Antigravity.SkipRefreshOnTOSViolation, mode: strings.ToLower(strings.TrimSpace(cfg.Antigravity.RefreshMode)), lead: lead}
+	return RefreshPolicy{
+		SkipAntigravityTOS: cfg.Antigravity.SkipRefreshOnTOSViolation,
+		SkipSuspended:      !refreshSuspendedCredentialsEnabled(cfg),
+		mode:               strings.ToLower(strings.TrimSpace(cfg.Antigravity.RefreshMode)),
+		lead:               lead,
+	}
 }
 
 // Background reports whether proactive refresh should be scheduled for the provider.
@@ -193,6 +199,7 @@ type CredentialRefreshCheck struct {
 func (p RefreshPolicy) CredentialCheck(a *Auth, now time.Time, interval time.Duration, background bool, caps RefreshCapabilities) CredentialRefreshCheck {
 	if a == nil || (background && !p.Background(a.Provider) && !caps.RetryBlocked) ||
 		(p.SkipAntigravityTOS && hasAntigravityTOSViolation(a)) ||
+		(p.SkipSuspended && strings.EqualFold(strings.TrimSpace(a.Provider), "antigravity") && hasTerminalAccountSuspension(a)) ||
 		hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) || hasClaudeAccountOnHoldDisabled(a) ||
 		authDisallowsRefresh(a) || a.AuthKind() == AuthKindAPIKey {
 		return CredentialRefreshCheck{}

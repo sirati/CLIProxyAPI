@@ -184,7 +184,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		if errDo != nil {
 			if attempt < helps.AntigravityMaxTPURetriesFor(ctx) && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
 				backoff := helps.AntigravityTPURetryBackoff(attempt, nil)
-				log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d after stream transport error (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, backoff)
+				log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d after stream transport error (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetriesFor(ctx), backoff)
 				if errSleep := sleepFn(ctx, backoff); errSleep != nil {
 					if reason := antigravityStreamCancelReason(ctx, errSleep); reason != "" {
 						logAntigravityStreamPreFirstChunkCancel(ctx, antigravityStreamPhaseRetryBackoff, 0, false, time.Since(streamStart), selection.ID, auth, attempt+1, reason)
@@ -233,7 +233,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				}
 				if attempt < helps.AntigravityMaxTPURetriesFor(ctx) && ctx.Err() == nil && !errors.Is(errRead, context.Canceled) && !errors.Is(errRead, context.DeadlineExceeded) && !antigravityReadErrorRetryBlocked(httpResp.StatusCode, httpResp.Header, bodyBytes) && helps.IsAntigravityTPURetryableError(nil, errRead) {
 					backoff := helps.AntigravityTPURetryBackoff(attempt, nil)
-					log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d after stream error body read failure (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, backoff)
+					log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d after stream error body read failure (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetriesFor(ctx), backoff)
 					if errSleep := sleepFn(ctx, backoff); errSleep != nil {
 						if reason := antigravityStreamCancelReason(ctx, errSleep); reason != "" {
 							logAntigravityStreamPreFirstChunkCancel(ctx, antigravityStreamPhaseRetryBackoff, httpResp.StatusCode, false, time.Since(streamStart), selection.ID, auth, attempt+1, reason)
@@ -331,7 +331,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			}
 			if retryable, retryAfter := e.shouldAntigravitySameAuthMicroRetry(ctx, auth, httpResp.StatusCode, httpResp.Header, bodyBytes); retryable && attempt < helps.AntigravityMaxTPURetriesFor(ctx) {
 				backoff := helps.AntigravityTPURetryBackoff(attempt, retryAfter)
-				log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d on stream status %d (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, httpResp.StatusCode, backoff)
+				log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d on stream status %d (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetriesFor(ctx), httpResp.StatusCode, backoff)
 				if errSleep := sleepFn(ctx, backoff); errSleep != nil {
 					if reason := antigravityStreamCancelReason(ctx, errSleep); reason != "" {
 						logAntigravityStreamPreFirstChunkCancel(ctx, antigravityStreamPhaseRetryBackoff, httpResp.StatusCode, false, time.Since(streamStart), selection.ID, auth, attempt+1, reason)
@@ -1102,7 +1102,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 							if !emittedToClient && !zeroOutputGuard.Emitted() && attempt < helps.AntigravityMaxTPURetriesFor(ctx) {
 								if retryable, retryAfter := e.shouldAntigravitySameAuthMicroRetry(ctx, auth, statusCode, nil, payload); retryable {
 									backoff := helps.AntigravityTPURetryBackoff(attempt, retryAfter)
-									log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d on pre-first-byte in-band status %d (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, statusCode, backoff)
+									log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d on pre-first-byte in-band status %d (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetriesFor(ctx), statusCode, backoff)
 									if dialStreamLeg(requestPayload, false, true, &attempt, &leg401Retried, backoff) {
 										resetLogicalState = true
 										continue streamAttemptLoop
@@ -1279,7 +1279,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				if currentLeg == 1 {
 					if !emittedToClient && !zeroOutputGuard.Emitted() && attempt < helps.AntigravityMaxTPURetriesFor(ctx) && ctx.Err() == nil && !errors.Is(errScan, context.Canceled) && !errors.Is(errScan, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errScan) {
 						backoff := helps.AntigravityTPURetryBackoff(attempt, nil)
-						log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d after pre-first-byte stream read error (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetries, backoff)
+						log.Debugf("antigravity executor: same-auth TPU micro-retry %d/%d after pre-first-byte stream read error (backoff=%s)", attempt+1, helps.AntigravityMaxTPURetriesFor(ctx), backoff)
 						if dialStreamLeg(requestPayload, false, true, &attempt, &leg401Retried, backoff) {
 							resetLogicalState = true
 							continue streamAttemptLoop
