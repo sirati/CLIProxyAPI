@@ -2444,15 +2444,23 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		// weekly-reset-first routing to place Turn 1 onto the soonest-resetting
 		// account for the requested model's bucket (e.g. 3p-weekly vs gemini-weekly),
 		// unless the session is already bound to a healthy caller-preferred account.
+		// Skip pre-generation weekly rebinding for auxiliary flash-lite calls
+		// (e.g. concurrent title generation) whenever cachedAuthID is healthy for
+		// that model, preventing flash-lite and the primary Turn-1 call from
+		// ping-ponging the session between accounts before HasAnyGenerateBinding
+		// becomes true.
 		keepPreferredOnFirstTurn := preferredAuthID != "" && cachedAuthID == preferredAuthID && findHealthyPreferredAuth(ctx, available, preferredAuthID, model, opts, now) != nil
+		skipAuxiliaryPreGenRebind := isAntigravityAuxiliaryPreGenModel(model) &&
+			isAuthHealthyForPreGenModel(ctx, available, cachedAuthID, model, now) &&
+			!prefersFreeTierSwitchover(fallbackAuths, cachedAuthID, model, now)
 		skipBlockedPreGenHit := false
-		if !keepPreferredOnFirstTurn && opts.Passthrough != nil && model != "" &&
+		if !keepPreferredOnFirstTurn && !skipAuxiliaryPreGenRebind && opts.Passthrough != nil && model != "" &&
 			opts.Passthrough.API != antigravityrelay.APIUserinfo &&
 			antigravityrelay.GenerateMethod(opts.Passthrough.Call) &&
 			!antigravityrelay.HasAnyGenerateBinding(primaryID, opts.Passthrough.Body) {
 			if cw, okCW := s.fallback.(*ClaudeWeeklyResetFirstSelector); okCW && cw != nil {
 				preferredCandidates := preferFreeTierAntigravityCandidates(fallbackAuths, model, now)
-				if preferred, hasPreferred := cw.preferredWeeklyAuthForPreGen(preferredCandidates, cachedAuthID, model, now); hasPreferred && preferred != nil && preferred.ID != cachedAuthID {
+				if preferred, hasPreferred := cw.preferredWeeklyAuthForPreGenWithSession(preferredCandidates, cachedAuthID, model, canonicalID, now); hasPreferred && preferred != nil && preferred.ID != cachedAuthID {
 					if opts.Metadata != nil {
 						opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 					}
@@ -2586,6 +2594,15 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 			}
 			bind(preferred.ID, true, crossAccount)
+			if cw, okCW := s.fallback.(*ClaudeWeeklyResetFirstSelector); okCW && cw != nil {
+				trackModel := strings.TrimSpace(model)
+				if trackModel == "" {
+					trackModel = passthroughStartupModelHint(opts)
+				}
+				if trackModel != "" {
+					cw.RecordStickySessionBinding(preferred, trackModel, canonicalID, now)
+				}
+			}
 			entry.Infof("session-affinity: preferred auth | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), preferred.ID, provider, model)
 			return s.pickWithAffinityReservation(ctx, provider, model, opts, available, preferred, &reservation)
 		}
@@ -3053,6 +3070,47 @@ func isAliasAffinityOnlyMatch(adopted bool, matchedSessionID, canonicalID string
 	return !adopted && matchedSessionID != "" && matchedSessionID != canonicalID &&
 		!cliproxysession.IsVerifiedAntigravityFNVAlias(canonicalID, matchedSessionID) &&
 		!cliproxysession.IsVerifiedAntigravityFNVAlias(matchedSessionID, canonicalID)
+}
+
+// isAntigravityAuxiliaryPreGenModel reports whether model is a lightweight
+// auxiliary call (such as title/summary generation on flash-lite) that should
+// not trigger a pre-generation cross-account rebind away from a healthy bound
+// account when a session's startup model hint or concurrent primary Turn-1 call
+// targets a primary model or different quota bucket.
+func isAntigravityAuxiliaryPreGenModel(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	return strings.Contains(lower, "flash-lite")
+}
+
+func isAuthHealthyForPreGenModel(ctx context.Context, available []*Auth, authID, model string, now time.Time) bool {
+	if authID == "" {
+		return false
+	}
+	for _, auth := range available {
+		if auth == nil || auth.ID != authID {
+			continue
+		}
+		if isAuthBlockedForPassthroughStartupModelHint(ctx, auth, model, now) {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// prefersFreeTierSwitchover reports whether model has an eligible free-tier
+// Antigravity credential while cachedAuthID is not in that free-tier pool.
+func prefersFreeTierSwitchover(fallbackAuths []*Auth, cachedAuthID, model string, now time.Time) bool {
+	freePreferred := preferFreeTierAntigravityCandidates(fallbackAuths, model, now)
+	if len(freePreferred) >= len(fallbackAuths) {
+		return false
+	}
+	for _, fa := range freePreferred {
+		if fa != nil && fa.ID == cachedAuthID {
+			return false
+		}
+	}
+	return true
 }
 
 func sessionAffinityCacheKey(provider, sessionID, model, callerScope string) string {
