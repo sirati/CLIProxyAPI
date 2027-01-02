@@ -1,5 +1,5 @@
 {
-  description = "sirati's fork of CLIProxyAPI: package, overlay, home-manager module, dev shell";
+  description = "sirati's fork of CLIProxyAPI: package, overlay, home-manager module, NixOS container module, dev shell";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -36,10 +36,18 @@
       packages = forAllSystems (
         system:
         let
-          cliproxyapi = mkPackage nixpkgs.legacyPackages.${system};
+          pkgs = nixpkgs.legacyPackages.${system};
+          cliproxyapi = mkPackage pkgs;
+          cliproxyman = (
+            import ./nix/cliproxyman.nix {
+              inherit pkgs;
+              lib = pkgs.lib;
+              cliProxyPackage = cliproxyapi;
+            }
+          ).package;
         in
         {
-          inherit cliproxyapi;
+          inherit cliproxyapi cliproxyman;
           default = cliproxyapi;
           # Fake upstreams and client workload for the seamless-upgrade test.
           handoff-probe = cliproxyapi.overrideAttrs {
@@ -67,6 +75,12 @@
 
       # services.cliproxyapi: the user service with seamless upgrades.
       homeManagerModules.default = import ./nix/hm-module.nix { inherit self; };
+
+      # services.cliproxyapi-container: isolated systemd-nspawn container with dedicated Tailscale + cliproxyman CLI.
+      nixosModules = {
+        default = import ./nix/nixos-module.nix { inherit self; };
+        container = import ./nix/nixos-module.nix { inherit self; };
+      };
 
       checks.x86_64-linux.seamless-upgrade = import ./nix/seamless-upgrade-test.nix {
         pkgs = nixpkgs.legacyPackages.x86_64-linux;

@@ -39,6 +39,7 @@ func (s *Server) registerPeerRoutes() {
 		g.GET("/state", s.handlePeerState)
 		g.GET("/events", s.handlePeerEvents)
 	}
+	s.registerPeerPairingRoutes()
 }
 
 // registerManagementV8PeerRoutes attaches the management v8 peer control endpoints.
@@ -51,6 +52,10 @@ func (s *Server) registerManagementV8PeerRoutes(v8 *gin.RouterGroup) {
 	v8.PUT("/peers/outbound/:id", s.handleMgmtUpsertOutboundPeer)
 	v8.DELETE("/peers/outbound/:id", s.handleMgmtDeleteOutboundPeer)
 	v8.POST("/peers/sync", s.handleMgmtSyncPeers)
+	v8.GET("/peers/tailscale", s.handleMgmtGetTailscalePeers)
+	v8.POST("/peers/tailscale/pair/start", s.handleMgmtStartTailscalePair)
+	v8.POST("/peers/tailscale/pair/confirm", s.handleMgmtConfirmTailscalePair)
+	v8.POST("/peers/tailscale/pair/cancel", s.handleMgmtCancelTailscalePair)
 }
 
 func extractRequestBearerOrAPIKey(c *gin.Context) string {
