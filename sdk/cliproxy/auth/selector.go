@@ -54,7 +54,7 @@ type WeightedRoundRobinSelector struct {
 }
 
 // UnwrapWeightedRoundRobinSelector extracts the underlying *WeightedRoundRobinSelector
-// from a bare selector or a SessionAffinitySelector wrapper.
+// from a bare selector, SessionAffinitySelector, or ClaudeWeeklyResetFirstSelector wrapper.
 func UnwrapWeightedRoundRobinSelector(selector Selector) *WeightedRoundRobinSelector {
 	switch typed := selector.(type) {
 	case *WeightedRoundRobinSelector:
@@ -2034,7 +2034,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	if isCountTokensOperationMetadata(opts.Metadata) {
 		now := s.now()
 		availabilityCandidates := auths
-		if _, weighted := s.fallback.(*WeightedRoundRobinSelector); weighted {
+		if selectorUsesWeights(s.fallback) {
 			availabilityCandidates = positiveWeightAuths(auths)
 		}
 		if preferredID := preferredAuthIDFromMetadata(opts.Metadata); preferredID != "" {
@@ -4889,7 +4889,7 @@ func (s *SessionAffinitySelector) onResultWithExplicitBinding(res Result) (*expl
 			tailFingerprints, _ := res.Options.Metadata[cliproxyexecutor.LCPTailFingerprintsMetadataKey].([]string)
 			envDigest, _ := res.Options.Metadata[cliproxyexecutor.LCPEnvironmentDigestMetadataKey].(string)
 			if len(fingerprints) == 0 {
-				turns := cliproxysession.ExtractCanonicalTurns(res.Options.SourceFormat, res.Options.OriginalRequest)
+				turns := cliproxysession.ExtractCanonicalTurns(res.Options.SourceFormat, resPayload)
 				fingerprints, minPrefixLength, tailFingerprints, envDigest = s.matcher.PrepareExt(turns)
 			}
 			if len(fingerprints) > 0 && minPrefixLength > 0 && minPrefixLength <= len(fingerprints) {
@@ -4946,7 +4946,7 @@ func (s *SessionAffinitySelector) onResultWithExplicitBinding(res Result) (*expl
 	}
 	primaryID, fallbackID := explicitID, explicitFallbackID
 	if primaryID == "" {
-		primaryID, fallbackID = extractSessionIDs(res.Options.Headers, res.Options.OriginalRequest, res.Options.Metadata)
+		primaryID, fallbackID = extractSessionIDs(res.Options.Headers, resPayload, res.Options.Metadata)
 	}
 	if primaryID == "" && fallbackID == "" {
 		return nil, false
@@ -5115,10 +5115,14 @@ func (s *SessionAffinitySelector) peekRequestBinding(providers []string, model s
 		return ""
 	}
 
-	info, _ := cliproxysession.ExtractSessionInfo(opts.Headers, opts.OriginalRequest, opts.Metadata)
-	primaryID, fallbackID, aliases := explicitSessionIDsFromInfo(info, opts.OriginalRequest)
+	payload := opts.OriginalRequest
+	if opts.Passthrough != nil {
+		payload = nil
+	}
+	info, _ := cliproxysession.ExtractSessionInfo(opts.Headers, payload, opts.Metadata)
+	primaryID, fallbackID, aliases := explicitSessionIDsFromInfo(info, payload)
 	if primaryID == "" && s.matcher != nil {
-		turns := cliproxysession.ExtractCanonicalTurns(opts.SourceFormat, opts.OriginalRequest)
+		turns := cliproxysession.ExtractCanonicalTurns(opts.SourceFormat, payload)
 		fingerprints, minPrefixLength, tailFingerprints, envDigest := s.matcher.PrepareExt(turns)
 		if len(fingerprints) > 0 && minPrefixLength > 0 && minPrefixLength <= len(fingerprints) {
 			for _, provider := range candidateProviders {
@@ -5144,7 +5148,7 @@ func (s *SessionAffinitySelector) peekRequestBinding(providers []string, model s
 		return "", false
 	}
 	if primaryID == "" {
-		primaryID, fallbackID = extractImplicitSessionIDs(opts.OriginalRequest, opts.Metadata)
+		primaryID, fallbackID = extractImplicitSessionIDs(payload, opts.Metadata)
 	}
 	primaryID = cliproxysession.BoundSessionIdentity(primaryID)
 	fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)

@@ -1421,15 +1421,8 @@ func claudeWindowsRejected(signals map[string]string, model string, now time.Tim
 	return false
 }
 
-// selectorUsesWeights reports whether selector, or the selector it wraps,
+// selectorUsesWeights reports whether selector, or any selector it wraps,
 // distributes by credential weight, so weight-0 credentials must be excluded.
 func selectorUsesWeights(selector Selector) bool {
-	switch typed := selector.(type) {
-	case *WeightedRoundRobinSelector:
-		return true
-	case *ClaudeWeeklyResetFirstSelector:
-		return selectorUsesWeights(typed.fallback())
-	default:
-		return false
-	}
+	return UnwrapWeightedRoundRobinSelector(selector) != nil
 }

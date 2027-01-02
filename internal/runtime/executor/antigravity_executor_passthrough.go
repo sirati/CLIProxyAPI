@@ -402,12 +402,17 @@ func (e *AntigravityExecutor) sendPassthrough(ctx context.Context, call *antigra
 		if errReq != nil {
 			return nil, errReq
 		}
+		if pt.API == antigravityrelay.APICloudCode {
+			httpReq.Header.Del(antigravity.AccountTrackHeader)
+			helps.ApplyAntigravityAccountTrack(httpReq, call.auth)
+		}
 		cliproxyauth.RecordAntigravityBusinessExecutionAttempt(ctx, antigravityAuthID(call.auth))
 		httpResp, errDo := (helps.StreamRequestClient{Client: &traced}).Do(httpReq)
 		if errDo != nil {
 			return nil, errDo
 		}
 		if httpResp.StatusCode < http.StatusBadRequest {
+			clearAntigravityTransientNotFoundBackoff(call.auth, call.model)
 			httpResp.Request = nil
 			return httpResp, nil
 		}

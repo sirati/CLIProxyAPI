@@ -342,6 +342,27 @@ func TestTerminalSuspensionSurvivesRestartAndClearsOnReenable(t *testing.T) {
 			t.Fatalf("ClearTerminalAccountState left stale key %q", key)
 		}
 	}
+
+	diskMeta := map[string]any{
+		"refresh_token":           "keep-refresh",
+		TerminalReasonMetadataKey: "validation_required",
+		"terminal_at":             "2027-01-01T00:00:00Z",
+		"terminal_message":        "Verify your account",
+		"validation_url":          "https://accounts.google.com/verify",
+		"validation_url_text":     "Verify",
+		"terminal_error_domain":   "cloudcode-pa.googleapis.com",
+		"terminal_trace_id":       "trace-disk",
+		"terminal_request_id":     "req-disk",
+	}
+	ClearTerminalAccountMetadata(diskMeta)
+	if got := diskMeta["refresh_token"]; got != "keep-refresh" {
+		t.Fatalf("ClearTerminalAccountMetadata altered refresh_token = %#v", got)
+	}
+	for _, key := range terminalAccountMetadataKeys {
+		if _, exists := diskMeta[key]; exists {
+			t.Fatalf("ClearTerminalAccountMetadata left stale key %q", key)
+		}
+	}
 }
 
 // TestTerminalSuspensionFeedsUpstreamRefreshSkip checks the fit with

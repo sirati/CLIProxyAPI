@@ -9,6 +9,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
 
 // Even while the relay is on, the proactive refresh loop keeps Antigravity
@@ -196,5 +197,58 @@ func TestAntigravityDurableBucketExhaustionRebindsSessionAffinityOnSiblingModel(
 	}
 	if selector.shouldPreserveBindingWhenUnavailable(context.Background(), []*Auth{ag1}, "gemini-4-neon-xhigh", opts, "ag-1", now) {
 		t.Fatal("shouldPreserveBindingWhenUnavailable(sibling) = true, want false so session rebinds off exhausted account")
+	}
+}
+
+func TestSessionAffinityPassthroughIgnoresRelayedBodyInOnResultAndPeek(t *testing.T) {
+	selector := NewSessionAffinitySelector(&RoundRobinSelector{})
+	t.Cleanup(selector.Stop)
+
+	bodyPayload := []byte(`{"prompt_cache_key":"relayed-body-key","metadata":{"user_id":"user_1_account__session_relayed-body-id"},"request":{"contents":[{"role":"user","parts":[{"text":"hello world"}]}]}}`)
+	agDirect := &Auth{ID: "ag-direct", Provider: "antigravity", Status: StatusActive}
+	directOpts := cliproxyexecutor.Options{
+		Headers:         http.Header{},
+		OriginalRequest: bodyPayload,
+		Metadata:        map[string]any{},
+	}
+	picked, errPick := selector.Pick(context.Background(), "antigravity", "gemini-4-neon-xhigh", directOpts, []*Auth{agDirect})
+	if errPick != nil || picked == nil || picked.ID != "ag-direct" {
+		t.Fatalf("direct Pick() = (%v, %v), want ag-direct", picked, errPick)
+	}
+	if gotDirect, okDirect := selector.peekRequestBinding([]string{"antigravity"}, "gemini-4-neon-xhigh", directOpts); !okDirect || gotDirect != "ag-direct" {
+		t.Fatalf("direct peekRequestBinding() = (%q, %v), want (\"ag-direct\", true)", gotDirect, okDirect)
+	}
+
+	// Passthrough peekRequestBinding must ignore OriginalRequest and return unbound.
+	ptOpts := cliproxyexecutor.Options{
+		Headers:         http.Header{},
+		OriginalRequest: bodyPayload,
+		Metadata:        map[string]any{},
+		Passthrough:     &cliproxyexecutor.PassthroughRequest{API: antigravityrelay.APICloudCode, Call: "streamGenerateContent"},
+	}
+	if gotPT, okPT := selector.peekRequestBinding([]string{"antigravity"}, "gemini-4-neon-xhigh", ptOpts); okPT || gotPT != "" {
+		t.Fatalf("passthrough peekRequestBinding() = (%q, %v), want (\"\", false)", gotPT, okPT)
+	}
+
+	// Seed a model-less cache key matching the body-extracted session ID (the nsModel=""
+	// key path used for passthrough OnResult). A failing passthrough OnResult without
+	// headers must NOT extract a session ID from OriginalRequest or evict this binding.
+	bodyID, _ := extractSessionIDs(http.Header{}, bodyPayload, map[string]any{})
+	if bodyID == "" {
+		t.Fatal("expected bodyPayload to produce an extracted session ID for regression check")
+	}
+	modelLessKey := sessionAffinityCacheKey("antigravity", cliproxysession.BoundSessionIdentity(bodyID), "", "")
+	selector.cache.Set(modelLessKey, "ag-direct")
+
+	selector.OnResult(Result{
+		AuthID:   "ag-direct",
+		Provider: "antigravity",
+		Model:    "gemini-4-neon-xhigh",
+		Success:  false,
+		Error:    &Error{Code: "upstream_error", Message: "boom", HTTPStatus: http.StatusInternalServerError},
+		Options:  ptOpts,
+	})
+	if gotAuth, ok := selector.cache.Get(modelLessKey); !ok || gotAuth != "ag-direct" {
+		t.Fatalf("passthrough OnResult evicted body-keyed binding: cache.Get() = (%q, %v), want (\"ag-direct\", true)", gotAuth, ok)
 	}
 }

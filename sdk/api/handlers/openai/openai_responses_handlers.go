@@ -1291,7 +1291,7 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 	// Codex, an overloaded upstream is waited out in the proxy, one try at a
 	// time per credential and model, and Codex sees a slow start instead of
 	// the failure.
-	if isCodexResponsesClientRequest(c) && (h.AuthManager == nil || h.AuthManager.OutageHoldEnabledForProvider("codex")) {
+	if isCodexResponsesClientRequest(c, h.codexExtraUserAgents()...) && (h.AuthManager == nil || h.AuthManager.OutageHoldEnabledForProvider("codex")) {
 		cliCtx = coreauth.WithOutageHold(cliCtx)
 	}
 	cliCancel := func(err error) {

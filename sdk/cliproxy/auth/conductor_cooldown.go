@@ -6742,6 +6742,17 @@ func HasTerminalAccountSuspension(auth *Auth) bool {
 	return hasTerminalAccountSuspension(auth)
 }
 
+// ClearTerminalAccountMetadata removes all terminal account markers, validation
+// links, and trace metadata keys from a credential metadata map.
+func ClearTerminalAccountMetadata(metadata map[string]any) {
+	if metadata == nil {
+		return
+	}
+	for _, key := range terminalAccountMetadataKeys {
+		delete(metadata, key)
+	}
+}
+
 // ClearTerminalAccountState removes all terminal account markers, validation
 // links, trace metadata, and strike state when an operator re-enables a
 // credential so stale verification details never linger on an active account.
@@ -6750,12 +6761,7 @@ func ClearTerminalAccountState(auth *Auth) {
 		return
 	}
 	clearValidationStrikeState(auth)
-	if auth.Metadata == nil {
-		return
-	}
-	for _, key := range terminalAccountMetadataKeys {
-		delete(auth.Metadata, key)
-	}
+	ClearTerminalAccountMetadata(auth.Metadata)
 }
 
 // skipBackgroundRefreshForTerminalSuspension reports whether background OAuth

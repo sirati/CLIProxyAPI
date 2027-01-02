@@ -181,6 +181,7 @@ func run() (exitStatus int) {
 		managementBaseURL:           &managementBaseURL,
 		localModel:                  &localModel,
 	})
+	registerHandoffFlags()
 
 	// For legacy --discover-json or -check-config JSON requests, keep stdout clean.
 	isJSONDiscover := argvEnablesBoolFlagWithSet(flag.CommandLine, os.Args[1:], "discover-json")
@@ -225,7 +226,6 @@ func run() (exitStatus int) {
 		}
 	}
 
-	registerHandoffFlags()
 	// Parse the command-line flags.
 	flag.Parse()
 	applyHandoffFlags()
@@ -1061,6 +1061,7 @@ func registerServerFlags(fs *flag.FlagSet, opts *serverFlagPointers) {
 func argvEnablesBoolFlag(args []string, name string) bool {
 	fs := flag.NewFlagSet("cli-proxy-api", flag.ContinueOnError)
 	registerServerFlags(fs, newDiscardServerFlagPointers())
+	registerHandoffFlagsOn(fs, new(string), new(bool), new(bool))
 	return argvEnablesBoolFlagWithSet(fs, args, name)
 }
 

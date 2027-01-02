@@ -440,3 +440,56 @@ func TestClaudeWeeklyResetFirst_AntigravityStartupModelHintPicksSoonestWithoutRe
 		t.Fatal("expected CrossAccountFailoverMetadataKey=false because startup already picked ag-soon")
 	}
 }
+
+func TestSelectorExcludesZeroWeightUnwrapsNestedWeightedSelectors(t *testing.T) {
+	t.Parallel()
+
+	wrappedWeighted := NewSessionAffinitySelector(NewClaudeWeeklyResetFirstSelector(&WeightedRoundRobinSelector{}))
+	t.Cleanup(wrappedWeighted.Stop)
+	wrappedRR := NewSessionAffinitySelector(NewClaudeWeeklyResetFirstSelector(&RoundRobinSelector{}))
+	t.Cleanup(wrappedRR.Stop)
+	affinityWeighted := NewSessionAffinitySelector(&WeightedRoundRobinSelector{})
+	t.Cleanup(affinityWeighted.Stop)
+
+	cases := []struct {
+		name string
+		sel  Selector
+		want bool
+	}{
+		{name: "bare weighted", sel: &WeightedRoundRobinSelector{}, want: true},
+		{name: "weekly wrapping weighted", sel: NewClaudeWeeklyResetFirstSelector(&WeightedRoundRobinSelector{}), want: true},
+		{name: "affinity wrapping weighted", sel: affinityWeighted, want: true},
+		{name: "affinity wrapping weekly wrapping weighted", sel: wrappedWeighted, want: true},
+		{name: "affinity wrapping weekly wrapping round-robin", sel: wrappedRR, want: false},
+		{name: "fill-first", sel: &FillFirstSelector{}, want: false},
+		{name: "nil", sel: nil, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := selectorExcludesZeroWeight(tc.sel); got != tc.want {
+				t.Fatalf("selectorExcludesZeroWeight(%s) = %t, want %t", tc.name, got, tc.want)
+			}
+			if got := selectorUsesWeights(tc.sel); got != tc.want {
+				t.Fatalf("selectorUsesWeights(%s) = %t, want %t", tc.name, got, tc.want)
+			}
+		})
+	}
+
+	// Count-tokens via SessionAffinitySelector -> ClaudeWeeklyResetFirstSelector -> WeightedRoundRobinSelector
+	// must also exclude weight-0 credentials.
+	zero := claudeWeeklyAuth("claude-zero", nil)
+	zero.Attributes = map[string]string{AttributeWeight: "0"}
+	zero.Status = StatusActive
+	positive := claudeWeeklyAuth("claude-pos", nil)
+	positive.Attributes = map[string]string{AttributeWeight: "1"}
+	positive.Status = StatusActive
+	picked, err := wrappedWeighted.Pick(context.Background(), "claude", "claude-opus-5-5", cliproxyexecutor.Options{
+		Metadata: map[string]any{countTokensOperationMetadataKey: true},
+	}, []*Auth{zero, positive})
+	if err != nil {
+		t.Fatalf("count_tokens Pick() error = %v", err)
+	}
+	if picked == nil || picked.ID != "claude-pos" {
+		t.Fatalf("count_tokens Pick() = %v, want claude-pos", picked)
+	}
+}

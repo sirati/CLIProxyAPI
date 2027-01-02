@@ -1647,3 +1647,56 @@ func mustGetAuthByID(t *testing.T, manager *coreauth.Manager, id string) *coreau
 	}
 	return got
 }
+
+func TestSetSourceAuthFileDisabledReenableClearsAllTerminalMetadata(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "antigravity-terminal.json")
+	initial := `{
+		"type": "antigravity",
+		"refresh_token": "keep-refresh",
+		"disabled": true,
+		"terminal_reason": "validation_required",
+		"terminal_at": "2027-01-01T00:00:00Z",
+		"terminal_message": "Account verification required",
+		"validation_url": "https://accounts.google.com/verify",
+		"validation_url_text": "Verify account",
+		"terminal_error_domain": "cloudcode-pa.googleapis.com",
+		"terminal_trace_id": "trace-123",
+		"terminal_request_id": "req-456"
+	}`
+	if errWrite := os.WriteFile(path, []byte(initial), 0o600); errWrite != nil {
+		t.Fatalf("write auth file: %v", errWrite)
+	}
+
+	if errEnable := setSourceAuthFileDisabled(path, false); errEnable != nil {
+		t.Fatalf("setSourceAuthFileDisabled(false) error = %v", errEnable)
+	}
+
+	persistedData, errRead := os.ReadFile(path)
+	if errRead != nil {
+		t.Fatalf("read persisted auth file: %v", errRead)
+	}
+	var persisted map[string]any
+	if errUnmarshal := json.Unmarshal(persistedData, &persisted); errUnmarshal != nil {
+		t.Fatalf("decode persisted auth file: %v", errUnmarshal)
+	}
+	if got := persisted["disabled"]; got != false {
+		t.Fatalf("persisted disabled = %#v, want false", got)
+	}
+	if got := persisted["refresh_token"]; got != "keep-refresh" {
+		t.Fatalf("persisted refresh_token = %#v, want keep-refresh", got)
+	}
+	for _, key := range []string{
+		coreauth.TerminalReasonMetadataKey,
+		"terminal_at",
+		"terminal_message",
+		"validation_url",
+		"validation_url_text",
+		"terminal_error_domain",
+		"terminal_trace_id",
+		"terminal_request_id",
+	} {
+		if _, exists := persisted[key]; exists {
+			t.Fatalf("setSourceAuthFileDisabled(false) left stale terminal key %q on disk: %#v", key, persisted)
+		}
+	}
+}

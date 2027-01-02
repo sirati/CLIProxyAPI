@@ -28,6 +28,10 @@ func TestArgvEnablesBoolFlag(t *testing.T) {
 		{name: "check-config disabled explicitly", args: []string{"--check-config=false"}, flag: "check-config", want: false},
 		{name: "config value matching check-config flag name", args: []string{"-config", "-check-config"}, flag: "check-config", want: false},
 		{name: "google-ultra-login before check-config", args: []string{"-google-ultra-login", "-check-config", "-config", "config.yaml"}, flag: "check-config", want: true},
+		{name: "upgrade bool handoff flag before check-config", args: []string{"-upgrade", "-check-config"}, flag: "check-config", want: true},
+		{name: "takeover bool handoff flag before discover-json", args: []string{"-takeover", "-discover-json"}, flag: "discover-json", want: true},
+		{name: "handoff-socket value skipped before check-config", args: []string{"-handoff-socket", "/tmp/handoff.sock", "-check-config"}, flag: "check-config", want: true},
+		{name: "handoff-socket value matching check-config flag name", args: []string{"-handoff-socket", "-check-config"}, flag: "check-config", want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

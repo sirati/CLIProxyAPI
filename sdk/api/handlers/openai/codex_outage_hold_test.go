@@ -93,7 +93,7 @@ func newCodexHoldRouterWithConfig(t *testing.T, executor *codexHoldExecutor, cfg
 	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
 	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
 	router := gin.New()
-	router.POST("/v1/responses", NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)).Responses)
+	router.POST("/v1/responses", NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager)).Responses)
 	return router, model
 }
 
@@ -208,5 +208,34 @@ func TestCodexClientIsRecognisedByItsOwnHeaders(t *testing.T) {
 	c.Request.Header.Set("User-Agent", "curl/8.0")
 	if isCodexResponsesClientRequest(c) {
 		t.Error("a plain client was recognised as Codex")
+	}
+}
+
+func TestCodexExtraUserAgentStreamWaitsOutAnOverload(t *testing.T) {
+	executor := &codexHoldExecutor{id: "codex-hold-extra-ua", failures: 3}
+	cfg := &internalconfig.Config{
+		DisableCooling: true,
+		SDKConfig: sdkconfig.SDKConfig{
+			Client: sdkconfig.ClientConfig{
+				Codex: sdkconfig.CodexClientConfig{
+					ExtraUserAgents: []string{"custom-codex-harness"},
+				},
+			},
+		},
+	}
+	router, model := newCodexHoldRouterWithConfig(t, executor, cfg)
+
+	recorder := postCodexHoldRequest(router, model, map[string]string{
+		"User-Agent": "custom-codex-harness/1.0",
+	})
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s, want 200 after the overload clears", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), "response.completed") {
+		t.Fatalf("body = %q, want response.completed", recorder.Body.String())
+	}
+	if calls := executor.Calls(); calls != 4 {
+		t.Fatalf("upstream calls = %d, want 4 (3 overloads, 1 answer)", calls)
 	}
 }

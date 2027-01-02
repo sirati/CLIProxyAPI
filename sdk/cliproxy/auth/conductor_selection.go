@@ -2713,10 +2713,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	targetKey := canonicalSchedulingProvider(provider)
 	affinitySelector, hasAffinity := selector.(*SessionAffinitySelector)
 	trackTransientAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindOnQuotaOnly || affinitySelector.rebindNeverForModel(model))
-	_, weighted := selector.(*WeightedRoundRobinSelector)
-	if hasAffinity && affinitySelector != nil {
-		_, weighted = affinitySelector.fallback.(*WeightedRoundRobinSelector)
-	}
+	weighted := selectorUsesWeights(selector)
 	trackPinnedAccounting := pinnedAuthID != "" && weighted
 	var accountingCandidates, affinityCandidates []*Auth
 	if trackTransientAffinity {
@@ -3314,10 +3311,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	registryRef := registry.GetGlobalRegistry()
 	affinitySelector, hasAffinity := selector.(*SessionAffinitySelector)
 	trackTransientAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindOnQuotaOnly || affinitySelector.rebindNeverForModel(model))
-	_, weighted := selector.(*WeightedRoundRobinSelector)
-	if hasAffinity && affinitySelector != nil {
-		_, weighted = affinitySelector.fallback.(*WeightedRoundRobinSelector)
-	}
+	weighted := selectorUsesWeights(selector)
 	trackPinnedAccounting := pinnedAuthID != "" && weighted
 	var accountingCandidates, affinityCandidates []*Auth
 	if trackTransientAffinity {
@@ -3715,14 +3709,7 @@ func authCoolingSummary(auth *Auth, model string, next time.Time, now time.Time)
 }
 
 func selectorExcludesZeroWeight(selector Selector) bool {
-	if _, weighted := selector.(*WeightedRoundRobinSelector); weighted {
-		return true
-	}
-	if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity != nil {
-		_, weighted := affinity.fallback.(*WeightedRoundRobinSelector)
-		return weighted
-	}
-	return false
+	return selectorUsesWeights(selector)
 }
 
 type routeProvidersContextKey struct{}
@@ -3802,8 +3789,8 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 				continue
 			}
 		}
-		if _, hasExec := m.executorLocked(rawProvider); !hasExec {
-			if _, hasNormExec := m.executorLocked(providerKey); !hasNormExec {
+		if _, hasExec := m.executorForAuthLocked(candidate, rawProvider); !hasExec {
+			if _, hasNormExec := m.executorForAuthLocked(candidate, providerKey); !hasNormExec {
 				continue
 			}
 		}

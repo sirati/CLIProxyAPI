@@ -40,9 +40,13 @@ var (
 )
 
 func registerHandoffFlags() {
-	flag.StringVar(&handoffSocket, "handoff-socket", defaultHandoffSocket(), "Control socket for seamless upgrades (default: $CLIPROXY_HANDOFF_SOCKET, else handoff.sock in $RUNTIME_DIRECTORY; empty disables)")
-	flag.BoolVar(&upgradeFlag, "upgrade", false, "Hand the running service over to this binary without dropping connections")
-	flag.BoolVar(&takeoverFlag, "takeover", false, "Take over from the running service (started by -upgrade)")
+	registerHandoffFlagsOn(flag.CommandLine, &handoffSocket, &upgradeFlag, &takeoverFlag)
+}
+
+func registerHandoffFlagsOn(fs *flag.FlagSet, socket *string, upgrade, takeover *bool) {
+	fs.StringVar(socket, "handoff-socket", defaultHandoffSocket(), "Control socket for seamless upgrades (default: $CLIPROXY_HANDOFF_SOCKET, else handoff.sock in $RUNTIME_DIRECTORY; empty disables)")
+	fs.BoolVar(upgrade, "upgrade", false, "Hand the running service over to this binary without dropping connections")
+	fs.BoolVar(takeover, "takeover", false, "Take over from the running service (started by -upgrade)")
 }
 
 func defaultHandoffSocket() string {

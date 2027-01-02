@@ -8,8 +8,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -246,4 +248,119 @@ func TestExecutePassthroughStreamLogsInBandErrorWhenClientCancelsBeforeEOF(t *te
 	if strings.Contains(logged, "PRIVATE_THOUGHT") {
 		t.Fatalf("log output leaked private thought text: %s", logged)
 	}
+}
+
+func TestSendPassthroughReconcilesAccountTrackAndClearsTransientNotFoundBackoff(t *testing.T) {
+	resetAntigravityCreditsRetryState()
+	t.Cleanup(resetAntigravityCreditsRetryState)
+
+	exec := NewAntigravityExecutor(&config.Config{})
+
+	runCall := func(t *testing.T, auth *cliproxyauth.Auth, incomingTrack string, model string) string {
+		t.Helper()
+		var seenTrack string
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			seenTrack = req.Header.Get(antigravity.AccountTrackHeader)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       http.NoBody,
+			}, nil
+		}))
+		headers := http.Header{"Content-Type": {"application/json"}}
+		if incomingTrack != "" {
+			headers.Set(antigravity.AccountTrackHeader, incomingTrack)
+		}
+		call := &antigravityPassthroughCall{
+			pt: &cliproxyexecutor.PassthroughRequest{
+				Method: http.MethodPost,
+				API:    antigravityrelay.APICloudCode,
+				Call:   "generateContent",
+				Header: headers,
+				Body:   []byte(`{"model":"gemini-4-neon-xhigh","request":{"contents":[]}}`),
+			},
+			auth:  auth,
+			model: model,
+		}
+		resp, err := exec.sendPassthrough(ctx, call)
+		if err != nil {
+			t.Fatalf("sendPassthrough() error = %v", err)
+		}
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return seenTrack
+	}
+
+	t.Run("unified OAuth adds credential account track and replaces stale incoming track", func(t *testing.T) {
+		unifiedConsumer := &cliproxyauth.Auth{
+			ID:       "ag-unified-consumer.json",
+			Provider: "antigravity",
+			Metadata: map[string]any{
+				"access_token": "tok-unified-consumer",
+				"expired":      "2099-01-01T00:00:00Z",
+				"oauth_client": "unified",
+			},
+		}
+		if got := runCall(t, unifiedConsumer, "", "gemini-4-neon-xhigh"); got != antigravity.AccountTrackConsumer {
+			t.Fatalf("unified consumer %s = %q, want %q", antigravity.AccountTrackHeader, got, antigravity.AccountTrackConsumer)
+		}
+
+		unifiedBusiness := &cliproxyauth.Auth{
+			ID:       "ag-unified-business.json",
+			Provider: "antigravity",
+			Metadata: map[string]any{
+				"access_token":  "tok-unified-business",
+				"expired":       "2099-01-01T00:00:00Z",
+				"oauth_client":  "unified",
+				"account_track": "business",
+			},
+		}
+		if got := runCall(t, unifiedBusiness, antigravity.AccountTrackConsumer, "gemini-4-neon-xhigh"); got != antigravity.AccountTrackBusiness {
+			t.Fatalf("unified business %s = %q, want %q", antigravity.AccountTrackHeader, got, antigravity.AccountTrackBusiness)
+		}
+	})
+
+	t.Run("legacy consumer OAuth strips stale incoming account track", func(t *testing.T) {
+		legacyAuth := &cliproxyauth.Auth{
+			ID:       "ag-legacy-consumer.json",
+			Provider: "antigravity",
+			Metadata: map[string]any{
+				"access_token": "tok-legacy",
+				"expired":      "2099-01-01T00:00:00Z",
+			},
+		}
+		if got := runCall(t, legacyAuth, antigravity.AccountTrackBusiness, "gemini-4-neon-xhigh"); got != "" {
+			t.Fatalf("legacy consumer %s = %q, want empty (stripped)", antigravity.AccountTrackHeader, got)
+		}
+	})
+
+	t.Run("HTTP 200 clears transient 404 backoff state", func(t *testing.T) {
+		auth := &cliproxyauth.Auth{
+			ID:       "ag-transient-404-clear.json",
+			Provider: "antigravity",
+			Metadata: map[string]any{
+				"access_token": "tok-404-clear",
+				"expired":      "2099-01-01T00:00:00Z",
+			},
+		}
+		const model = "gemini-4-neon-xhigh"
+		now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+		if d, ok := recordAntigravityTransientNotFoundBackoff(auth, model, now); !ok || d <= 0 {
+			t.Fatalf("recordAntigravityTransientNotFoundBackoff() = (%s, %v), want positive duration", d, ok)
+		}
+		key, okKey := antigravityTransientNotFoundKey(auth, model)
+		if !okKey {
+			t.Fatal("expected valid transient not-found key")
+		}
+		if _, exists := antigravityTransientNotFoundBackoffByAuth.Load(key); !exists {
+			t.Fatal("expected transient 404 backoff entry before 200 OK")
+		}
+
+		_ = runCall(t, auth, "", model)
+
+		if _, stillPresent := antigravityTransientNotFoundBackoffByAuth.Load(key); stillPresent {
+			t.Fatal("sendPassthrough() did not clear transient 404 backoff entry on HTTP 200 OK")
+		}
+	})
 }

@@ -210,12 +210,24 @@ func mergeCodexLimitWebsocketPayload(
 // credentials with a Codex usage limit, and every other error as the base
 // handler does.
 func (h *OpenAIResponsesAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.ErrorMessage) {
-	if detail, headers, ok := h.codexRetry(msg); ok {
-		body, _ := json.Marshal(map[string]any{"error": detail})
-		msg = &interfaces.ErrorMessage{StatusCode: http.StatusTooManyRequests, DirectResponse: true, Body: body, Headers: headers}
-	} else if detail, headers, ok := h.codexLimit(msg); ok {
-		body := mergeCodexLimitBody(msg, detail)
-		msg = &interfaces.ErrorMessage{StatusCode: http.StatusTooManyRequests, DirectResponse: true, Body: body, Headers: headers}
+	rawStatus := http.StatusInternalServerError
+	var errCause error
+	if msg != nil {
+		if msg.StatusCode > 0 {
+			rawStatus = msg.StatusCode
+		}
+		errCause = msg.Error
+	}
+	// Honor an explicit routing.cooldown.status-code override (e.g. 529)
+	// instead of rewriting into a direct 429 Codex limit/retry response.
+	if _, statusOverridden := h.ResolveCooldownStatusCode(rawStatus, errCause); !statusOverridden {
+		if detail, headers, ok := h.codexRetry(msg); ok {
+			body, _ := json.Marshal(map[string]any{"error": detail})
+			msg = &interfaces.ErrorMessage{StatusCode: http.StatusTooManyRequests, DirectResponse: true, Body: body, Headers: headers}
+		} else if detail, headers, ok := h.codexLimit(msg); ok {
+			body := mergeCodexLimitBody(msg, detail)
+			msg = &interfaces.ErrorMessage{StatusCode: http.StatusTooManyRequests, DirectResponse: true, Body: body, Headers: headers}
+		}
 	}
 	h.BaseAPIHandler.WriteErrorResponse(c, msg)
 }

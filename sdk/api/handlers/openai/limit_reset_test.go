@@ -167,3 +167,51 @@ func TestResponsesLimitPreservesRecoveryMarker(t *testing.T) {
 		t.Fatalf("marker lost from HTTP: %s", recorder.Body.String())
 	}
 }
+
+func TestResponsesWriteErrorResponseHonorsCooldownStatusCodeOverride(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &sdkconfig.SDKConfig{CooldownStatusCode: 529}
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(cfg, nil))
+
+	t.Run("long cooldown honors override instead of 429 usage_limit_reached", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		h.WriteErrorResponse(c, codexCooldownMessage())
+
+		if recorder.Code != 529 {
+			t.Fatalf("status = %d, want 529; body = %s", recorder.Code, recorder.Body.String())
+		}
+		if got := ojson.GetBytes(recorder.Body.Bytes(), "error.type").String(); got == "usage_limit_reached" {
+			t.Fatalf("override dropped into usage_limit_reached rewrite: %s", recorder.Body.String())
+		}
+		if got := recorder.Header().Get("X-Codex-Primary-Used-Percent"); got != "" {
+			t.Fatalf("unexpected Codex limit header %q when cooldown status code is overridden", got)
+		}
+	})
+
+	t.Run("short cooldown honors override instead of 429 codexRetry", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		h.WriteErrorResponse(c, &interfaces.ErrorMessage{
+			StatusCode: http.StatusTooManyRequests,
+			Error:      coreauth.NewModelCooldownError("gpt-6.1-sol", "codex", 30*time.Second),
+		})
+
+		if recorder.Code != 529 {
+			t.Fatalf("status = %d, want 529; body = %s", recorder.Code, recorder.Body.String())
+		}
+	})
+
+	t.Run("paced non-cooldown request still answers with 429 Retry-After", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		h.WriteErrorResponse(c, &interfaces.ErrorMessage{
+			StatusCode: http.StatusTooManyRequests,
+			Error:      coreauth.NewCodexPacedError(45*time.Second, false),
+		})
+
+		if recorder.Code != http.StatusTooManyRequests || recorder.Header().Get("Retry-After") != "45" {
+			t.Fatalf("status = %d, Retry-After = %q, want 429 and 45", recorder.Code, recorder.Header().Get("Retry-After"))
+		}
+	})
+}

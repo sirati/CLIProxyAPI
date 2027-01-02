@@ -246,8 +246,7 @@ func setSourceAuthFileDisabled(path string, disabled bool) error {
 	coreauth.NormalizeCredentialMetadata(metadata)
 	metadata["disabled"] = disabled
 	if !disabled {
-		delete(metadata, coreauth.TerminalReasonMetadataKey)
-		delete(metadata, "terminal_at")
+		coreauth.ClearTerminalAccountMetadata(metadata)
 	}
 	raw, errMarshal := json.Marshal(metadata)
 	if errMarshal != nil {
