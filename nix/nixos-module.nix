@@ -1,9 +1,10 @@
 # NixOS system module: runs CLIProxyAPI inside an isolated systemd-nspawn
-# container together with its own dedicated Tailscale instance.
+# container together with its own dedicated Tailscale instance, built on top of
+# `extra-tailscale.nixosModules.primitive` (`services.tailscaleContainers`).
 #
 # Network & security boundary:
-# - The host never receives the `cliproxyapi` binary on PATH; only `cliproxyman`
-#   (with Bash autocompletion) is installed on the host.
+# - The host never receives the `cliproxyapi` binary (or `extra-tailscale` CLI)
+#   on PATH; only `cliproxyman` (with Bash autocompletion) is installed.
 # - The container runs in a private network namespace with its own `tailscaled`
 #   and `tailscale0` device that only CLIProxyAPI can use.
 # - Agent APIs and the management UI listen strictly on container `127.0.0.1`
@@ -14,7 +15,10 @@
 #   and any explicitly configured `extraPeerInterfaces`.
 # - By default (`allowedUsers = []`, `allowedGroups = []`), only root (`sudo`)
 #   can run `cliproxyman` privileged operations or read secrets.
-{ self }:
+{
+  self,
+  extra-tailscale,
+}:
 {
   config,
   lib,
@@ -24,9 +28,26 @@
 let
   cfg = config.services.cliproxyapi-container;
   bridgeHostDir = "/run/cliproxyapi-container-${cfg.containerName}";
-  bridgeSocketHost = "${bridgeHostDir}/api.sock";
   bridgeContainerDir = "/run/cliproxyapi-bridge";
-  bridgeSocketContainer = "${bridgeContainerDir}/api.sock";
+  handoffSocket = "/run/cliproxyapi/handoff.sock";
+  cliArgs = lib.escapeShellArgs (
+    [
+      "-config"
+      "/var/lib/cliproxyapi/config.yaml"
+    ]
+    ++ cfg.extraArgs
+  );
+  # ExecReload inside the container. Exit code 3 means nothing was listening on
+  # handoff.sock (for example, the first switch from a pre-handoff container
+  # build); fall back to restarting cliproxyapi.service in place.
+  reloadScript = pkgs.writeShellScript "cliproxyapi-container-reload" ''
+    ${lib.getExe cfg.package} ${cliArgs} -upgrade
+    rc=$?
+    if [ "$rc" -eq 3 ]; then
+      exec ${pkgs.systemd}/bin/systemctl restart --no-block cliproxyapi.service
+    fi
+    exit "$rc"
+  '';
   harnessPackages =
     lib.optional cfg.harnesses.codex.enable cfg.harnesses.codex.package
     ++ lib.optional cfg.harnesses.claude.enable cfg.harnesses.claude.package;
@@ -44,6 +65,7 @@ let
       allowedUsers
       allowedGroups
       ;
+    logDir = if cfg.logMirror.enable then cfg.logMirror.dir else "";
     cliProxyPackage = cfg.package;
   };
 
@@ -133,6 +155,8 @@ EOF
     }) cfg.allowedGroups);
 in
 {
+  imports = [ extra-tailscale.nixosModules.primitive ];
+
   options.services.cliproxyapi-container = {
     enable = lib.mkEnableOption "isolated CLIProxyAPI systemd-nspawn container with dedicated Tailscale";
 
@@ -209,6 +233,55 @@ in
       description = "Persistent host directory holding container config, auths, and root-only secrets.";
     };
 
+    logMirror = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = cfg.allowedUsers != [ ] || cfg.allowedGroups != [ ];
+        defaultText = lib.literalExpression "config.services.cliproxyapi-container.allowedUsers != [ ] || config.services.cliproxyapi-container.allowedGroups != [ ]";
+        description = ''
+          Mirror the container's systemd journal into a host directory readable
+          via POSIX ACLs by allowedUsers and allowedGroups without sudo or
+          host-wide systemd-journal access. Runs as a separate host service so
+          enabling it never restarts the container.
+        '';
+      };
+
+      dir = lib.mkOption {
+        type = lib.types.str;
+        default =
+          if cfg.containerName == "cliproxyapi" then
+            "/var/log/cliproxyapi"
+          else
+            "/var/log/cliproxyapi-${cfg.containerName}";
+        defaultText = lib.literalExpression ''"/var/log/cliproxyapi" (or "/var/log/cliproxyapi-<containerName>")'';
+        description = "Host directory holding the read-only mirrored container journal files.";
+      };
+
+      maxUse = lib.mkOption {
+        type = lib.types.str;
+        default = "256M";
+        description = "Maximum disk space used by the mirrored container journal.";
+      };
+
+      maxFileSize = lib.mkOption {
+        type = lib.types.str;
+        default = "32M";
+        description = "Maximum size of each individual mirrored journal file before rotation.";
+      };
+
+      maxFiles = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 16;
+        description = "Maximum number of rotated mirrored journal files to keep.";
+      };
+
+      initialLookback = lib.mkOption {
+        type = lib.types.str;
+        default = "7 days ago";
+        description = "Initial journalctl --since lookback when seeding a fresh mirror with no saved cursor.";
+      };
+    };
+
     tailscaleStateDir = lib.mkOption {
       type = lib.types.str;
       default = "/var/lib/cliproxyapi-container/tailscale";
@@ -231,6 +304,28 @@ in
       type = lib.types.lines;
       default = "";
       description = "Extra top-level YAML appended when initializing config.yaml on first boot.";
+    };
+
+    seamlessUpgrade = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Reload the container and hand the running CLIProxyAPI process to the
+        new build on switch instead of restarting the container or service, so
+        active connections and streams are not interrupted.
+      '';
+    };
+
+    extraArgs = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Extra command-line arguments passed to cliproxyapi inside the container.";
+    };
+
+    environment = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      description = "Extra environment variables for cliproxyapi.service inside the container.";
     };
 
     # External CLIs that CLIProxyAPI features run inside the container
@@ -279,96 +374,72 @@ in
     # Grant scoped NOPASSWD access to the immutable helper ONLY for configured allowedUsers/allowedGroups.
     security.sudo.extraRules = lib.mkIf (sudoRules != [ ]) sudoRules;
 
-    # Persistent host state directories (root-only) and Unix bridge runtime directory.
+    # Persistent host state directory (root-only). Tailscale state, Unix bridge
+    # runtime directory, and optional logMirror directory/ACLs are managed by
+    # services.tailscaleContainers.${cfg.containerName}.
     systemd.tmpfiles.rules = [
       "d ${cfg.stateDir} 0700 root root -"
-      "d ${cfg.tailscaleStateDir} 0700 root root -"
-      "d ${bridgeHostDir} 0755 root root -"
     ];
 
-    # Provide internet egress for the container's private network namespace.
-    networking.nat = lib.mkIf cfg.enableNat {
-      enable = lib.mkDefault true;
-      internalInterfaces = [ "ve-${cfg.containerName}" ];
-    };
-
-    # Host-side localhost-only TCP -> Unix socket bridge into the container.
-    systemd.sockets."cliproxyapi-container-proxy-${cfg.containerName}" = {
-      description = "Localhost socket bridge for CLIProxyAPI container (${cfg.containerName})";
-      wantedBy = [ "sockets.target" ];
-      listenStreams = [ "127.0.0.1:${toString cfg.hostPort}" ];
-    };
-
-    systemd.services."cliproxyapi-container-proxy-${cfg.containerName}" = {
-      description = "Localhost proxy into CLIProxyAPI container (${cfg.containerName})";
-      requires = [
-        "cliproxyapi-container-proxy-${cfg.containerName}.socket"
-        "container@${cfg.containerName}.service"
-      ];
-      after = [
-        "cliproxyapi-container-proxy-${cfg.containerName}.socket"
-        "container@${cfg.containerName}.service"
-      ];
-      serviceConfig = {
-        ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd ${bridgeSocketHost}";
-        PrivateTmp = true;
-        PrivateNetwork = false;
+    services.tailscaleContainers.${cfg.containerName} = {
+      enable = true;
+      containerName = cfg.containerName;
+      inherit (cfg)
+        hostAddress
+        localAddress
+        enableNat
+        ;
+      extraInterfaces = cfg.extraPeerInterfaces;
+      extraMacvlans = cfg.extraMacvlans;
+      reloadIfChanged = cfg.seamlessUpgrade;
+      timeoutStartSec = if cfg.seamlessUpgrade then "4min" else "1min";
+      tailscaleStateDir = cfg.tailscaleStateDir;
+      tailscaleSocketDir = null;
+      inherit bridgeHostDir bridgeContainerDir;
+      useHostResolvConf = true;
+      blockPrivateEgress = false;
+      tailscale = {
+        openFirewall = true;
+        shieldsUp = false;
       };
-    };
-
-    # Isolated systemd-nspawn container with its own Tailscale instance and CLIProxyAPI.
-    containers.${cfg.containerName} = {
-      autoStart = true;
-      privateNetwork = true;
-      hostAddress = cfg.hostAddress;
-      localAddress = cfg.localAddress;
-      interfaces = cfg.extraPeerInterfaces;
-      macvlans = cfg.extraMacvlans;
-      allowedDevices = [
+      extraAllowedTCPPorts = [ cfg.peerPort ];
+      exposeToHost = [
         {
-          node = "/dev/net/tun";
-          modifier = "rwm";
+          hostPort = cfg.hostPort;
+          hostAddress = "127.0.0.1";
+          targetAddress = "127.0.0.1";
+          targetPort = cfg.hostPort;
+          socketName = "api.sock";
+          hostUnitName = "cliproxyapi-container-proxy-${cfg.containerName}";
+          containerUnitName = "cliproxyapi-bridge";
+          containerRequires = [ "cliproxyapi.service" ];
+          containerAfter = [ "cliproxyapi.service" ];
         }
       ];
-      bindMounts = {
-        "/var/lib/cliproxyapi" = {
-          hostPath = cfg.stateDir;
-          isReadOnly = false;
-        };
-        "/var/lib/tailscale" = {
-          hostPath = cfg.tailscaleStateDir;
-          isReadOnly = false;
-        };
-        "${bridgeContainerDir}" = {
-          hostPath = bridgeHostDir;
-          isReadOnly = false;
-        };
+      logMirror = {
+        inherit (cfg.logMirror)
+          enable
+          dir
+          maxUse
+          maxFileSize
+          maxFiles
+          initialLookback
+          ;
+        serviceName = "cliproxyapi-log-mirror-${cfg.containerName}";
+        cursorFile = "${cfg.stateDir}/.journal-export-cursor";
+        inherit (cfg) allowedUsers allowedGroups;
       };
-
-      config =
-        { config, pkgs, ... }:
+      extraBindMounts."/var/lib/cliproxyapi" = {
+        hostPath = cfg.stateDir;
+        isReadOnly = false;
+      };
+      extraConfig =
+        { pkgs, ... }:
         {
           imports = [ self.nixosModules.agy ];
 
-          system.stateVersion = lib.mkDefault "24.11";
-          networking.useHostResolvConf = lib.mkDefault true;
-          networking.firewall = {
-            enable = true;
-            trustedInterfaces = [ "lo" ];
-            interfaces = lib.genAttrs peerInterfaces (_: {
-              allowedTCPPorts = [ cfg.peerPort ];
-            });
-          };
-
-          # Dedicated, independent Tailscale daemon inside the container.
-          services.tailscale = {
-            enable = true;
-            openFirewall = true;
-          };
-
           environment.systemPackages = [
             cfg.package
-            pkgs.tailscale
           ]
           ++ harnessPackages;
 
@@ -396,31 +467,36 @@ in
               "tailscaled.service"
             ];
             wantedBy = [ "multi-user.target" ];
+            reloadIfChanged = cfg.seamlessUpgrade;
             # Service PATH does not include system packages; codex and claude
             # are looked up here, agy-namespace in /run/wrappers/bin.
             path = harnessPackages;
-            environment = lib.optionalAttrs (cfg.managementPanel != null) {
-              MANAGEMENT_STATIC_PATH = "${cfg.managementPanel}";
-            };
+            environment =
+              lib.optionalAttrs cfg.seamlessUpgrade {
+                CLIPROXY_HANDOFF_SOCKET = handoffSocket;
+              }
+              // cfg.environment
+              // lib.optionalAttrs (cfg.managementPanel != null) {
+                MANAGEMENT_STATIC_PATH = "${cfg.managementPanel}";
+              };
             serviceConfig = {
               ExecStartPre = "${initScript}";
-              ExecStart = "${lib.getExe cfg.package} -config /var/lib/cliproxyapi/config.yaml";
+              ExecStart = "${lib.getExe cfg.package} ${cliArgs}";
               WorkingDirectory = "/var/lib/cliproxyapi";
+              LimitNOFILE = 524288;
               Restart = "on-failure";
               RestartSec = 5;
-            };
-          };
-
-          # Exposes container 127.0.0.1:<hostPort> ONLY over the bind-mounted Unix socket.
-          systemd.services.cliproxyapi-bridge = {
-            description = "Unix socket bridge to container localhost CLIProxyAPI";
-            after = [ "cliproxyapi.service" ];
-            requires = [ "cliproxyapi.service" ];
-            wantedBy = [ "multi-user.target" ];
-            serviceConfig = {
-              ExecStart = "${pkgs.socat}/bin/socat UNIX-LISTEN:${bridgeSocketContainer},fork,unlink-early,mode=0660 TCP:127.0.0.1:${toString cfg.hostPort}";
-              Restart = "always";
-              RestartSec = 2;
+            }
+            // lib.optionalAttrs cfg.seamlessUpgrade {
+              # READY=1 once serving; the new process sends MAINPID= when it takes
+              # over, which systemd accepts from any process of the unit.
+              Type = "notify";
+              NotifyAccess = "all";
+              # The control socket (/run/cliproxyapi/handoff.sock).
+              RuntimeDirectory = "cliproxyapi";
+              ExecReload = "${reloadScript}";
+              # The takeover waits for the new process to be ready.
+              TimeoutSec = 180;
             };
           };
         };

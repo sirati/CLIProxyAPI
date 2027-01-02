@@ -275,6 +275,12 @@ func (s *Server) reconcilePeerListeners() {
 	}
 }
 
+// StopPeerListeners shuts down dedicated peer-only listeners so a successor
+// process taking over during seamless upgrade can bind them immediately.
+func (s *Server) StopPeerListeners(ctx context.Context) {
+	s.stopPeerListeners(ctx)
+}
+
 func (s *Server) stopPeerListeners(ctx context.Context) {
 	if s == nil || s.peerListeners == nil {
 		return
