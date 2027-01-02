@@ -191,8 +191,12 @@ func selectUsageGuarded(t *testing.T, manager *Manager, provider, model string) 
 // guardedPair returns two active credentials a and b of provider; a carries
 // metadata. Codex credentials get distinct ChatGPT account ids.
 func guardedPair(provider string, metadata map[string]any) (*Auth, *Auth) {
+	if metadata == nil {
+		metadata = map[string]any{}
+	}
+	metadata["refresh_token"] = "refresh-a"
 	a := &Auth{ID: provider + "-a", Provider: provider, Status: StatusActive, Metadata: metadata}
-	b := &Auth{ID: provider + "-b", Provider: provider, Status: StatusActive, Metadata: map[string]any{}}
+	b := &Auth{ID: provider + "-b", Provider: provider, Status: StatusActive, Metadata: map[string]any{"refresh_token": "refresh-b"}}
 	if provider == "codex" {
 		a.Metadata["account_id"] = "acct-a"
 		b.Metadata["account_id"] = "acct-b"

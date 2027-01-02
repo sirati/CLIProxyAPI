@@ -121,6 +121,12 @@ func mergeCodexLimitBody(msg *interfaces.ErrorMessage, detail codexLimitDetail) 
 		if errSet := doc.Set("error.resets_in_seconds", detail.ResetsInSeconds); errSet != nil {
 			continue
 		}
+		if marker := coreauth.RecoveryMarker(msg.Error); marker != "" {
+			existingMsg := doc.Get("error.message").String()
+			if !strings.Contains(existingMsg, marker) {
+				_ = doc.Set("error.message", existingMsg+marker)
+			}
+		}
 		return doc.Bytes()
 	}
 	body, _ := json.Marshal(codexLimitBody{Error: detail})
@@ -158,6 +164,14 @@ func mergeCodexLimitWebsocketPayload(
 		}
 		if errSet := doc.Set("error.resets_in_seconds", limit.ResetsInSeconds); errSet != nil {
 			return nil, false
+		}
+		if errMsg != nil {
+			if marker := coreauth.RecoveryMarker(errMsg.Error); marker != "" {
+				existingMsg := doc.Get("error.message").String()
+				if !strings.Contains(existingMsg, marker) {
+					_ = doc.Set("error.message", existingMsg+marker)
+				}
+			}
 		}
 	}
 	if doc.Get("body.error").IsObject() {
