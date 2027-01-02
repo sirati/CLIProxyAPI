@@ -201,7 +201,7 @@ func (p RefreshPolicy) CredentialCheck(a *Auth, now time.Time, interval time.Dur
 		(p.SkipAntigravityTOS && hasAntigravityTOSViolation(a)) ||
 		(p.SkipSuspended && strings.EqualFold(strings.TrimSpace(a.Provider), "antigravity") && hasTerminalAccountSuspension(a)) ||
 		hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) || hasClaudeAccountOnHoldDisabled(a) ||
-		authDisallowsRefresh(a) || a.AuthKind() == AuthKindAPIKey {
+		authDisallowsRefresh(a) || a.AuthKind() == AuthKindAPIKey || a.IsPeer() {
 		return CredentialRefreshCheck{}
 	}
 	// Only resolve plugin routes when the native grant and its projection are absent.

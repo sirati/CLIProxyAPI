@@ -33,6 +33,7 @@ func (cfg *Config) NormalizePluginsConfig() {
 		cfg.Plugins.StoreSources = sources
 	}
 	cfg.Plugins.StoreAuth = sdkpluginstore.NormalizeAuthConfigs(cfg.Plugins.StoreAuth)
+	cfg.Peers.Normalize()
 	if cfg.Plugins.Configs == nil {
 		cfg.Plugins.Configs = map[string]PluginInstanceConfig{}
 	}

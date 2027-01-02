@@ -4752,7 +4752,7 @@ func (m *Manager) InjectCredentials(req *http.Request, authID string) error {
 	var exec ProviderExecutor
 	if a != nil {
 		authClone = a.Clone()
-		exec, _ = m.executorLocked(executorKeyFromAuth(a))
+		exec, _ = m.executorForAuthLocked(a, executorKeyFromAuth(a))
 	}
 	m.mu.RUnlock()
 	if authClone == nil || exec == nil {
@@ -4804,7 +4804,7 @@ func (m *Manager) PrepareHttpRequest(ctx context.Context, auth *Auth, req *http.
 	if providerKey == "" {
 		return &Error{Code: "provider_not_found", Message: "auth provider is empty"}
 	}
-	exec := m.executorFor(providerKey)
+	exec, _ := m.executorForAuth(auth, providerKey)
 	if exec == nil {
 		return &Error{Code: "provider_not_found", Message: "executor not registered for provider: " + providerKey}
 	}
@@ -4859,7 +4859,7 @@ func (m *Manager) HttpRequest(ctx context.Context, auth *Auth, req *http.Request
 	if providerKey == "" {
 		return nil, &Error{Code: "provider_not_found", Message: "auth provider is empty"}
 	}
-	exec := m.executorFor(providerKey)
+	exec, _ := m.executorForAuth(auth, providerKey)
 	if exec == nil {
 		return nil, &Error{Code: "provider_not_found", Message: "executor not registered for provider: " + providerKey}
 	}
@@ -5238,7 +5238,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 		executorKey = provider
 	}
 	m.mu.RLock()
-	executor, okExec := m.executorLocked(executorKey)
+	executor, okExec := m.executorForAuthLocked(auth, executorKey)
 	m.mu.RUnlock()
 	if !okExec || executor == nil {
 		return auth, &Error{Code: "executor_not_found", Message: "executor not registered for provider", HTTPStatus: http.StatusBadRequest}

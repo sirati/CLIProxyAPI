@@ -113,6 +113,7 @@ type authSelectionEligibility struct {
 	disallowFreeAuth          bool
 	requireImageGeneration    bool
 	globalImageGenDisabledAll bool
+	peerScope                 *PeerScope
 }
 
 func withRequiredAuthKind(ctx context.Context, requiredKind string) context.Context {
@@ -175,6 +176,7 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
 	if ctx != nil {
 		eligibility.requiredKind, _ = ctx.Value(requiredAuthKindContextKey{}).(string)
 		eligibility.credentialPolicy, _ = ctx.Value(credentialPolicyContextKey{}).(string)
+		eligibility.peerScope = PeerScopeFromContext(ctx)
 	}
 	return eligibility
 }
@@ -203,6 +205,9 @@ func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
 		return false
 	}
 	if e.disallowsForImageGeneration(auth) {
+		return false
+	}
+	if !e.peerScope.AllowsAuth(auth) {
 		return false
 	}
 	return auth.allowsModelProtocol(model, e.decisions)
@@ -2686,7 +2691,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	selectorGen := m.selectorGeneration.Load()
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = selectionArgForSelector(selector, model)
 	executor, okExecutor := m.executorLocked(provider)
-	if !okExecutor {
+	if !okExecutor && !m.hasExecutorForProviderOrPeerLocked(provider) {
 		m.mu.RUnlock()
 		return nil, nil, &Error{Code: "executor_not_found", Message: "executor not registered"}
 	}
@@ -2892,6 +2897,15 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	}
 	if selected == nil {
 		return nil, nil, &Error{Code: "auth_not_found", Message: "selector returned no auth"}
+	}
+	if selected.IsPeer() {
+		peerExec, okPeer := m.Executor(PeerExecutorIdentifier)
+		if !okPeer {
+			return nil, nil, &Error{Code: "executor_not_found", Message: "peer executor not registered"}
+		}
+		executor = peerExec
+	} else if executor == nil {
+		return nil, nil, &Error{Code: "executor_not_found", Message: "executor not registered"}
 	}
 	authCopy := selected.Clone()
 	if !selected.indexAssigned {
@@ -3109,7 +3123,7 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
 	setAntigravityKeepaliveMetadata(&opts, !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider([]string{provider}))
 
-	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() || isPassthroughRequest(ctx) {
+	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() || isPassthroughRequest(ctx) || hasPeerScope(ctx) {
 		return m.pickNextLegacy(ctx, provider, model, opts, tried)
 	}
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
@@ -3135,7 +3149,12 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 	}
 	executor, okExecutor := m.Executor(provider)
 	if !okExecutor {
-		return nil, nil, &Error{Code: "executor_not_found", Message: "executor not registered"}
+		m.mu.RLock()
+		okPeerProvider := m.hasExecutorForProviderOrPeerLocked(provider)
+		m.mu.RUnlock()
+		if !okPeerProvider {
+			return nil, nil, &Error{Code: "executor_not_found", Message: "executor not registered"}
+		}
 	}
 	beforeVer := m.syncedVersion.Load()
 	selected, errPick := m.scheduler.pickSingle(ctx, provider, model, opts, tried)
@@ -3148,6 +3167,15 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 	}
 	if selected == nil {
 		return nil, nil, &Error{Code: "auth_not_found", Message: "selector returned no auth"}
+	}
+	if selected.IsPeer() {
+		peerExec, okPeer := m.Executor(PeerExecutorIdentifier)
+		if !okPeer {
+			return nil, nil, &Error{Code: "executor_not_found", Message: "peer executor not registered"}
+		}
+		executor = peerExec
+	} else if executor == nil {
+		return nil, nil, &Error{Code: "executor_not_found", Message: "executor not registered"}
 	}
 	authCopy := selected.Clone()
 	if !selected.indexAssigned {
@@ -3174,16 +3202,18 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 	}
 	normalized := m.normalizeProviders(providers)
 	providerSet := make(map[string]struct{}, len(normalized))
+	m.mu.RLock()
 	for _, provider := range normalized {
 		p := canonicalSchedulingProvider(provider)
 		if p == "" {
 			continue
 		}
-		if _, ok := m.Executor(p); !ok {
+		if !m.hasExecutorForProviderOrPeerLocked(p) {
 			continue
 		}
 		providerSet[p] = struct{}{}
 	}
+	m.mu.RUnlock()
 	if len(providerSet) == 0 {
 		return false
 	}
@@ -3212,7 +3242,7 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 		if _, ok := providerSet[providerKey]; !ok {
 			continue
 		}
-		if _, ok := m.executorLocked(providerKey); !ok {
+		if _, ok := m.executorForAuthLocked(candidate, providerKey); !ok {
 			continue
 		}
 		if modelKey != "" && !m.authServesRouteModel(ctx, registryRef, candidate, model) {
@@ -3302,7 +3332,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if _, ok := providerSet[providerKey]; !ok {
 			continue
 		}
-		if _, ok := m.executorLocked(providerKey); !ok {
+		if _, ok := m.executorForAuthLocked(candidate, providerKey); !ok {
 			continue
 		}
 		if !eligibility.allows(candidate, model) {
@@ -3429,7 +3459,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 						if _, okProv := providerSet[provKey]; !okProv {
 							continue
 						}
-						if _, okExec := m.executorLocked(provKey); !okExec {
+						if _, okExec := m.executorForAuthLocked(cand); !okExec {
 							continue
 						}
 						if !eligibility.allows(cand, model) {
@@ -3507,7 +3537,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	if isAntigravityKeepalive && providerKey != "antigravity" {
 		return nil, nil, "", unboundKeepaliveError()
 	}
-	executor, okExecutor := m.Executor(providerKey)
+	executor, okExecutor := m.executorForAuth(selected, providerKey)
 	if !okExecutor {
 		return nil, nil, "", &Error{Code: "executor_not_found", Message: "executor not registered"}
 	}
@@ -3545,12 +3575,13 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
 	setAntigravityKeepaliveMetadata(&opts, !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider(providers))
 
-	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() || isPassthroughRequest(ctx) {
+	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() || isPassthroughRequest(ctx) || hasPeerScope(ctx) {
 		return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
 	}
 
 	eligibleProviders := make([]string, 0, len(providers))
 	seenProviders := make(map[string]struct{}, len(providers))
+	m.mu.RLock()
 	for _, provider := range providers {
 		providerKey := canonicalSchedulingProvider(provider)
 		if providerKey == "" {
@@ -3559,12 +3590,13 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 		if _, seen := seenProviders[providerKey]; seen {
 			continue
 		}
-		if _, okExecutor := m.Executor(providerKey); !okExecutor {
+		if !m.hasExecutorForProviderOrPeerLocked(providerKey) {
 			continue
 		}
 		seenProviders[providerKey] = struct{}{}
 		eligibleProviders = append(eligibleProviders, providerKey)
 	}
+	m.mu.RUnlock()
 	if len(eligibleProviders) == 0 {
 		return nil, nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
 	}
@@ -3609,7 +3641,7 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	if selected == nil {
 		return nil, nil, "", &Error{Code: "auth_not_found", Message: "selector returned no auth"}
 	}
-	executor, okExecutor := m.Executor(providerKey)
+	executor, okExecutor := m.executorForAuth(selected, providerKey)
 	if !okExecutor {
 		return nil, nil, "", &Error{Code: "executor_not_found", Message: "executor not registered"}
 	}

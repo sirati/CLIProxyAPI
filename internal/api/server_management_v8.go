@@ -95,4 +95,6 @@ func (s *Server) registerManagementV8Routes() {
 	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead} {
 		v8.Handle(method, "/plugin-routes/:id/*subpath", s.mgmt.InvokePluginManagementRoute)
 	}
+
+	s.registerManagementV8PeerRoutes(v8)
 }
