@@ -2496,3 +2496,72 @@ func TestAntigravityRelay_SoftAccountAffinitySwitchesOverOn429CooldownAndReports
 		t.Fatalf("all-exhausted soft-affinity missing recovery marker: %s", bodyExhausted)
 	}
 }
+
+func TestAntigravityRelay_ModelHintPreventsAuxiliaryFlashLiteFreeTierPingPong(t *testing.T) {
+	upstream := newFakeCloudCode(t, nil)
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{
+		credentials: []*auth.Auth{
+			relayCredential("ag-paid", "paid@example.com", "token-paid"),
+			relayCredential("ag-free", "free@example.com", "token-free"),
+		},
+	})
+	weeklySel := auth.NewClaudeWeeklyResetFirstSelector(&auth.RoundRobinSelector{})
+	affinity := auth.NewSessionAffinitySelectorWithConfig(auth.SessionAffinityConfig{
+		Fallback: weeklySel,
+		TTL:      time.Hour,
+	})
+	t.Cleanup(affinity.Stop)
+	rt.manager.SetSelector(affinity)
+
+	now := time.Now().UTC()
+	r24 := now.Add(24 * time.Hour).Format(time.RFC3339)
+	r100 := now.Add(100 * time.Hour).Format(time.RFC3339)
+	r5h := now.Add(4 * time.Hour).Format(time.RFC3339)
+
+	antigravityrelay.CaptureQuota("ag-paid", antigravityrelay.MethodLoadCodeAssist, []byte(`{"paidTier":{"id":"g1-pro-tier"}}`))
+	antigravityrelay.CaptureQuota("ag-paid", antigravityrelay.MethodFetchAvailableModels, []byte(
+		`{"models":{"gemini-4-neon-high":{"quotaInfo":{"remainingFraction":0.9,"resetTime":"`+r24+`"}},"gemini-3.5-flash-lite":{"quotaInfo":{"remainingFraction":0.9,"resetTime":"`+r24+`"}}}}`,
+	))
+	antigravityrelay.CaptureQuota("ag-paid", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.9,"resetTime":"`+r24+`"},{"bucketId":"gemini-5h","remainingFraction":0.9,"resetTime":"`+r5h+`"}]}]}`,
+	))
+
+	antigravityrelay.CaptureQuota("ag-free", antigravityrelay.MethodLoadCodeAssist, []byte(`{"currentTier":{"id":"free-tier"}}`))
+	antigravityrelay.CaptureQuota("ag-free", antigravityrelay.MethodFetchAvailableModels, []byte(
+		`{"models":{"gemini-3.5-flash-lite":{"quotaInfo":{"remainingFraction":0.9,"resetTime":"`+r100+`"}}}}`,
+	))
+	antigravityrelay.CaptureQuota("ag-free", antigravityrelay.MethodRetrieveUserQuotaSummary, []byte(
+		`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.9,"resetTime":"`+r100+`"},{"bucketId":"gemini-5h","remainingFraction":1.0}]}]}`,
+	))
+
+	// 1. Startup on /agy/<inst>/model/gemini-4-neon/... binds to ag-paid.
+	respStart, bodyStart := rt.agy(t, relayRequest{
+		path: "/agy/inst-hint-free-guard/model/gemini-4-neon/v1internal:loadCodeAssist",
+		body: `{"metadata":{"ideType":"ANTIGRAVITY"}}`,
+	})
+	if respStart.StatusCode != http.StatusOK || respStart.Header.Get("X-CLIProxy-Auth-ID") != "ag-paid" {
+		t.Fatalf("startup = %d auth=%q body=%s, want 200 ag-paid", respStart.StatusCode, respStart.Header.Get("X-CLIProxy-Auth-ID"), bodyStart)
+	}
+
+	// 2. Pre-gen auxiliary flash-lite call on the same /model/gemini-4-neon URL
+	// must keep the startup model hint and stay on ag-paid (no free-tier hijack).
+	respAux, bodyAux := rt.agy(t, relayRequest{
+		path: "/agy/inst-hint-free-guard/model/gemini-4-neon/v1internal:streamGenerateContent?alt=sse",
+		body: `{"model":"gemini-3.5-flash-lite","request":{}}`,
+	})
+	if respAux.StatusCode != http.StatusOK || respAux.Header.Get("X-CLIProxy-Auth-ID") != "ag-paid" {
+		t.Fatalf("auxiliary flash-lite = %d auth=%q body=%s, want 200 ag-paid", respAux.StatusCode, respAux.Header.Get("X-CLIProxy-Auth-ID"), bodyAux)
+	}
+
+	// 3. Primary Turn 1 lands directly on ag-paid as well.
+	respPrimary, bodyPrimary := rt.agy(t, relayRequest{
+		path: "/agy/inst-hint-free-guard/model/gemini-4-neon/v1internal:streamGenerateContent?alt=sse",
+		body: `{"model":"gemini-4-neon-high","request":{}}`,
+	})
+	if respPrimary.StatusCode != http.StatusOK || respPrimary.Header.Get("X-CLIProxy-Auth-ID") != "ag-paid" {
+		t.Fatalf("primary Turn 1 = %d auth=%q body=%s, want 200 ag-paid", respPrimary.StatusCode, respPrimary.Header.Get("X-CLIProxy-Auth-ID"), bodyPrimary)
+	}
+	if got := upstream.tokens(); strings.Join(got, ",") != "token-paid,token-paid,token-paid" {
+		t.Fatalf("upstream tokens = %v, want all three calls on token-paid", got)
+	}
+}

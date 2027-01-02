@@ -315,6 +315,9 @@ func (m *Manager) passthroughSwitchoverCooldown(ctx context.Context, providers [
 	if !hasGenerated {
 		return nil
 	}
+	if isAntigravityGeminiModel(model) && !lastGenerateAt.IsZero() && now.Sub(lastGenerateAt) >= antigravityGeminiIdleAffinityTTL {
+		return nil
+	}
 
 	// Only apply switchover cooldown to quota exhaustion, not transient errors.
 	if !hasLiveQuotaCooldown(boundAuth, model, now) && !isQuotaCooldownBlock(boundAuth, model, now) {

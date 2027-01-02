@@ -686,123 +686,158 @@ func (m *Manager) evaluateLivePool(
 
 		if len(rankedIdx) > 0 {
 			pool.SchedulerMode = "weekly_5h_paced"
-			minReset := evals[rankedIdx[0]].snap.WeeklyResetAt
-			for _, idx := range rankedIdx[1:] {
-				if evals[idx].snap.WeeklyResetAt.Before(minReset) {
-					minReset = evals[idx].snap.WeeklyResetAt
-				}
-			}
-			minResetUTC := minReset.UTC()
-			cutoffUTC := minReset.Add(weeklyCohortMaxSpread).UTC()
-			pool.MinWeeklyResetAt = &minResetUTC
-			pool.CohortCutoffAt = &cutoffUTC
-
-			type scoredItem struct {
-				idx       int
-				breakdown weeklyScoreBreakdown
-			}
-			cohortCands := make([]scoredWeeklyCandidate, 0, len(rankedIdx))
-			cohortEvalIdxs := make([]int, 0, len(rankedIdx))
-			deferredEvalIdxs := make([]int, 0)
-			for _, idx := range rankedIdx {
-				ev := evals[idx]
-				if ev.snap.WeeklyResetAt.Sub(minReset) <= weeklyCohortMaxSpread {
-					cohortCands = append(cohortCands, scoredWeeklyCandidate{auth: ev.auth, snap: ev.snap})
-					cohortEvalIdxs = append(cohortEvalIdxs, idx)
-				} else {
-					deferredEvalIdxs = append(deferredEvalIdxs, idx)
-				}
+			evalIdxByAuthID := make(map[string]int, len(activeIndices))
+			activeAuths := make([]*Auth, 0, len(activeIndices))
+			for _, idx := range activeIndices {
+				evalIdxByAuthID[evals[idx].auth.ID] = idx
+				activeAuths = append(activeAuths, evals[idx].auth)
 			}
 
-			cal := tracker.CalibrateStickyPool(cohortCands, now)
-			cohortBreakdowns := make([]weeklyScoreBreakdown, len(cohortCands))
-			cohortItems := make([]scoredItem, len(cohortCands))
-			for pos, c := range cohortCands {
-				bd := evaluateWeeklyCohortScoreWithCalibration(tracker, c.auth.ID, c.snap, minReset, cal, now)
-				if len(cohortCands) == 1 {
-					bd.Score = 1
+			var (
+				cohortCands      []scoredWeeklyCandidate
+				cohortBreakdowns []weeklyScoreBreakdown
+				allCohorts       [][]scoredWeeklyCandidate
+				activeCohortIdx  int
+			)
+			if spec.model != "" {
+				cohortCands, cohortBreakdowns, allCohorts, activeCohortIdx, _ = cwSelector.selectActiveWeeklyCohortForSession(activeAuths, spec.model, "", now)
+			} else {
+				rankedCands := make([]scoredWeeklyCandidate, 0, len(rankedIdx))
+				for _, idx := range rankedIdx {
+					ev := evals[idx]
+					rankedCands = append(rankedCands, scoredWeeklyCandidate{auth: ev.auth, snap: ev.snap})
 				}
-				cohortBreakdowns[pos] = bd
-				cohortItems[pos] = scoredItem{idx: cohortEvalIdxs[pos], breakdown: bd}
-			}
-			for _, idx := range deferredEvalIdxs {
-				ev := evals[idx]
-				bd := evaluateWeeklyCohortScoreWithCalibration(tracker, ev.auth.ID, ev.snap, minReset, cal, now)
-				bdCopy := bd
-				outcomes[idx] = liveMemberOutcome{
-					state:     "deferred_cohort",
-					reason:    fmt.Sprintf("Resets +%.1fh after earliest (>12h cohort)", bd.WeeklyDeltaHours),
-					inCohort:  false,
-					breakdown: &bdCopy,
-				}
+				cohortCands, cohortBreakdowns, allCohorts, activeCohortIdx = cwSelector.selectActiveWeeklyCohortFromRanked(rankedCands, "", now)
 			}
 
-			// Determine exact next new-session winner (read-only peek of gated deficit
-			// state) and compute expected new-session share across competitive peers.
-			winnerPos := selectCohortCandidateIndex(tracker, cohortCands, cohortBreakdowns, false)
-			winnerEvalIdx := cohortEvalIdxs[winnerPos]
-			_, activePos := competitiveDeficitIndices(cohortCands, cohortBreakdowns)
-			shareByEvalIdx := make(map[int]float64, len(activePos))
-			if len(activePos) > 1 {
-				totW := 0.0
-				for _, p := range activePos {
-					sc := max(1e-9, cohortBreakdowns[p].Score)
-					totW += sc * sc
+			if len(cohortCands) > 0 && len(allCohorts) > 0 {
+				allRanked := make([]scoredWeeklyCandidate, 0, len(rankedIdx))
+				for _, coh := range allCohorts {
+					allRanked = append(allRanked, coh...)
 				}
-				if totW > 0 {
+				earliestReset := allCohorts[0][0].snap.WeeklyResetAt
+				activeMinReset := cohortCands[0].snap.WeeklyResetAt
+				minResetUTC := activeMinReset.UTC()
+				cutoffUTC := activeMinReset.Add(weeklyCohortMaxSpread).UTC()
+				pool.MinWeeklyResetAt = &minResetUTC
+				pool.CohortCutoffAt = &cutoffUTC
+
+				type scoredItem struct {
+					idx       int
+					breakdown weeklyScoreBreakdown
+				}
+				cohortEvalIdxs := make([]int, len(cohortCands))
+				cohortItems := make([]scoredItem, len(cohortCands))
+				for pos, c := range cohortCands {
+					evIdx := evalIdxByAuthID[c.auth.ID]
+					cohortEvalIdxs[pos] = evIdx
+					cohortItems[pos] = scoredItem{idx: evIdx, breakdown: cohortBreakdowns[pos]}
+				}
+
+				for ci, coh := range allCohorts {
+					if ci == activeCohortIdx {
+						continue
+					}
+					if ci < activeCohortIdx {
+						satBds := evaluateOneCohortBreakdowns(tracker, coh, allRanked, "", now)
+						for pos, c := range coh {
+							evIdx := evalIdxByAuthID[c.auth.ID]
+							bdCopy := satBds[pos]
+							outcomes[evIdx] = liveMemberOutcome{
+								state:     "deferred_cohort",
+								reason:    fmt.Sprintf("5h saturated (rho %.2f); overflowed to next cohort", bdCopy.PacingRho),
+								inCohort:  false,
+								breakdown: &bdCopy,
+							}
+						}
+						continue
+					}
+					cal := tracker.CalibrateStickyPool(coh, allRanked, now)
+					for _, c := range coh {
+						evIdx := evalIdxByAuthID[c.auth.ID]
+						bd := evaluateWeeklyCohortScoreWithCalibration(tracker, c.auth.ID, c.snap, earliestReset, cal, now)
+						bdCopy := bd
+						outcomes[evIdx] = liveMemberOutcome{
+							state:     "deferred_cohort",
+							reason:    fmt.Sprintf("Resets +%.1fh after earliest (>%.0fh cohort)", bd.WeeklyDeltaHours, weeklyCohortMaxSpread.Hours()),
+							inCohort:  false,
+							breakdown: &bdCopy,
+						}
+					}
+				}
+
+				// Determine exact next new-session winner (read-only peek of gated deficit
+				// state) and compute expected new-session share across competitive peers.
+				winnerPos := selectCohortCandidateIndex(tracker, cohortCands, cohortBreakdowns, false, now)
+				winnerEvalIdx := cohortEvalIdxs[winnerPos]
+				_, activePos := competitiveDeficitIndices(cohortCands, cohortBreakdowns)
+				shareByEvalIdx := make(map[int]float64, len(activePos))
+				if len(activePos) > 1 {
+					totW := 0.0
 					for _, p := range activePos {
 						sc := max(1e-9, cohortBreakdowns[p].Score)
-						shareByEvalIdx[cohortEvalIdxs[p]] = math.Round((sc*sc)/totW*1000) / 10
+						totW += sc * sc
+					}
+					if totW > 0 {
+						for _, p := range activePos {
+							sc := max(1e-9, cohortBreakdowns[p].Score)
+							shareByEvalIdx[cohortEvalIdxs[p]] = math.Round((sc*sc)/totW*1000) / 10
+						}
 					}
 				}
-			}
 
-			// Sort cohort with the predicted next winner first, then remaining by score,
-			// earliest weekly reset, and ID.
-			sort.Slice(cohortItems, func(i, j int) bool {
-				iWin, jWin := cohortItems[i].idx == winnerEvalIdx, cohortItems[j].idx == winnerEvalIdx
-				if iWin != jWin {
-					return iWin
-				}
-				si, sj := cohortItems[i].breakdown.Score, cohortItems[j].breakdown.Score
-				if si != sj {
-					return si > sj
-				}
-				ri, rj := evals[cohortItems[i].idx].snap.WeeklyResetAt, evals[cohortItems[j].idx].snap.WeeklyResetAt
-				if !ri.Equal(rj) {
-					return ri.Before(rj)
-				}
-				return evals[cohortItems[i].idx].auth.ID < evals[cohortItems[j].idx].auth.ID
-			})
-
-			for pos, item := range cohortItems {
-				bdCopy := item.breakdown
-				st := "cohort"
-				reason := fmt.Sprintf("In 12h cohort (score %.2f)", bdCopy.Score)
-				var sharePtr *float64
-				if pct, okShare := shareByEvalIdx[item.idx]; okShare {
-					p := pct
-					sharePtr = &p
-				}
-				if pos == 0 {
-					st = "next"
-					if usingReserved {
-						reason = fmt.Sprintf("Next (Fable reserve fallback, score %.2f)", bdCopy.Score)
-					} else {
-						reason = fmt.Sprintf("Next new session (score %.2f)", bdCopy.Score)
+				// Sort cohort with the predicted next winner first, then remaining by score,
+				// earliest weekly reset, and ID.
+				sort.Slice(cohortItems, func(i, j int) bool {
+					iWin, jWin := cohortItems[i].idx == winnerEvalIdx, cohortItems[j].idx == winnerEvalIdx
+					if iWin != jWin {
+						return iWin
 					}
-					winner := evals[item.idx].auth
-					pool.NextAuthID = winner.ID
-					pool.NextAuthIndex = winner.EnsureIndex()
-					pool.NextAuthName = liveAuthDisplayName(winner)
-				}
-				outcomes[item.idx] = liveMemberOutcome{
-					state:     st,
-					rank:      pos + 1,
-					reason:    reason,
-					share:     sharePtr,
-					inCohort:  true,
-					breakdown: &bdCopy,
+					si, sj := cohortItems[i].breakdown.Score, cohortItems[j].breakdown.Score
+					if si != sj {
+						return si > sj
+					}
+					ri, rj := evals[cohortItems[i].idx].snap.WeeklyResetAt, evals[cohortItems[j].idx].snap.WeeklyResetAt
+					if !ri.Equal(rj) {
+						return ri.Before(rj)
+					}
+					return evals[cohortItems[i].idx].auth.ID < evals[cohortItems[j].idx].auth.ID
+				})
+
+				for pos, item := range cohortItems {
+					bdCopy := item.breakdown
+					st := "cohort"
+					reason := fmt.Sprintf("In 12h cohort (score %.2f)", bdCopy.Score)
+					if activeCohortIdx > 0 {
+						reason = fmt.Sprintf("In overflow 12h cohort (score %.2f)", bdCopy.Score)
+					}
+					var sharePtr *float64
+					if pct, okShare := shareByEvalIdx[item.idx]; okShare {
+						p := pct
+						sharePtr = &p
+					}
+					if pos == 0 {
+						st = "next"
+						if usingReserved {
+							reason = fmt.Sprintf("Next (Fable reserve fallback, score %.2f)", bdCopy.Score)
+						} else if activeCohortIdx > 0 {
+							reason = fmt.Sprintf("Next new session (5h overflow cohort, score %.2f)", bdCopy.Score)
+						} else {
+							reason = fmt.Sprintf("Next new session (score %.2f)", bdCopy.Score)
+						}
+						winner := evals[item.idx].auth
+						pool.NextAuthID = winner.ID
+						pool.NextAuthIndex = winner.EnsureIndex()
+						pool.NextAuthName = liveAuthDisplayName(winner)
+					}
+					outcomes[item.idx] = liveMemberOutcome{
+						state:     st,
+						rank:      pos + 1,
+						reason:    reason,
+						share:     sharePtr,
+						inCohort:  true,
+						breakdown: &bdCopy,
+					}
 				}
 			}
 

@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,14 +41,51 @@ const (
 	fiveHourTinyHeadroomHorizon   = 0.35 // ~21m
 	fiveHourFinishingSoonHorizon  = 2.0
 	fiveHourFinishingSoonMaxBoost = 0.18
-	preGenKeepScoreRatio          = 0.75
 
 	// Sticky-aware gated deficit placement parameters:
 	//   competitive peers with score >= gatedDeficitMinScoreRatio * bestScore
 	//   and pacing rho < gatedDeficitHotRhoGate share new sticky sessions
 	//   proportionally to score^2 via bounded smooth deficit round-robin.
+	//   preGenKeepScoreRatio matches gatedDeficitMinScoreRatio so Turn 1 never
+	//   steals back a session that startup Pick intentionally placed onto a
+	//   competitive cohort peer.
 	gatedDeficitMinScoreRatio = 0.35
+	preGenKeepScoreRatio      = gatedDeficitMinScoreRatio
 	gatedDeficitHotRhoGate    = 0.95
+
+	// Weekly-urgency focus guard: keeps traffic locked onto accounts within 6h
+	// of weekly reset or with insufficient 5h cycles remaining to drain weekly.
+	weeklyFocusImminentHours = 6.0
+	weeklyFocusSafetyMargin  = 1.25
+	weeklyFocusSlackCycles   = 0.50
+
+	// Cross-cohort 5h-saturation overflow thresholds.
+	crossCohortOverflowRho  = 0.98
+	crossCohortTargetMaxRho = 0.88
+
+	// Balanced tiered preemptive sticky-session shedding thresholds (S5).
+	shedColdMinIdle             = 15 * time.Minute
+	shedWarmMinIdle             = 5 * time.Minute
+	shedActiveMinIdle           = time.Minute
+	shedColdRho                 = 1.00
+	shedWarmRho                 = 1.10
+	shedActiveRho               = 1.25
+	shedHotRho                  = 1.38
+	shedHotSevereRho            = 1.55
+	shedHotMaxTurns5m           = 8
+	shedTargetMaxRho            = 0.85
+	shedTargetMaxRhoWarm        = 0.82
+	shedTargetMaxRhoHot         = 0.78
+	shedTargetSlackDelta        = 0.12
+	shedMinSourceMargin         = 0.08
+	shedDyingWeeklyFloor        = 0.06
+	shedSessionCooldown         = 35 * time.Minute
+	shedTargetAntiBounce        = 15 * time.Minute
+	shedPaceCold                = 20 * time.Second
+	shedPaceWarm                = 30 * time.Second
+	shedPaceActive              = 45 * time.Second
+	shedPaceHot                 = 90 * time.Second
+	shedActiveMinFiveHourRemHrs = 0.35
 )
 
 // ClaudeWeeklyResetFirstSelector routes Claude, Codex, and Antigravity requests
@@ -195,6 +233,39 @@ func (s *ClaudeWeeklyResetFirstSelector) RecordStickySessionBinding(auth *Auth, 
 	s.ensureTracker().RecordSessionPick(auth.ID, snap, sessionID, now)
 }
 
+// ReleaseSessionPickForModel removes sessionID's committed pick, active-session
+// entry, and pending-start claim for (auth, model) when a session moves away.
+func (s *ClaudeWeeklyResetFirstSelector) ReleaseSessionPickForModel(auth *Auth, model, sessionID string, now time.Time) {
+	if s == nil || auth == nil || strings.TrimSpace(model) == "" || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	if now.IsZero() {
+		now = s.now()
+	}
+	snap, _, ok := budgetWindowSnapshotForAuth(auth, model, now)
+	if !ok {
+		provider, bucket, okBucket := schedulingBucketForAuthModel(auth, model)
+		if !okBucket {
+			return
+		}
+		snap = budgetWindowSnapshot{Provider: provider, BucketKey: bucket}
+	}
+	s.ensureTracker().ReleaseSessionPick(auth.ID, snap, strings.TrimSpace(sessionID))
+}
+
+// RecordSessionSwitch records a cross-account switch timestamp for sessionID so
+// preemptive shedding enforces the 35-minute per-session anti-ping-pong cooldown
+// after forced failovers and 1h idle drops.
+func (s *ClaudeWeeklyResetFirstSelector) RecordSessionSwitch(sessionID string, now time.Time) {
+	if s == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	if now.IsZero() {
+		now = s.now()
+	}
+	s.ensureTracker().RecordSessionSwitch(strings.TrimSpace(sessionID), now)
+}
+
 func schedulingBucketForAuthModel(auth *Auth, model string) (provider, bucket string, ok bool) {
 	if auth == nil {
 		return "", "", false
@@ -283,6 +354,27 @@ func (s *ClaudeWeeklyResetFirstSelector) Pick(ctx context.Context, provider, mod
 		allAvailable, errAll := getSelectorAvailableAuthsAcrossPriorities(ctx, candidates, provider, model, now)
 		if errAll == nil {
 			if preferred := findHealthyPreferredAuth(ctx, allAvailable, preferredID, rankModel, opts, now); preferred != nil {
+				if rankModel != "" &&
+					pinnedAuthIDFromMetadata(opts.Metadata) == "" &&
+					!isCountTokensOperationMetadata(opts.Metadata) &&
+					!isAntigravityKeepaliveMarked(opts.Metadata) {
+					shedCandidates := allAvailable
+					if isControlPlaneStartup {
+						filtered := make([]*Auth, 0, len(allAvailable))
+						for _, cand := range allAvailable {
+							if cand == nil {
+								continue
+							}
+							if cand == preferred || !isAuthBlockedForPassthroughStartupModelHint(ctx, cand, rankModel, now) {
+								filtered = append(filtered, cand)
+							}
+						}
+						shedCandidates = filtered
+					}
+					if dec := s.TryPreemptiveShed(shedCandidates, preferred.ID, rankModel, sessionID, 0, true, now); dec.ShouldMove && dec.Target != nil {
+						return dec.Target, nil
+					}
+				}
 				if rankModel != "" {
 					s.RecordStickySessionBinding(preferred, rankModel, sessionID, now)
 				}
@@ -351,7 +443,8 @@ func (s *ClaudeWeeklyResetFirstSelector) preferredWeeklyAuthForPreGenWithSession
 	if selectorUsesWeights(s.fallback()) {
 		candidates = positiveWeightAuths(auths)
 	}
-	cohort, breakdowns, _ := s.evaluateWeeklyCohortBreakdowns(candidates, model, now)
+	s.observeWeeklyCandidates(candidates, model, now)
+	cohort, breakdowns, _, activeCohortIdx, _ := s.selectActiveWeeklyCohortForSession(candidates, model, sessionID, now)
 	if len(cohort) == 0 {
 		return nil, false
 	}
@@ -359,12 +452,22 @@ func (s *ClaudeWeeklyResetFirstSelector) preferredWeeklyAuthForPreGenWithSession
 	best := cohort[bestIdx]
 	bestScore := breakdowns[bestIdx].Score
 
+	var cachedSnap budgetWindowSnapshot
+	var hasCachedSnap bool
 	if cachedAuthID != "" {
 		for i, c := range cohort {
 			if c.auth.ID == cachedAuthID {
-				keep := c.auth.ID == best.auth.ID ||
-					(breakdowns[i].Score >= preGenKeepScoreRatio*bestScore &&
-						(!c.snap.HasFiveHour || breakdowns[i].PacingRho < gatedDeficitHotRhoGate))
+				cachedSnap = c.snap
+				hasCachedSnap = true
+				keep := c.auth.ID == best.auth.ID
+				if !keep {
+					cool := !c.snap.HasFiveHour || breakdowns[i].PacingRho < gatedDeficitHotRhoGate
+					if activeCohortIdx > 0 {
+						keep = cool
+					} else {
+						keep = breakdowns[i].Score >= preGenKeepScoreRatio*bestScore && cool
+					}
+				}
 				if keep {
 					s.ensureTracker().RecordSessionPick(c.auth.ID, c.snap, sessionID, now)
 					return c.auth, true
@@ -372,9 +475,23 @@ func (s *ClaudeWeeklyResetFirstSelector) preferredWeeklyAuthForPreGenWithSession
 				break
 			}
 		}
+		if !hasCachedSnap {
+			for _, a := range candidates {
+				if a != nil && a.ID == cachedAuthID {
+					if snap, _, ok := budgetWindowSnapshotForAuth(a, model, now); ok {
+						cachedSnap = snap
+						hasCachedSnap = true
+					}
+					break
+				}
+			}
+		}
 	}
-	winnerIdx := selectCohortCandidateIndex(s.ensureTracker(), cohort, breakdowns, true)
+	winnerIdx := selectCohortCandidateIndex(s.ensureTracker(), cohort, breakdowns, true, now)
 	winner := cohort[winnerIdx]
+	if hasCachedSnap && cachedAuthID != "" && winner.auth.ID != cachedAuthID {
+		s.ensureTracker().ReleaseSessionPick(cachedAuthID, cachedSnap, sessionID)
+	}
 	s.ensureTracker().RecordSessionPick(winner.auth.ID, winner.snap, sessionID, now)
 	return winner.auth, true
 }
@@ -384,20 +501,165 @@ type scoredWeeklyCandidate struct {
 	snap budgetWindowSnapshot
 }
 
-func (s *ClaudeWeeklyResetFirstSelector) evaluateWeeklyCohort(available []*Auth, model string, now time.Time) (cohort []scoredWeeklyCandidate, scores []float64, open []*Auth) {
-	cohort, breakdowns, open := s.evaluateWeeklyCohortBreakdowns(available, model, now)
-	if len(cohort) == 0 {
-		return nil, nil, open
-	}
-	scores = make([]float64, len(cohort))
-	for i := range breakdowns {
-		scores[i] = breakdowns[i].Score
-	}
-	return cohort, scores, open
+type preemptiveShedDecision struct {
+	ShouldMove        bool
+	Target            *Auth
+	Tier              string // "cold", "warm", "active", "hot"
+	Reason            string
+	SourceRho         float64
+	TargetRho         float64
+	SourceFiveHourRem float64
+	TargetFiveHourRem float64
+	SourceActiveSess  float64
+	TargetActiveSess  float64
+	SourceWeeklyRemHr float64
+	TargetWeeklyRemHr float64
 }
 
-func (s *ClaudeWeeklyResetFirstSelector) evaluateWeeklyCohortBreakdowns(available []*Auth, model string, now time.Time) (cohort []scoredWeeklyCandidate, breakdowns []weeklyScoreBreakdown, open []*Auth) {
+func isWeeklyFocusUrgent(snap budgetWindowSnapshot, alpha float64, now time.Time) bool {
+	if !snap.WeeklyRunning || !snap.WeeklyResetAt.After(now) {
+		return false
+	}
+	dw := snap.WeeklyResetAt.Sub(now).Hours()
+	if dw <= weeklyFocusImminentHours {
+		return true
+	}
+	if alpha <= 0 {
+		alpha = defaultWeeklyPerFiveHourAlpha
+	}
+	cyclesAvail := dw / fiveHourWindowDuration.Hours()
+	cyclesNeed := clamp01(snap.WeeklyRemaining) / max(alpha, 0.05)
+	return cyclesAvail <= cyclesNeed*weeklyFocusSafetyMargin+weeklyFocusSlackCycles
+}
+
+func partitionWeeklyCohorts(ranked []scoredWeeklyCandidate) [][]scoredWeeklyCandidate {
+	if len(ranked) == 0 {
+		return nil
+	}
+	sorted := make([]scoredWeeklyCandidate, len(ranked))
+	copy(sorted, ranked)
+	sort.Slice(sorted, func(i, j int) bool {
+		ri, rj := sorted[i].snap.WeeklyResetAt, sorted[j].snap.WeeklyResetAt
+		if !ri.Equal(rj) {
+			return ri.Before(rj)
+		}
+		return sorted[i].auth.ID < sorted[j].auth.ID
+	})
+	var cohorts [][]scoredWeeklyCandidate
+	for len(sorted) > 0 {
+		minReset := sorted[0].snap.WeeklyResetAt
+		cut := 1
+		for cut < len(sorted) && sorted[cut].snap.WeeklyResetAt.Sub(minReset) <= weeklyCohortMaxSpread {
+			cut++
+		}
+		cohorts = append(cohorts, sorted[:cut])
+		sorted = sorted[cut:]
+	}
+	return cohorts
+}
+
+func evaluateOneCohortBreakdowns(
+	tracker *quotaBurnTracker,
+	cohort []scoredWeeklyCandidate,
+	allRanked []scoredWeeklyCandidate,
+	sessionID string,
+	now time.Time,
+) []weeklyScoreBreakdown {
+	if len(cohort) == 0 {
+		return nil
+	}
+	minReset := cohort[0].snap.WeeklyResetAt
+	for _, c := range cohort[1:] {
+		if c.snap.WeeklyResetAt.Before(minReset) {
+			minReset = c.snap.WeeklyResetAt
+		}
+	}
+	cal := tracker.CalibrateStickyPool(cohort, allRanked, now)
+	breakdowns := make([]weeklyScoreBreakdown, len(cohort))
+	for i, c := range cohort {
+		breakdowns[i] = evaluateWeeklyCohortScoreWithCalibrationForSession(tracker, c.auth.ID, c.snap, minReset, cal, sessionID, now)
+	}
+	if len(cohort) == 1 {
+		breakdowns[0].Score = 1
+	}
+	return breakdowns
+}
+
+func cohortAllFiveHourSaturated(cohort []scoredWeeklyCandidate, breakdowns []weeklyScoreBreakdown) bool {
+	if len(cohort) == 0 || len(cohort) != len(breakdowns) {
+		return false
+	}
+	for i, c := range cohort {
+		if !c.snap.HasFiveHour || breakdowns[i].UnstartedFiveHour || breakdowns[i].WeeklyUrgent || breakdowns[i].PacingRho < crossCohortOverflowRho {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *ClaudeWeeklyResetFirstSelector) observeWeeklyCandidates(available []*Auth, model string, now time.Time) {
+	if s == nil {
+		return
+	}
 	tracker := s.ensureTracker()
+	for _, auth := range available {
+		if auth == nil {
+			continue
+		}
+		snap, _, ok := budgetWindowSnapshotForAuth(auth, model, now)
+		if !ok {
+			continue
+		}
+		tracker.Observe(auth.ID, snap, now)
+	}
+}
+
+func (s *ClaudeWeeklyResetFirstSelector) selectActiveWeeklyCohortFromRanked(
+	ranked []scoredWeeklyCandidate,
+	sessionID string,
+	now time.Time,
+) (activeCohort []scoredWeeklyCandidate, activeBreakdowns []weeklyScoreBreakdown, allCohorts [][]scoredWeeklyCandidate, activeCohortIdx int) {
+	if len(ranked) == 0 {
+		return nil, nil, nil, 0
+	}
+	tracker := s.ensureTracker()
+	allCohorts = partitionWeeklyCohorts(ranked)
+	activeCohortIdx = 0
+	activeCohort = allCohorts[0]
+	activeBreakdowns = evaluateOneCohortBreakdowns(tracker, activeCohort, ranked, sessionID, now)
+
+	for j := 0; j < len(allCohorts)-1; j++ {
+		if !cohortAllFiveHourSaturated(activeCohort, activeBreakdowns) {
+			break
+		}
+		nextCohort := allCohorts[j+1]
+		nextBreakdowns := evaluateOneCohortBreakdowns(tracker, nextCohort, ranked, sessionID, now)
+		hasCooler := false
+		for i, c := range nextCohort {
+			if !c.snap.HasFiveHour || nextBreakdowns[i].PacingRho < crossCohortTargetMaxRho {
+				hasCooler = true
+				break
+			}
+		}
+		if !hasCooler {
+			break
+		}
+		activeCohortIdx = j + 1
+		activeCohort = nextCohort
+		activeBreakdowns = nextBreakdowns
+	}
+	return activeCohort, activeBreakdowns, allCohorts, activeCohortIdx
+}
+
+// selectActiveWeeklyCohortForSession is a strictly read-only multi-cohort
+// selector shared by Pick, Turn-1 pre-gen rebind, and LiveRoutingSnapshot.
+// It partitions running weekly accounts into sequential 12h cohorts and
+// advances to the next cohort only when every member of the current cohort is
+// 5h-saturated (non-urgent, running, pacingRho >= 0.98) and the next cohort has
+// at least one cool member (no 5h limit or pacingRho < 0.88).
+func (s *ClaudeWeeklyResetFirstSelector) selectActiveWeeklyCohortForSession(
+	available []*Auth, model, sessionID string, now time.Time,
+) (activeCohort []scoredWeeklyCandidate, activeBreakdowns []weeklyScoreBreakdown, allCohorts [][]scoredWeeklyCandidate, activeCohortIdx int, open []*Auth) {
 	var ranked, reserved []scoredWeeklyCandidate
 	for _, auth := range available {
 		if auth == nil {
@@ -408,7 +670,6 @@ func (s *ClaudeWeeklyResetFirstSelector) evaluateWeeklyCohortBreakdowns(availabl
 			open = append(open, auth)
 			continue
 		}
-		tracker.Observe(auth.ID, snap, now)
 		if snap.Exhausted {
 			continue
 		}
@@ -430,34 +691,31 @@ func (s *ClaudeWeeklyResetFirstSelector) evaluateWeeklyCohortBreakdowns(availabl
 		ranked = reserved
 	}
 	if len(ranked) == 0 {
+		return nil, nil, nil, 0, open
+	}
+	activeCohort, activeBreakdowns, allCohorts, activeCohortIdx = s.selectActiveWeeklyCohortFromRanked(ranked, sessionID, now)
+	return activeCohort, activeBreakdowns, allCohorts, activeCohortIdx, open
+}
+
+func (s *ClaudeWeeklyResetFirstSelector) evaluateWeeklyCohort(available []*Auth, model string, now time.Time) (cohort []scoredWeeklyCandidate, scores []float64, open []*Auth) {
+	cohort, breakdowns, open := s.evaluateWeeklyCohortBreakdowns(available, model, now)
+	if len(cohort) == 0 {
 		return nil, nil, open
 	}
+	scores = make([]float64, len(cohort))
+	for i := range breakdowns {
+		scores[i] = breakdowns[i].Score
+	}
+	return cohort, scores, open
+}
 
-	minReset := ranked[0].snap.WeeklyResetAt
-	for _, c := range ranked[1:] {
-		if c.snap.WeeklyResetAt.Before(minReset) {
-			minReset = c.snap.WeeklyResetAt
-		}
-	}
+func (s *ClaudeWeeklyResetFirstSelector) evaluateWeeklyCohortBreakdowns(available []*Auth, model string, now time.Time) (cohort []scoredWeeklyCandidate, breakdowns []weeklyScoreBreakdown, open []*Auth) {
+	return s.evaluateWeeklyCohortBreakdownsForSession(available, model, "", now)
+}
 
-	// Hard 12-hour co-prioritization cap.
-	cohort = make([]scoredWeeklyCandidate, 0, len(ranked))
-	for _, c := range ranked {
-		if c.snap.WeeklyResetAt.Sub(minReset) <= weeklyCohortMaxSpread {
-			cohort = append(cohort, c)
-		}
-	}
-	breakdowns = make([]weeklyScoreBreakdown, len(cohort))
-	if len(cohort) == 1 {
-		cal := tracker.CalibrateStickyPool(cohort, now)
-		breakdowns[0] = evaluateWeeklyCohortScoreWithCalibration(tracker, cohort[0].auth.ID, cohort[0].snap, minReset, cal, now)
-		breakdowns[0].Score = 1
-		return cohort, breakdowns, open
-	}
-	cal := tracker.CalibrateStickyPool(cohort, now)
-	for i, c := range cohort {
-		breakdowns[i] = evaluateWeeklyCohortScoreWithCalibration(tracker, c.auth.ID, c.snap, minReset, cal, now)
-	}
+func (s *ClaudeWeeklyResetFirstSelector) evaluateWeeklyCohortBreakdownsForSession(available []*Auth, model, sessionID string, now time.Time) (cohort []scoredWeeklyCandidate, breakdowns []weeklyScoreBreakdown, open []*Auth) {
+	s.observeWeeklyCandidates(available, model, now)
+	cohort, breakdowns, _, _, open = s.selectActiveWeeklyCohortForSession(available, model, sessionID, now)
 	return cohort, breakdowns, open
 }
 
@@ -466,16 +724,348 @@ func (s *ClaudeWeeklyResetFirstSelector) rankWeeklyCandidates(available []*Auth,
 }
 
 func (s *ClaudeWeeklyResetFirstSelector) rankWeeklyCandidatesWithSession(available []*Auth, model, sessionID string, now time.Time, recordPick bool) (picked *Auth, open []*Auth, resetAt time.Time) {
-	cohort, breakdowns, open := s.evaluateWeeklyCohortBreakdowns(available, model, now)
+	s.observeWeeklyCandidates(available, model, now)
+	cohort, breakdowns, _, _, open := s.selectActiveWeeklyCohortForSession(available, model, sessionID, now)
 	if len(cohort) == 0 {
 		return nil, open, time.Time{}
 	}
-	winnerIdx := selectCohortCandidateIndex(s.ensureTracker(), cohort, breakdowns, recordPick)
+	winnerIdx := selectCohortCandidateIndex(s.ensureTracker(), cohort, breakdowns, recordPick, now)
 	winner := cohort[winnerIdx]
 	if recordPick {
 		s.ensureTracker().RecordSessionPick(winner.auth.ID, winner.snap, sessionID, now)
 	}
 	return winner.auth, open, winner.snap.WeeklyResetAt
+}
+
+// TryPreemptiveShed evaluates whether a sticky session or cold preferred
+// account bound to currentAuthID should preemptively move onto a cooler
+// eligible credential to prevent a 5-hour exhaustion cascade.
+func (s *ClaudeWeeklyResetFirstSelector) TryPreemptiveShed(
+	available []*Auth,
+	currentAuthID, model, sessionID string,
+	idle time.Duration,
+	isColdPreferred bool,
+	now time.Time,
+) preemptiveShedDecision {
+	if s == nil || currentAuthID == "" || strings.TrimSpace(model) == "" || len(available) <= 1 {
+		return preemptiveShedDecision{}
+	}
+	if now.IsZero() {
+		now = s.now()
+	}
+	tracker := s.ensureTracker()
+	if sessionID != "" && tracker.SessionSwitchCooldownActive(sessionID, shedSessionCooldown, now) {
+		return preemptiveShedDecision{}
+	}
+
+	var currentAuth *Auth
+	for _, a := range available {
+		if a != nil && a.ID == currentAuthID {
+			currentAuth = a
+			break
+		}
+	}
+	if currentAuth == nil {
+		return preemptiveShedDecision{}
+	}
+
+	srcSnap, _, okSrc := budgetWindowSnapshotForAuth(currentAuth, model, now)
+	if !okSrc || srcSnap.Exhausted || !srcSnap.HasFiveHour || !srcSnap.WeeklyRunning || !srcSnap.WeeklyResetAt.After(now) {
+		return preemptiveShedDecision{}
+	}
+	tracker.Observe(currentAuth.ID, srcSnap, now)
+
+	var (
+		tier         string
+		rhoThresh    float64
+		targetMaxRho float64
+		paceDur      time.Duration
+	)
+	if isColdPreferred {
+		tier = "cold"
+		rhoThresh = shedColdRho
+		targetMaxRho = shedTargetMaxRho
+		paceDur = 0
+	} else {
+		switch {
+		case idle >= shedColdMinIdle:
+			tier = "cold"
+			rhoThresh = shedColdRho
+			targetMaxRho = shedTargetMaxRho
+			paceDur = shedPaceCold
+		case idle >= shedWarmMinIdle:
+			tier = "warm"
+			rhoThresh = shedWarmRho
+			targetMaxRho = shedTargetMaxRhoWarm
+			paceDur = shedPaceWarm
+		case idle >= shedActiveMinIdle:
+			tier = "active"
+			rhoThresh = shedActiveRho
+			targetMaxRho = shedTargetMaxRhoHot
+			paceDur = shedPaceActive
+		default:
+			tier = "hot"
+			rhoThresh = shedHotRho
+			targetMaxRho = shedTargetMaxRhoHot
+			paceDur = shedPaceHot
+		}
+		if !tracker.canShedFromSource(currentAuth.ID, srcSnap, tier, paceDur, now) {
+			return preemptiveShedDecision{}
+		}
+		if (tier == "active" || tier == "hot") && srcSnap.FiveHourRunning && srcSnap.FiveHourResetAt.After(now) {
+			if srcSnap.FiveHourResetAt.Sub(now).Hours() < shedActiveMinFiveHourRemHrs {
+				return preemptiveShedDecision{}
+			}
+		}
+	}
+
+	// Filter eligible targets by weight, priority tier, and Antigravity free-tier
+	// preference WITHOUT removing currentAuthID from the evaluation pool.
+	targetPool := available
+	if selectorUsesWeights(s.fallback()) {
+		targetPool = positiveWeightAuths(targetPool)
+	}
+	targetPool = highestPriorityAuths(targetPool)
+	targetPool = preferFreeTierAntigravityCandidates(targetPool, model, now)
+
+	eligibleTargetIDs := make(map[string]bool, len(targetPool))
+	for _, a := range targetPool {
+		if a != nil && a.ID != currentAuthID {
+			eligibleTargetIDs[a.ID] = true
+		}
+	}
+	if len(eligibleTargetIDs) == 0 {
+		return preemptiveShedDecision{}
+	}
+
+	evalAuths := make([]*Auth, 0, len(targetPool)+1)
+	seenAuth := make(map[string]struct{}, len(targetPool)+1)
+	evalAuths = append(evalAuths, currentAuth)
+	seenAuth[currentAuth.ID] = struct{}{}
+	for _, a := range targetPool {
+		if a == nil {
+			continue
+		}
+		if _, dup := seenAuth[a.ID]; dup {
+			continue
+		}
+		seenAuth[a.ID] = struct{}{}
+		evalAuths = append(evalAuths, a)
+	}
+
+	var ranked, reserved []scoredWeeklyCandidate
+	hasOpen := false
+	for _, a := range evalAuths {
+		snap, fableReserved, ok := budgetWindowSnapshotForAuth(a, model, now)
+		if !ok {
+			hasOpen = true
+			continue
+		}
+		if a.ID != currentAuth.ID {
+			tracker.Observe(a.ID, snap, now)
+		}
+		if snap.Exhausted {
+			continue
+		}
+		if !snap.WeeklyRunning || !snap.WeeklyResetAt.After(now) {
+			hasOpen = true
+			continue
+		}
+		cand := scoredWeeklyCandidate{auth: a, snap: snap}
+		if fableReserved {
+			reserved = append(reserved, cand)
+			continue
+		}
+		ranked = append(ranked, cand)
+	}
+	if len(ranked) == 0 && !hasOpen {
+		ranked = reserved
+	}
+	if len(ranked) <= 1 {
+		return preemptiveShedDecision{}
+	}
+
+	cohorts := partitionWeeklyCohorts(ranked)
+	boundCi := -1
+	for ci, cList := range cohorts {
+		for _, c := range cList {
+			if c.auth.ID == currentAuthID {
+				boundCi = ci
+				break
+			}
+		}
+		if boundCi >= 0 {
+			break
+		}
+	}
+	if boundCi < 0 {
+		return preemptiveShedDecision{}
+	}
+
+	calSrc := tracker.CalibrateStickyPool([]scoredWeeklyCandidate{{auth: currentAuth, snap: srcSnap}}, ranked, now)
+	minResetBound := cohorts[boundCi][0].snap.WeeklyResetAt
+	bdSrc := evaluateWeeklyCohortScoreWithCalibrationForSession(tracker, currentAuth.ID, srcSnap, minResetBound, calSrc, "", now)
+
+	// Weekly-focus guard: never shed off an urgent weekly account.
+	if bdSrc.WeeklyUrgent {
+		return preemptiveShedDecision{}
+	}
+	// Cold-start guard: require empirical burn calibration or observed burn > 0.01/h
+	// so fresh 0%-used windows after restart/handoff never falsely trigger hot shedding.
+	if calSrc.burnPerTurn <= 0 && bdSrc.ObservedBurnRatePerHour <= 0.01 {
+		return preemptiveShedDecision{}
+	}
+	if !isColdPreferred && tier == "hot" && bdSrc.ShedRho < shedHotSevereRho && sessionID != "" {
+		if tracker.RecentSessionTurns(sessionID, burnSessionRecentTurnsWindow, now) > shedHotMaxTurns5m {
+			return preemptiveShedDecision{}
+		}
+	}
+
+	bps := calSrc.burnPerSession
+	if bps <= 0 {
+		bps = stickyDefaultBurnPerSession
+	}
+	estSessionBurn := bps
+	if !isColdPreferred {
+		estSessionBurn = max(bps, bdSrc.LiveTurnBurnRatePerHour/max(1.0, bdSrc.EffectiveActiveSessions))
+	}
+
+	targetEligible := func(cand scoredWeeklyCandidate, bdCand weeklyScoreBreakdown) (float64, bool) {
+		if cand.auth == nil || cand.auth.ID == currentAuthID || !eligibleTargetIDs[cand.auth.ID] {
+			return 0, false
+		}
+		if cand.snap.WeeklyRunning && cand.snap.WeeklyResetAt.After(now) {
+			dwTarget := cand.snap.WeeklyResetAt.Sub(now).Hours()
+			if dwTarget > fiveHourWindowDuration.Hours() && clamp01(cand.snap.WeeklyRemaining) <= shedDyingWeeklyFloor {
+				return 0, false
+			}
+		}
+		if tracker.IsRecentShedder(cand.auth.ID, cand.snap, shedTargetAntiBounce, now) {
+			return 0, false
+		}
+		if !cand.snap.HasFiveHour {
+			return 0, true
+		}
+		postRho := bdCand.PacingRho
+		if extra := estSessionBurn - stickyMarginalSessionCoeff*bps; extra > 0 {
+			rTarget := max(0.01, bdCand.TargetRatePerHour)
+			postRho = (bdCand.PacingRho*rTarget + extra) / rTarget
+		}
+		maxAllowed := min(targetMaxRho, bdSrc.ShedRho-shedTargetSlackDelta)
+		if postRho >= maxAllowed {
+			return postRho, false
+		}
+		return postRho, true
+	}
+
+	tryCandidateGroup := func(group []scoredWeeklyCandidate, isEarlier bool, reason string) (preemptiveShedDecision, bool) {
+		effThresh := rhoThresh
+		if !isColdPreferred && isEarlier && (tier == "cold" || tier == "warm") {
+			effThresh = rhoThresh - shedMinSourceMargin
+		}
+		if bdSrc.ShedRho < effThresh {
+			return preemptiveShedDecision{}, false
+		}
+		filteredGroup := make([]scoredWeeklyCandidate, 0, len(group))
+		for _, c := range group {
+			if c.auth != nil && c.auth.ID != currentAuthID && eligibleTargetIDs[c.auth.ID] {
+				filteredGroup = append(filteredGroup, c)
+			}
+		}
+		if len(filteredGroup) == 0 {
+			return preemptiveShedDecision{}, false
+		}
+		bds := evaluateOneCohortBreakdowns(tracker, filteredGroup, ranked, "", now)
+		elCands := make([]scoredWeeklyCandidate, 0, len(filteredGroup))
+		elBds := make([]weeklyScoreBreakdown, 0, len(filteredGroup))
+		elPostRho := make([]float64, 0, len(filteredGroup))
+		for i, c := range filteredGroup {
+			if postRho, ok := targetEligible(c, bds[i]); ok {
+				elCands = append(elCands, c)
+				elBds = append(elBds, bds[i])
+				elPostRho = append(elPostRho, postRho)
+			}
+		}
+		if len(elCands) == 0 {
+			return preemptiveShedDecision{}, false
+		}
+		winIdx := selectCohortCandidateIndex(tracker, elCands, elBds, false, now)
+		target := elCands[winIdx]
+		targetBd := elBds[winIdx]
+		targetRho := elPostRho[winIdx]
+
+		committed := tracker.CommitPreemptiveShed(
+			currentAuth.ID,
+			target.auth.ID,
+			srcSnap,
+			target.snap,
+			sessionID,
+			tier,
+			idle,
+			estSessionBurn,
+			paceDur,
+			shedSessionCooldown,
+			shedTargetAntiBounce,
+			isColdPreferred,
+			now,
+		)
+		if !committed {
+			return preemptiveShedDecision{}, true
+		}
+		if isColdPreferred {
+			reason = "cold_preferred_" + reason
+		}
+		return preemptiveShedDecision{
+			ShouldMove:        true,
+			Target:            target.auth,
+			Tier:              tier,
+			Reason:            reason,
+			SourceRho:         bdSrc.ShedRho,
+			TargetRho:         targetRho,
+			SourceFiveHourRem: bdSrc.EffectiveFiveHourRem,
+			TargetFiveHourRem: targetBd.EffectiveFiveHourRem,
+			SourceActiveSess:  bdSrc.EffectiveActiveSessions,
+			TargetActiveSess:  targetBd.EffectiveActiveSessions,
+			SourceWeeklyRemHr: max(0.0, srcSnap.WeeklyResetAt.Sub(now).Hours()),
+			TargetWeeklyRemHr: max(0.0, target.snap.WeeklyResetAt.Sub(now).Hours()),
+		}, true
+	}
+
+	// Priority 1: Earlier weekly cohorts (returns trapped failover pileups back
+	// to reset urgent cohorts).
+	for ci := 0; ci < boundCi; ci++ {
+		if dec, done := tryCandidateGroup(cohorts[ci], true, "return_earlier_cohort"); done {
+			return dec
+		}
+	}
+
+	// Priority 2: Cooler peers inside the same 12h cohort.
+	samePeers := make([]scoredWeeklyCandidate, 0, len(cohorts[boundCi]))
+	for _, c := range cohorts[boundCi] {
+		if c.auth.ID != currentAuthID {
+			samePeers = append(samePeers, c)
+		}
+	}
+	if len(samePeers) > 0 {
+		if dec, done := tryCandidateGroup(samePeers, false, "same_cohort_rebalance"); done {
+			return dec
+		}
+	}
+
+	// Priority 3: Later cohorts, allowed only when every member of the source
+	// cohort is 5h-saturated (running, non-urgent, pacingRho >= 0.98).
+	if bdSrc.ShedRho >= rhoThresh && boundCi+1 < len(cohorts) {
+		boundBds := evaluateOneCohortBreakdowns(tracker, cohorts[boundCi], ranked, "", now)
+		if cohortAllFiveHourSaturated(cohorts[boundCi], boundBds) {
+			for ci := boundCi + 1; ci < len(cohorts); ci++ {
+				if dec, done := tryCandidateGroup(cohorts[ci], false, "cross_cohort_overflow"); done {
+					return dec
+				}
+			}
+		}
+	}
+
+	return preemptiveShedDecision{}
 }
 
 func bestScoredCandidateIndex(cohort []scoredWeeklyCandidate, scores []float64) int {
@@ -545,7 +1135,7 @@ func competitiveDeficitIndices(cohort []scoredWeeklyCandidate, breakdowns []week
 	return bestIdx, active
 }
 
-func selectCohortCandidateIndex(tracker *quotaBurnTracker, cohort []scoredWeeklyCandidate, breakdowns []weeklyScoreBreakdown, mutate bool) int {
+func selectCohortCandidateIndex(tracker *quotaBurnTracker, cohort []scoredWeeklyCandidate, breakdowns []weeklyScoreBreakdown, mutate bool, now time.Time) int {
 	bestIdx, active := competitiveDeficitIndices(cohort, breakdowns)
 	if len(active) <= 1 {
 		if mutate && tracker != nil {
@@ -554,7 +1144,7 @@ func selectCohortCandidateIndex(tracker *quotaBurnTracker, cohort []scoredWeekly
 		return bestIdx
 	}
 	if mutate {
-		return tracker.SelectGatedDeficitCandidate(cohort, breakdowns, active)
+		return tracker.SelectGatedDeficitCandidate(cohort, breakdowns, active, now)
 	}
 	return tracker.PeekGatedDeficitWinner(cohort, breakdowns, active)
 }
@@ -565,12 +1155,16 @@ type weeklyScoreBreakdown struct {
 	M5h                      float64
 	Score                    float64
 	BurnRatePerHour          float64
+	ShedBurnRatePerHour      float64
 	ObservedBurnRatePerHour  float64
+	LiveTurnBurnRatePerHour  float64
 	CommittedBurnRatePerHour float64
 	EffectiveActiveSessions  float64
 	EffectiveFiveHourRem     float64
 	TargetRatePerHour        float64
 	PacingRho                float64
+	ShedRho                  float64
+	WeeklyUrgent             bool
 	PendingStart             bool
 	UnstartedFiveHour        bool
 	TinyHeadroomScaled       bool
@@ -582,6 +1176,10 @@ func evaluateWeeklyCohortScore(tracker *quotaBurnTracker, authID string, snap bu
 }
 
 func evaluateWeeklyCohortScoreWithCalibration(tracker *quotaBurnTracker, authID string, snap budgetWindowSnapshot, minReset time.Time, cal stickyPoolCalibration, now time.Time) weeklyScoreBreakdown {
+	return evaluateWeeklyCohortScoreWithCalibrationForSession(tracker, authID, snap, minReset, cal, "", now)
+}
+
+func evaluateWeeklyCohortScoreWithCalibrationForSession(tracker *quotaBurnTracker, authID string, snap budgetWindowSnapshot, minReset time.Time, cal stickyPoolCalibration, sessionID string, now time.Time) weeklyScoreBreakdown {
 	minDw := max(0.25, minReset.Sub(now).Hours())
 	dw := max(0.25, snap.WeeklyResetAt.Sub(now).Hours())
 	delta := max(0.0, snap.WeeklyResetAt.Sub(minReset).Hours())
@@ -592,14 +1190,19 @@ func evaluateWeeklyCohortScoreWithCalibration(tracker *quotaBurnTracker, authID 
 	uDeadline := math.Pow((minDw+weeklyDeadlineProxFloorHrs)/(dw+weeklyDeadlineProxFloorHrs), weeklyDeadlineProxExp) *
 		math.Exp(-weeklyDeadlineDeltaDecay*delta/weeklyCohortMaxSpread.Hours())
 
+	alpha := defaultWeeklyPerFiveHourAlpha
+	if tracker != nil {
+		alpha = tracker.EstimatedAlpha(snap.Provider, authID, snap.BucketKey)
+	}
 	out := weeklyScoreBreakdown{
 		WeeklyDeltaHours: delta,
 		UDeadline:        uDeadline,
 		M5h:              fiveHourNoLimitFactor,
+		WeeklyUrgent:     isWeeklyFocusUrgent(snap, alpha, now),
 	}
 	if snap.HasFiveHour {
-		est := tracker.EstimateStickyBurn(authID, snap, cal, now)
-		pendingStart := tracker.IsPendingStart(authID, snap, now)
+		est := tracker.EstimateStickyBurnForSession(authID, snap, cal, sessionID, now)
+		pendingStart := tracker.IsPendingStartForSession(authID, snap, sessionID, now)
 		unstarted := (!snap.FiveHourRunning || !snap.FiveHourResetAt.After(now)) && !pendingStart
 
 		// Taper heavy-tail variance and marginal new-session safety buffers down
@@ -611,7 +1214,9 @@ func evaluateWeeklyCohortScoreWithCalibration(tracker *quotaBurnTracker, authID 
 		totalProjBurn := est.ProjectedBurnRatePerHour + tailBuf + margBuf
 
 		out.BurnRatePerHour = est.ProjectedBurnRatePerHour
+		out.ShedBurnRatePerHour = est.ShedBurnRatePerHour
 		out.ObservedBurnRatePerHour = est.ObservedBurnRatePerHour
+		out.LiveTurnBurnRatePerHour = est.LiveTurnBurnRatePerHour
 		out.CommittedBurnRatePerHour = est.CommittedExtraBurnPerHour
 		out.EffectiveActiveSessions = est.EffectiveActiveSessions
 		out.EffectiveFiveHourRem = est.EffectiveFiveHourRem
@@ -623,6 +1228,7 @@ func evaluateWeeklyCohortScoreWithCalibration(tracker *quotaBurnTracker, authID 
 			rho := totalProjBurn / max(0.01, rTarget)
 			out.TargetRatePerHour = rTarget
 			out.PacingRho = rho
+			out.ShedRho = est.ShedBurnRatePerHour / max(0.01, rTarget)
 			out.M5h = fiveHourUnstartedStartBonus * fiveHourPacingFactor(rho)
 		} else {
 			dh := fiveHourWindowDuration.Hours()
@@ -652,6 +1258,7 @@ func evaluateWeeklyCohortScoreWithCalibration(tracker *quotaBurnTracker, authID 
 			}
 			out.TargetRatePerHour = rTarget
 			out.PacingRho = rho
+			out.ShedRho = (est.ShedBurnRatePerHour + 0.35*tailBuf) / max(0.01, rTarget)
 			out.M5h = m5h
 		}
 	}

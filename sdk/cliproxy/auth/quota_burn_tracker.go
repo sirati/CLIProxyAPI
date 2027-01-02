@@ -39,7 +39,7 @@ const (
 	stickyCommittedPickSeenHL       = 15 * time.Minute // 0.25h
 	stickyCommittedPickMaxTracked   = 64
 	stickyDefaultBurnPerSession     = 0.04 // 4% of 5h window per hour per active session
-	stickyMinBurnPerSession         = 0.012
+	stickyMinBurnPerSession         = 0.003
 	stickyMaxBurnPerSession         = 0.25
 	stickyMinBurnPerTurn            = 1e-5
 	stickyMaxBurnPerTurn            = 0.05
@@ -52,6 +52,17 @@ const (
 	stickyTailVarianceCoeff         = 0.25
 	stickyMarginalSessionCoeff      = 0.75
 	stickyUrgentTailTaperStartHours = 14.0
+
+	burnSlopeAnchorMinDelta      = 0.02
+	burnSlopeAnchorMinSpan       = 10 * time.Minute
+	burnSlopeAnchorBurstDelta    = 0.15
+	burnSlopeAnchorBurstSpan     = 4 * time.Minute
+	burnStepExpectedMinHours     = 0.15
+	burnStepExpectedMaxHours     = 2.0
+	alphaMinCumFiveHourBurn      = 0.20
+	burnSessionMetaRetention     = 90 * time.Minute
+	burnSessionRecentTurnsWindow = 5 * time.Minute
+	burnSessionRecentTurnsCap    = 32
 
 	defaultWeeklyPerFiveHourAlpha = 0.20
 	minLearnedAlpha               = 0.10
@@ -89,28 +100,54 @@ type burnSample struct {
 }
 
 type committedPick struct {
-	at        time.Time
-	sessionID string
+	at         time.Time
+	sessionID  string
+	weightBurn float64
 }
 
 type bucketBurnState struct {
-	windowResetAt     time.Time
-	samples           []burnSample
-	lastObservedAt    time.Time
-	lastExpiredAnchor time.Time
-	alphaEWMA         float64
-	hasAlpha          bool
-	pendingPicks      []time.Time
-	committedPicks    []committedPick
-	pendingStartUntil time.Time
-	activeSessions    map[string]time.Time
-	turnRateEWMA      float64
-	turnRateAt        time.Time
-	cumTurns          uint64
-	burnPerTurnEWMA   float64
-	hasBurnPerTurn    bool
-	deficit           float64
-	lastTouched       time.Time
+	windowResetAt            time.Time
+	samples                  []burnSample
+	lastObservedAt           time.Time
+	lastExpiredAnchor        time.Time
+	lastStepUsed5h           float64
+	lastStepCumTurns         uint64
+	lastStepAt               time.Time
+	prevStepAt               time.Time
+	lastStepDu               float64
+	hasLastStep              bool
+	slopeAnchorUsed5h        float64
+	slopeAnchorAt            time.Time
+	hasSlopeAnchor           bool
+	stepSlopePerHr           float64
+	hasStepSlope             bool
+	alphaAnchorWeeklyRem     float64
+	hasAlphaAnchor           bool
+	cum5hBurnSinceWeeklyStep float64
+	alphaLastUsed5h          float64
+	hasAlphaLastUsed5h       bool
+	alphaWindowResetAt       time.Time
+	alphaEWMA                float64
+	hasAlpha                 bool
+	pendingPicks             []time.Time
+	committedPicks           []committedPick
+	pendingStartUntil        time.Time
+	pendingStartSessionID    string
+	activeSessions           map[string]time.Time
+	turnRateEWMA             float64
+	turnRateAt               time.Time
+	cumTurns                 uint64
+	burnPerTurnEWMA          float64
+	hasBurnPerTurn           bool
+	deficit                  float64
+	shedBurnOffset           float64
+	shedBurnOffsetAt         time.Time
+	lastShedColdAt           time.Time
+	lastShedWarmAt           time.Time
+	lastShedActiveAt         time.Time
+	lastShedHotAt            time.Time
+	lastShedAnyAt            time.Time
+	lastTouched              time.Time
 }
 
 // stickyPoolCalibration captures pool-level empirical burn rates learned from
@@ -129,6 +166,7 @@ type stickyBurnEstimate struct {
 	CommittedExtraBurnPerHour float64
 	EffectiveActiveSessions   float64
 	ProjectedBurnRatePerHour  float64
+	ShedBurnRatePerHour       float64
 	EffectiveFiveHourRem      float64
 	BurnPerSessionPerHour     float64
 }
@@ -137,13 +175,17 @@ type stickyBurnEstimate struct {
 // previous 5h expiration anchors, and short-lived unseen pick pressure
 // independently per (provider, authID, bucket).
 type quotaBurnTracker struct {
-	mu     sync.Mutex
-	states map[quotaBucketKey]*bucketBurnState
+	mu                 sync.Mutex
+	states             map[quotaBucketKey]*bucketBurnState
+	sessionLastSwitch  map[string]time.Time
+	sessionRecentTurns map[string][]time.Time
 }
 
 func newQuotaBurnTracker() *quotaBurnTracker {
 	return &quotaBurnTracker{
-		states: make(map[quotaBucketKey]*bucketBurnState),
+		states:             make(map[quotaBucketKey]*bucketBurnState),
+		sessionLastSwitch:  make(map[string]time.Time),
+		sessionRecentTurns: make(map[string][]time.Time),
 	}
 }
 
@@ -249,18 +291,44 @@ func (t *quotaBurnTracker) Observe(authID string, snap budgetWindowSnapshot, now
 	if !snap.FiveHourRunning || !snap.FiveHourResetAt.After(now) {
 		st.samples = st.samples[:0]
 		st.windowResetAt = time.Time{}
+		st.hasLastStep = false
+		st.lastStepAt = time.Time{}
+		st.prevStepAt = time.Time{}
+		st.lastStepDu = 0
+		st.hasSlopeAnchor = false
+		st.slopeAnchorUsed5h = 0
+		st.slopeAnchorAt = time.Time{}
+		st.hasStepSlope = false
+		st.stepSlopePerHr = 0
+		st.shedBurnOffset = 0
+		st.shedBurnOffsetAt = time.Time{}
+		updateAlphaLearningLocked(st, snap, 0, false, false, now)
 		return
 	}
 
 	// A running 5h window confirms any pending organic start completed.
 	st.pendingStartUntil = time.Time{}
+	st.pendingStartSessionID = ""
 
 	used5h := clamp01(1 - snap.FiveHourRemaining)
+	// Ignore out-of-order stale snapshots predating our latest sample before
+	// checking for a new 5h window so older responses cannot trigger a false
+	// window reset.
+	if len(st.samples) > 0 && obsAt.Before(st.samples[len(st.samples)-1].at) {
+		return
+	}
 	// Detect a new 5h window: reset timestamp shifted beyond rounding jitter,
 	// or 5h utilization dropped meaningfully after a renewal.
 	newWindow := st.windowResetAt.IsZero() || absDuration(snap.FiveHourResetAt.Sub(st.windowResetAt)) > burnWindowResetJitter
 	if !newWindow && len(st.samples) > 0 && used5h+0.05 < st.samples[len(st.samples)-1].used5h {
 		newWindow = true
+	}
+	if !newWindow && len(st.samples) > 0 {
+		last := st.samples[len(st.samples)-1]
+		// Deduplicate identical readings arriving within burnSampleMinGap.
+		if obsAt.Sub(last.at) < burnSampleMinGap && math.Abs(used5h-last.used5h) < 0.005 && math.Abs(snap.WeeklyRemaining-last.remWeekly) < 0.005 {
+			return
+		}
 	}
 	if newWindow {
 		if !st.windowResetAt.IsZero() && !st.windowResetAt.After(now) && st.windowResetAt.After(st.lastExpiredAnchor) {
@@ -268,51 +336,82 @@ func (t *quotaBurnTracker) Observe(authID string, snap budgetWindowSnapshot, now
 		}
 		st.samples = st.samples[:0]
 		st.windowResetAt = snap.FiveHourResetAt
+		st.lastStepUsed5h = used5h
+		st.lastStepCumTurns = st.cumTurns
+		st.lastStepAt = obsAt
+		st.prevStepAt = time.Time{}
+		st.lastStepDu = 0
+		st.hasLastStep = true
+		st.slopeAnchorUsed5h = used5h
+		st.slopeAnchorAt = obsAt
+		st.hasSlopeAnchor = true
+		st.stepSlopePerHr = 0
+		st.hasStepSlope = false
+		st.shedBurnOffset = 0
+		st.shedBurnOffsetAt = time.Time{}
 	}
 
-	// Ignore out-of-order stale snapshots predating our latest sample.
+	// Accumulate cumulative 5h burn within the current weekly window (across
+	// both 5h ticks and 5h window resets) so coarse quantized weekly meters
+	// learn accurate alpha = dWeekly / cum5hBurn instead of saturating to 0.50.
+	updateAlphaLearningLocked(st, snap, used5h, true, newWindow, now)
+
 	if len(st.samples) > 0 {
-		last := st.samples[len(st.samples)-1]
-		if obsAt.Before(last.at) {
-			return
-		}
-		// Deduplicate identical readings arriving within burnSampleMinGap.
-		if obsAt.Sub(last.at) < burnSampleMinGap && math.Abs(used5h-last.used5h) < 0.005 {
-			return
-		}
-		// Update learned weekly-to-5h ratio (alpha = dWeekly / d5h) when both
-		// meters moved cleanly within the same 5h window.
-		dh := used5h - last.used5h
-		dw := last.remWeekly - snap.WeeklyRemaining
-		if snap.WeeklyRunning && dh >= 0.05 && dw > 0 {
-			alphaSample := min(max(dw/dh, minLearnedAlpha), maxLearnedAlpha)
-			if !st.hasAlpha {
-				st.alphaEWMA = alphaSample
-				st.hasAlpha = true
-			} else {
-				st.alphaEWMA = 0.70*st.alphaEWMA + 0.30*alphaSample
+		// Advance the unclamped slope anchor separately from burn-per-turn step
+		// anchors so fine-grained 1% bursts (Claude/Codex) divide by actual
+		// unclamped dt while coarse 5%/20% meters avoid 20-minute sawtooth spikes.
+		if !st.hasSlopeAnchor || used5h < st.slopeAnchorUsed5h {
+			st.slopeAnchorUsed5h = used5h
+			st.slopeAnchorAt = obsAt
+			st.hasSlopeAnchor = true
+		} else if obsAt.After(st.slopeAnchorAt) {
+			duSlope := used5h - st.slopeAnchorUsed5h
+			dtSlope := obsAt.Sub(st.slopeAnchorAt)
+			if (duSlope >= burnSlopeAnchorMinDelta && dtSlope >= burnSlopeAnchorMinSpan) ||
+				(duSlope >= burnSlopeAnchorBurstDelta && dtSlope >= burnSlopeAnchorBurstSpan) {
+				rawSlope := duSlope / dtSlope.Hours()
+				if !st.hasStepSlope {
+					st.stepSlopePerHr = rawSlope
+					st.hasStepSlope = true
+				} else {
+					st.stepSlopePerHr = 0.65*st.stepSlopePerHr + 0.35*rawSlope
+				}
+				st.lastStepDu = duSlope
+				st.prevStepAt = st.lastStepAt
+				st.lastStepAt = obsAt
+				st.slopeAnchorUsed5h = used5h
+				st.slopeAnchorAt = obsAt
 			}
 		}
-		// Update learned 5h-fraction-per-turn from the most recent sample in
-		// the same 5h window that spans enough quota movement and turns.
-		for i := len(st.samples) - 1; i >= 0; i-- {
-			prev := st.samples[i]
-			du := used5h - prev.used5h
-			if du < stickyLearnBurnMinDelta5h || st.cumTurns <= prev.cumTurns {
-				continue
+
+		// Update learned 5h-fraction-per-turn across true step changes in the
+		// same 5h window so coarse-quantized meters (e.g. 5%/20% steps polled
+		// frequently) accumulate all turns since the prior step instead of
+		// dividing a full step by just the turns since the last flat poll.
+		if !st.hasLastStep {
+			st.lastStepUsed5h = used5h
+			st.lastStepCumTurns = st.cumTurns
+			st.hasLastStep = true
+		} else if used5h < st.lastStepUsed5h {
+			// Meter ticked down within the same window; re-anchor cleanly.
+			st.lastStepUsed5h = used5h
+			st.lastStepCumTurns = st.cumTurns
+		} else if du := used5h - st.lastStepUsed5h; du >= stickyLearnBurnMinDelta5h {
+			if st.cumTurns <= st.lastStepCumTurns {
+				// Usage jumped without local turns; re-anchor without distorting bpt.
+				st.lastStepUsed5h = used5h
+				st.lastStepCumTurns = st.cumTurns
+			} else if dTurns := st.cumTurns - st.lastStepCumTurns; dTurns >= stickyLearnBurnMinDeltaTurns {
+				bpt := min(max(du/float64(dTurns), stickyMinBurnPerTurn), stickyMaxBurnPerTurn)
+				if !st.hasBurnPerTurn {
+					st.burnPerTurnEWMA = bpt
+					st.hasBurnPerTurn = true
+				} else {
+					st.burnPerTurnEWMA = 0.70*st.burnPerTurnEWMA + 0.30*bpt
+				}
+				st.lastStepUsed5h = used5h
+				st.lastStepCumTurns = st.cumTurns
 			}
-			dTurns := st.cumTurns - prev.cumTurns
-			if dTurns < stickyLearnBurnMinDeltaTurns {
-				continue
-			}
-			bpt := min(max(du/float64(dTurns), stickyMinBurnPerTurn), stickyMaxBurnPerTurn)
-			if !st.hasBurnPerTurn {
-				st.burnPerTurnEWMA = bpt
-				st.hasBurnPerTurn = true
-			} else {
-				st.burnPerTurnEWMA = 0.70*st.burnPerTurnEWMA + 0.30*bpt
-			}
-			break
 		}
 	}
 
@@ -335,6 +434,67 @@ func (t *quotaBurnTracker) Observe(authID string, snap budgetWindowSnapshot, now
 	}
 }
 
+func updateAlphaLearningLocked(st *bucketBurnState, snap budgetWindowSnapshot, used5h float64, fiveRunning, newWindow bool, now time.Time) {
+	if !snap.WeeklyRunning || !snap.WeeklyResetAt.After(now) {
+		st.hasAlphaAnchor = false
+		st.alphaWindowResetAt = time.Time{}
+		st.cum5hBurnSinceWeeklyStep = 0
+		st.alphaLastUsed5h = 0
+		st.hasAlphaLastUsed5h = false
+		return
+	}
+	curWeeklyRem := clamp01(snap.WeeklyRemaining)
+	newWeekly := !st.hasAlphaAnchor ||
+		st.alphaWindowResetAt.IsZero() ||
+		absDuration(snap.WeeklyResetAt.Sub(st.alphaWindowResetAt)) > burnWindowResetJitter ||
+		curWeeklyRem > st.alphaAnchorWeeklyRem+0.05
+	if newWeekly {
+		st.alphaWindowResetAt = snap.WeeklyResetAt
+		st.alphaAnchorWeeklyRem = curWeeklyRem
+		st.hasAlphaAnchor = true
+		st.cum5hBurnSinceWeeklyStep = 0
+		if fiveRunning {
+			st.alphaLastUsed5h = used5h
+			st.hasAlphaLastUsed5h = true
+		} else {
+			st.alphaLastUsed5h = 0
+			st.hasAlphaLastUsed5h = false
+		}
+		return
+	}
+
+	if !fiveRunning {
+		st.alphaLastUsed5h = 0
+		st.hasAlphaLastUsed5h = false
+	} else if newWindow {
+		st.cum5hBurnSinceWeeklyStep += used5h
+		st.alphaLastUsed5h = used5h
+		st.hasAlphaLastUsed5h = true
+	} else if !st.hasAlphaLastUsed5h {
+		st.cum5hBurnSinceWeeklyStep += used5h
+		st.alphaLastUsed5h = used5h
+		st.hasAlphaLastUsed5h = true
+	} else if used5h > st.alphaLastUsed5h {
+		st.cum5hBurnSinceWeeklyStep += used5h - st.alphaLastUsed5h
+		st.alphaLastUsed5h = used5h
+	} else if used5h < st.alphaLastUsed5h {
+		st.alphaLastUsed5h = used5h
+	}
+
+	dw := st.alphaAnchorWeeklyRem - curWeeklyRem
+	if dw > 0 && st.cum5hBurnSinceWeeklyStep >= alphaMinCumFiveHourBurn {
+		alphaSample := min(max(dw/st.cum5hBurnSinceWeeklyStep, minLearnedAlpha), maxLearnedAlpha)
+		if !st.hasAlpha {
+			st.alphaEWMA = alphaSample
+			st.hasAlpha = true
+		} else {
+			st.alphaEWMA = 0.70*st.alphaEWMA + 0.30*alphaSample
+		}
+		st.alphaAnchorWeeklyRem = curWeeklyRem
+		st.cum5hBurnSinceWeeklyStep = 0
+	}
+}
+
 // RecordPick records that a new inference session/request was assigned to
 // (snap.Provider, authID, snap.BucketKey) so rapid bursts or delayed polls
 // account for in-flight load before the next quota observation arrives.
@@ -351,14 +511,20 @@ func (t *quotaBurnTracker) RecordSessionPick(authID string, snap budgetWindowSna
 	if t == nil || authID == "" || snap.Provider == "" || !snap.HasFiveHour {
 		return
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.recordSessionPickLocked(authID, snap, sessionID, 0, now)
+}
+
+func (t *quotaBurnTracker) recordSessionPickLocked(authID string, snap budgetWindowSnapshot, sessionID string, weightBurn float64, now time.Time) {
+	if authID == "" || snap.Provider == "" || !snap.HasFiveHour {
+		return
+	}
 	bucket := snap.BucketKey
 	if bucket == "" {
 		bucket = "default"
 	}
 	key := quotaBucketKey{provider: snap.Provider, authID: authID, bucket: bucket}
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	st := t.stateLocked(key, now)
 
 	// Prune old pending picks before appending.
@@ -383,12 +549,15 @@ func (t *quotaBurnTracker) RecordSessionPick(authID string, snap budgetWindowSna
 		}
 		if sessionID != "" && cp.sessionID == sessionID {
 			cp.at = now
+			if weightBurn > 0 {
+				cp.weightBurn = weightBurn
+			}
 			updatedExisting = true
 		}
 		keptCommitted = append(keptCommitted, cp)
 	}
 	if !updatedExisting {
-		keptCommitted = append(keptCommitted, committedPick{at: now, sessionID: sessionID})
+		keptCommitted = append(keptCommitted, committedPick{at: now, sessionID: sessionID, weightBurn: weightBurn})
 	}
 	if len(keptCommitted) > stickyCommittedPickMaxTracked {
 		keptCommitted = append(keptCommitted[:0], keptCommitted[len(keptCommitted)-stickyCommittedPickMaxTracked:]...)
@@ -399,7 +568,10 @@ func (t *quotaBurnTracker) RecordSessionPick(authID string, snap budgetWindowSna
 		recordActiveSessionLocked(st, sessionID, now)
 	}
 	if !snap.FiveHourRunning || !snap.FiveHourResetAt.After(now) {
-		st.pendingStartUntil = now.Add(burnPendingStartGrace)
+		if !now.Before(st.pendingStartUntil) || st.pendingStartSessionID == "" || st.pendingStartSessionID == sessionID {
+			st.pendingStartUntil = now.Add(burnPendingStartGrace)
+			st.pendingStartSessionID = sessionID
+		}
 	}
 }
 
@@ -432,7 +604,339 @@ func (t *quotaBurnTracker) RecordTurn(provider, authID, bucket, sessionID string
 	}
 	if sessionID != "" {
 		recordActiveSessionLocked(st, sessionID, now)
+		t.recordSessionRecentTurnLocked(sessionID, now)
 	}
+}
+
+func (t *quotaBurnTracker) recordSessionSwitchLocked(sessionID string, now time.Time) {
+	if sessionID == "" {
+		return
+	}
+	if t.sessionLastSwitch == nil {
+		t.sessionLastSwitch = make(map[string]time.Time)
+	}
+	if _, exists := t.sessionLastSwitch[sessionID]; !exists && len(t.sessionLastSwitch) >= burnTrackerMaxKeys {
+		cutoff := now.Add(-burnSessionMetaRetention)
+		for sid, ts := range t.sessionLastSwitch {
+			if ts.Before(cutoff) {
+				delete(t.sessionLastSwitch, sid)
+			}
+		}
+		if len(t.sessionLastSwitch) >= burnTrackerMaxKeys {
+			var oldestSID string
+			var oldestAt time.Time
+			first := true
+			for sid, ts := range t.sessionLastSwitch {
+				if first || ts.Before(oldestAt) {
+					oldestSID = sid
+					oldestAt = ts
+					first = false
+				}
+			}
+			if !first {
+				delete(t.sessionLastSwitch, oldestSID)
+			}
+		}
+	}
+	t.sessionLastSwitch[sessionID] = now
+}
+
+// RecordSessionSwitch records a cross-account switch timestamp for sessionID so
+// subsequent preemptive shedding enforces the per-session anti-ping-pong cooldown.
+func (t *quotaBurnTracker) RecordSessionSwitch(sessionID string, now time.Time) {
+	if t == nil || sessionID == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.recordSessionSwitchLocked(sessionID, now)
+}
+
+func (t *quotaBurnTracker) sessionSwitchCooldownActiveLocked(sessionID string, cooldown time.Duration, now time.Time) bool {
+	if sessionID == "" || cooldown <= 0 {
+		return false
+	}
+	lastAt, ok := t.sessionLastSwitch[sessionID]
+	if !ok || lastAt.IsZero() {
+		return false
+	}
+	age := now.Sub(lastAt)
+	return age >= 0 && age < cooldown
+}
+
+func (t *quotaBurnTracker) SessionSwitchCooldownActive(sessionID string, cooldown time.Duration, now time.Time) bool {
+	if t == nil || sessionID == "" || cooldown <= 0 {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.sessionSwitchCooldownActiveLocked(sessionID, cooldown, now)
+}
+
+func (t *quotaBurnTracker) recordSessionRecentTurnLocked(sessionID string, now time.Time) {
+	if sessionID == "" {
+		return
+	}
+	if t.sessionRecentTurns == nil {
+		t.sessionRecentTurns = make(map[string][]time.Time)
+	}
+	if _, exists := t.sessionRecentTurns[sessionID]; !exists && len(t.sessionRecentTurns) >= burnTrackerMaxKeys {
+		cutoffMeta := now.Add(-burnSessionMetaRetention)
+		for sid, tsList := range t.sessionRecentTurns {
+			if len(tsList) == 0 || tsList[len(tsList)-1].Before(cutoffMeta) {
+				delete(t.sessionRecentTurns, sid)
+			}
+		}
+		if len(t.sessionRecentTurns) >= burnTrackerMaxKeys {
+			cutoffWin := now.Add(-burnSessionRecentTurnsWindow)
+			for sid, tsList := range t.sessionRecentTurns {
+				if len(tsList) == 0 || tsList[len(tsList)-1].Before(cutoffWin) {
+					delete(t.sessionRecentTurns, sid)
+				}
+			}
+		}
+		if len(t.sessionRecentTurns) >= burnTrackerMaxKeys {
+			var oldestSID string
+			var oldestAt time.Time
+			first := true
+			for sid, tsList := range t.sessionRecentTurns {
+				lastAt := time.Time{}
+				if len(tsList) > 0 {
+					lastAt = tsList[len(tsList)-1]
+				}
+				if first || lastAt.Before(oldestAt) {
+					oldestSID = sid
+					oldestAt = lastAt
+					first = false
+				}
+			}
+			if !first {
+				delete(t.sessionRecentTurns, oldestSID)
+			}
+		}
+	}
+
+	existing := t.sessionRecentTurns[sessionID]
+	kept := existing[:0]
+	for _, ts := range existing {
+		if now.Sub(ts) <= burnSessionRecentTurnsWindow {
+			kept = append(kept, ts)
+		}
+	}
+	kept = append(kept, now)
+	if len(kept) > burnSessionRecentTurnsCap {
+		kept = append(kept[:0], kept[len(kept)-burnSessionRecentTurnsCap:]...)
+	}
+	t.sessionRecentTurns[sessionID] = kept
+}
+
+// RecentSessionTurns returns how many turns sessionID recorded within window up
+// to now (bounded by burnSessionRecentTurnsCap).
+func (t *quotaBurnTracker) RecentSessionTurns(sessionID string, window time.Duration, now time.Time) int {
+	if t == nil || sessionID == "" || window <= 0 {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	tsList := t.sessionRecentTurns[sessionID]
+	count := 0
+	for _, ts := range tsList {
+		age := now.Sub(ts)
+		if age >= 0 && age <= window {
+			count++
+		}
+	}
+	return count
+}
+
+func (st *bucketBurnState) lastShedAtForTier(tier string) time.Time {
+	switch tier {
+	case "cold":
+		return st.lastShedColdAt
+	case "warm":
+		return st.lastShedWarmAt
+	case "active":
+		return st.lastShedActiveAt
+	case "hot":
+		return st.lastShedHotAt
+	default:
+		return st.lastShedAnyAt
+	}
+}
+
+func (st *bucketBurnState) setLastShedAtForTier(tier string, now time.Time) {
+	switch tier {
+	case "cold":
+		st.lastShedColdAt = now
+	case "warm":
+		st.lastShedWarmAt = now
+	case "active":
+		st.lastShedActiveAt = now
+	case "hot":
+		st.lastShedHotAt = now
+	}
+	st.lastShedAnyAt = now
+}
+
+func decayedShedOffset(offset float64, offsetAt, now time.Time) float64 {
+	if offset <= 0 || offsetAt.IsZero() {
+		return 0
+	}
+	dt := now.Sub(offsetAt)
+	if dt < 0 {
+		dt = 0
+	}
+	return offset * math.Exp(-math.Ln2*dt.Hours()/stickyTurnRateHalfLife.Hours())
+}
+
+// IsRecentShedder reports whether (snap.Provider, authID, snap.BucketKey) shed
+// a session within cooldown up to now (anti-bounce guard for shed targets).
+func (t *quotaBurnTracker) IsRecentShedder(authID string, snap budgetWindowSnapshot, cooldown time.Duration, now time.Time) bool {
+	if t == nil || authID == "" || snap.Provider == "" || cooldown <= 0 {
+		return false
+	}
+	bucket := snap.BucketKey
+	if bucket == "" {
+		bucket = "default"
+	}
+	key := quotaBucketKey{provider: snap.Provider, authID: authID, bucket: bucket}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	st := t.states[key]
+	if st == nil || st.lastShedAnyAt.IsZero() {
+		return false
+	}
+	age := now.Sub(st.lastShedAnyAt)
+	return age >= 0 && age < cooldown
+}
+
+func sourceShedPacingAllowedLocked(st *bucketBurnState, tier string, paceDur time.Duration, now time.Time) bool {
+	if st == nil {
+		return true
+	}
+	if paceDur > 0 {
+		if lastTier := st.lastShedAtForTier(tier); !lastTier.IsZero() {
+			age := now.Sub(lastTier)
+			if age >= 0 && age < paceDur {
+				return false
+			}
+		}
+	}
+	if tier == "active" || tier == "hot" {
+		lastAH := st.lastShedActiveAt
+		if st.lastShedHotAt.After(lastAH) {
+			lastAH = st.lastShedHotAt
+		}
+		if !lastAH.IsZero() {
+			age := now.Sub(lastAH)
+			if age >= 0 && age < shedPaceActive {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (t *quotaBurnTracker) canShedFromSource(authID string, snap budgetWindowSnapshot, tier string, paceDur time.Duration, now time.Time) bool {
+	if t == nil || authID == "" || snap.Provider == "" {
+		return true
+	}
+	bucket := snap.BucketKey
+	if bucket == "" {
+		bucket = "default"
+	}
+	key := quotaBucketKey{provider: snap.Provider, authID: authID, bucket: bucket}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return sourceShedPacingAllowedLocked(t.states[key], tier, paceDur, now)
+}
+
+// CommitPreemptiveShed atomically re-verifies all per-session, target
+// anti-bounce, and source pacing guards under t.mu and applies load transfer
+// (removing sessionID from fromAuthID, adding idle-decayed shedBurnOffset, and
+// recording target committed load) so concurrent goroutines never double-shed.
+func (t *quotaBurnTracker) CommitPreemptiveShed(
+	fromAuthID, toAuthID string,
+	snapFrom, snapTo budgetWindowSnapshot,
+	sessionID, tier string,
+	idle time.Duration,
+	estSessionBurn float64,
+	paceDur, sessionCooldown, targetAntiBounce time.Duration,
+	isColdPreferred bool,
+	now time.Time,
+) bool {
+	if t == nil || fromAuthID == "" || toAuthID == "" || fromAuthID == toAuthID {
+		return false
+	}
+	fromBucket := snapFrom.BucketKey
+	if fromBucket == "" {
+		fromBucket = "default"
+	}
+	toBucket := snapTo.BucketKey
+	if toBucket == "" {
+		toBucket = "default"
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.sessionSwitchCooldownActiveLocked(sessionID, sessionCooldown, now) {
+		return false
+	}
+	if snapTo.Provider != "" && targetAntiBounce > 0 {
+		toKey := quotaBucketKey{provider: snapTo.Provider, authID: toAuthID, bucket: toBucket}
+		if stTo := t.states[toKey]; stTo != nil && !stTo.lastShedAnyAt.IsZero() {
+			age := now.Sub(stTo.lastShedAnyAt)
+			if age >= 0 && age < targetAntiBounce {
+				return false
+			}
+		}
+	}
+	if !isColdPreferred && snapFrom.Provider != "" {
+		fromKey := quotaBucketKey{provider: snapFrom.Provider, authID: fromAuthID, bucket: fromBucket}
+		if !sourceShedPacingAllowedLocked(t.states[fromKey], tier, paceDur, now) {
+			return false
+		}
+	}
+
+	t.recordSessionSwitchLocked(sessionID, now)
+
+	if !isColdPreferred && snapFrom.Provider != "" {
+		fromKey := quotaBucketKey{provider: snapFrom.Provider, authID: fromAuthID, bucket: fromBucket}
+		stFrom := t.stateLocked(fromKey, now)
+		stFrom.setLastShedAtForTier(tier, now)
+		if sessionID != "" {
+			if stFrom.pendingStartSessionID == sessionID {
+				stFrom.pendingStartUntil = time.Time{}
+				stFrom.pendingStartSessionID = ""
+			}
+			delete(stFrom.activeSessions, sessionID)
+			if len(stFrom.committedPicks) > 0 {
+				kept := stFrom.committedPicks[:0]
+				for _, cp := range stFrom.committedPicks {
+					if cp.sessionID == sessionID {
+						continue
+					}
+					kept = append(kept, cp)
+				}
+				stFrom.committedPicks = kept
+			}
+		}
+		if estSessionBurn > 0 {
+			idleHrs := max(0.0, idle.Hours())
+			scaledOff := estSessionBurn * math.Exp(-math.Ln2*idleHrs/stickyTurnRateHalfLife.Hours())
+			curOff := decayedShedOffset(stFrom.shedBurnOffset, stFrom.shedBurnOffsetAt, now)
+			stFrom.shedBurnOffset = curOff + scaledOff
+			stFrom.shedBurnOffsetAt = now
+		}
+	}
+
+	if snapTo.Provider != "" && snapTo.HasFiveHour {
+		t.recordSessionPickLocked(toAuthID, snapTo, sessionID, estSessionBurn, now)
+	}
+	return true
 }
 
 func recordActiveSessionLocked(st *bucketBurnState, sessionID string, now time.Time) {
@@ -472,12 +976,19 @@ func recordActiveSessionLocked(st *bucketBurnState, sessionID string, now time.T
 }
 
 func effectiveActiveSessionsFromMap(sessions map[string]time.Time, now time.Time) float64 {
+	return effectiveActiveSessionsFromMapExcluding(sessions, "", now)
+}
+
+func effectiveActiveSessionsFromMapExcluding(sessions map[string]time.Time, excludeSessionID string, now time.Time) float64 {
 	if len(sessions) == 0 {
 		return 0
 	}
 	hlHrs := stickySessionHalfLife.Hours()
 	total := 0.0
-	for _, lastAt := range sessions {
+	for sid, lastAt := range sessions {
+		if excludeSessionID != "" && sid == excludeSessionID {
+			continue
+		}
 		age := now.Sub(lastAt)
 		if age < 0 || age > stickySessionRetention {
 			continue
@@ -499,25 +1010,54 @@ func decayedTurnRatePerHour(rateEWMA float64, rateAt, now time.Time) float64 {
 }
 
 // CalibrateStickyPool derives pool-level median burn-per-turn and empirical
-// burn-per-active-session across the eligible cohort in a single read-only pass.
-func (t *quotaBurnTracker) CalibrateStickyPool(cohort []scoredWeeklyCandidate, now time.Time) stickyPoolCalibration {
+// burn-per-active-session across the tier-filtered ranked candidate pool
+// (allRanked, falling back to cohort) in a single read-only pass.
+func (t *quotaBurnTracker) CalibrateStickyPool(cohort []scoredWeeklyCandidate, allRanked []scoredWeeklyCandidate, now time.Time) stickyPoolCalibration {
 	cal := stickyPoolCalibration{burnPerSession: stickyDefaultBurnPerSession}
-	if t == nil || len(cohort) == 0 {
+	pool := allRanked
+	if len(pool) == 0 {
+		pool = cohort
+	}
+	if t == nil || len(pool) == 0 {
 		return cal
 	}
 
-	bpts := make([]float64, 0, len(cohort))
+	// Restrict calibration to (provider, bucket) and Antigravity tier present in
+	// cohort so free-tier or cross-provider entries never pollute paid calibration.
+	type provBucket struct {
+		provider string
+		bucket   string
+	}
+	allowedPB := make(map[provBucket]struct{}, len(cohort))
+	hasAgyCohortTier := false
+	cohortAgyFree := false
+	for _, c := range cohort {
+		if c.auth == nil || !c.snap.HasFiveHour {
+			continue
+		}
+		b := c.snap.BucketKey
+		if b == "" {
+			b = "default"
+		}
+		allowedPB[provBucket{provider: c.snap.Provider, bucket: b}] = struct{}{}
+		if c.snap.Provider == antigravityRelayProvider && !hasAgyCohortTier {
+			isFree, known := antigravityrelay.IsFreeTier(c.auth.ID)
+			hasAgyCohortTier = true
+			cohortAgyFree = known && isFree
+		}
+	}
+
+	bpts := make([]float64, 0, len(pool))
 	type memberStats struct {
-		authID   string
-		snap     budgetWindowSnapshot
 		effSess  float64
 		turnRate float64
 		obsBurn  float64
 	}
-	stats := make([]memberStats, 0, len(cohort))
+	stats := make([]memberStats, 0, len(pool))
+	seen := make(map[quotaBucketKey]struct{}, len(pool))
 
 	t.mu.Lock()
-	for _, c := range cohort {
+	for _, c := range pool {
 		if c.auth == nil || !c.snap.HasFiveHour {
 			continue
 		}
@@ -525,9 +1065,26 @@ func (t *quotaBurnTracker) CalibrateStickyPool(cohort []scoredWeeklyCandidate, n
 		if bucket == "" {
 			bucket = "default"
 		}
+		if len(allowedPB) > 0 {
+			if _, ok := allowedPB[provBucket{provider: c.snap.Provider, bucket: bucket}]; !ok {
+				continue
+			}
+		}
+		if hasAgyCohortTier && c.snap.Provider == antigravityRelayProvider {
+			isFree, known := antigravityrelay.IsFreeTier(c.auth.ID)
+			candFree := known && isFree
+			if candFree != cohortAgyFree {
+				continue
+			}
+		}
 		key := quotaBucketKey{provider: c.snap.Provider, authID: c.auth.ID, bucket: bucket}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+
 		st := t.states[key]
-		ms := memberStats{authID: c.auth.ID, snap: c.snap}
+		ms := memberStats{}
 		if st != nil {
 			if st.hasBurnPerTurn && st.burnPerTurnEWMA > 0 {
 				bpts = append(bpts, st.burnPerTurnEWMA)
@@ -579,6 +1136,13 @@ func (t *quotaBurnTracker) CalibrateStickyPool(cohort []scoredWeeklyCandidate, n
 // EstimateStickyBurn computes the read-only sticky-aware burn projection and
 // effective remaining 5-hour quota for (snap.Provider, authID, snap.BucketKey).
 func (t *quotaBurnTracker) EstimateStickyBurn(authID string, snap budgetWindowSnapshot, cal stickyPoolCalibration, now time.Time) stickyBurnEstimate {
+	return t.EstimateStickyBurnForSession(authID, snap, cal, "", now)
+}
+
+// EstimateStickyBurnForSession computes the sticky-aware burn projection while
+// optionally excluding excludeSessionID's own prior startup pick/session entry,
+// so Turn-1 evaluation adds marginalBurn for that session once instead of twice.
+func (t *quotaBurnTracker) EstimateStickyBurnForSession(authID string, snap budgetWindowSnapshot, cal stickyPoolCalibration, excludeSessionID string, now time.Time) stickyBurnEstimate {
 	est := stickyBurnEstimate{
 		EffectiveFiveHourRem:  1.0,
 		BurnPerSessionPerHour: cal.burnPerSession,
@@ -599,13 +1163,18 @@ func (t *quotaBurnTracker) EstimateStickyBurn(authID string, snap budgetWindowSn
 	}
 
 	var (
-		obsBurn      float64
-		turnRate     float64
-		effSess      float64
-		commitExtra  float64
-		lastObs      = obsAt
-		hasCommitted bool
-		unseenLegacy float64
+		obsBurn          float64
+		turnRate         float64
+		effSess          float64
+		commitExtra      float64
+		shedOff          float64
+		lastObs          = obsAt
+		hasCommitted     bool
+		unseenLegacy     float64
+		hasLastStep      bool
+		lastStepUsed5h   float64
+		lastStepCumTurns uint64
+		cumTurns         uint64
 	)
 
 	if t != nil && authID != "" && snap.Provider != "" {
@@ -614,16 +1183,27 @@ func (t *quotaBurnTracker) EstimateStickyBurn(authID string, snap budgetWindowSn
 		st := t.states[key]
 		obsBurn = observedBurnRateLocked(st, snap, now)
 		if st != nil {
+			sameWindow := isSameFiveHourWindowLocked(st, snap)
 			if st.lastObservedAt.After(lastObs) {
 				lastObs = st.lastObservedAt
 			}
 			turnRate = decayedTurnRatePerHour(st.turnRateEWMA, st.turnRateAt, now)
-			effSess = effectiveActiveSessionsFromMap(st.activeSessions, now)
+			effSess = effectiveActiveSessionsFromMapExcluding(st.activeSessions, excludeSessionID, now)
+			if sameWindow {
+				shedOff = decayedShedOffset(st.shedBurnOffset, st.shedBurnOffsetAt, now)
+				hasLastStep = st.hasLastStep
+				lastStepUsed5h = st.lastStepUsed5h
+				lastStepCumTurns = st.lastStepCumTurns
+			}
+			cumTurns = st.cumTurns
 			if len(st.committedPicks) > 0 {
 				hasCommitted = true
 				unseenHL := stickyCommittedPickUnseenHL.Hours()
 				seenHL := stickyCommittedPickSeenHL.Hours()
 				for _, cp := range st.committedPicks {
+					if excludeSessionID != "" && cp.sessionID == excludeSessionID {
+						continue
+					}
 					age := now.Sub(cp.at)
 					if age < 0 || age >= stickyCommittedPickRetention {
 						continue
@@ -634,7 +1214,11 @@ func (t *quotaBurnTracker) EstimateStickyBurn(authID string, snap budgetWindowSn
 					} else {
 						w = stickyCommittedPickSeenWeight * math.Exp(-math.Ln2*age.Hours()/seenHL)
 					}
-					commitExtra += est.BurnPerSessionPerHour * w
+					unit := cp.weightBurn
+					if unit <= 0 {
+						unit = est.BurnPerSessionPerHour
+					}
+					commitExtra += unit * w
 				}
 			} else if len(st.pendingPicks) > 0 {
 				for _, pt := range st.pendingPicks {
@@ -657,23 +1241,51 @@ func (t *quotaBurnTracker) EstimateStickyBurn(authID string, snap budgetWindowSn
 		commitExtra = unseenLegacy
 	}
 	liveTurnBurn := turnRate * cal.burnPerTurn
+	obsForBase := obsBurn
+	if cal.burnPerTurn > 0 && liveTurnBurn > 0 && snap.FiveHourRunning && snap.FiveHourResetAt.After(now) {
+		used5h := clamp01(1 - snap.FiveHourRemaining)
+		timeLeft := snap.FiveHourResetAt.Sub(now)
+		if timeLeft < time.Minute {
+			timeLeft = time.Minute
+		}
+		elapsed := fiveHourWindowDuration - timeLeft
+		if elapsed < burnCumMinElapsed {
+			elapsed = burnCumMinElapsed
+		}
+		cumRate := used5h / elapsed.Hours()
+		obsAge := now.Sub(lastObs)
+		if obsAge < 0 {
+			obsAge = 0
+		}
+		idleDecay := math.Exp(-math.Ln2 * obsAge.Minutes() / burnIdleHalfLife.Minutes())
+		obsForBase = min(obsForBase, max(1.15*liveTurnBurn, cumRate*idleDecay))
+	}
+
+	adjLiveTurnBurn := max(0.0, liveTurnBurn-shedOff)
+	adjObsBurn := max(0.0, obsForBase-shedOff)
 	sessFloorBurn := stickyActiveSessionFloorFactor * effSess * est.BurnPerSessionPerHour
-	activeBase := max(obsBurn, max(liveTurnBurn, sessFloorBurn))
+	activeBase := max(adjObsBurn, max(adjLiveTurnBurn, sessFloorBurn))
 
 	est.ObservedBurnRatePerHour = obsBurn
 	est.LiveTurnBurnRatePerHour = liveTurnBurn
 	est.CommittedExtraBurnPerHour = commitExtra
 	est.EffectiveActiveSessions = effSess
 	est.ProjectedBurnRatePerHour = activeBase + commitExtra
+	est.ShedBurnRatePerHour = activeBase + 0.50*commitExtra
 
 	if snap.FiveHourRunning && snap.FiveHourResetAt.After(now) {
-		hRem := clamp01(snap.FiveHourRemaining)
-		dtObs := now.Sub(lastObs)
-		if dtObs > 0 {
+		obsRem := clamp01(snap.FiveHourRemaining)
+		remFromObs := obsRem
+		if dtObs := now.Sub(lastObs); dtObs > 0 {
 			liveRate := max(liveTurnBurn, obsBurn)
-			hRem = max(0.0, hRem-liveRate*dtObs.Hours())
+			remFromObs = max(0.0, obsRem-liveRate*dtObs.Hours())
 		}
-		est.EffectiveFiveHourRem = hRem
+		effRem := remFromObs
+		if hasLastStep && cal.burnPerTurn > 0 && cumTurns >= lastStepCumTurns {
+			remFromStep := max(0.0, clamp01(1.0-lastStepUsed5h)-float64(cumTurns-lastStepCumTurns)*cal.burnPerTurn)
+			effRem = min(remFromStep, remFromObs)
+		}
+		est.EffectiveFiveHourRem = effRem
 	}
 	return est
 }
@@ -683,7 +1295,7 @@ func (t *quotaBurnTracker) EstimateStickyBurn(authID string, snap budgetWindowSn
 // atomically under the tracker mutex. Non-competitive or hot candidates have
 // their deficit reset to 0 so stale credit never forces traffic onto an
 // overheating account.
-func (t *quotaBurnTracker) SelectGatedDeficitCandidate(cohort []scoredWeeklyCandidate, breakdowns []weeklyScoreBreakdown, activeIndices []int) int {
+func (t *quotaBurnTracker) SelectGatedDeficitCandidate(cohort []scoredWeeklyCandidate, breakdowns []weeklyScoreBreakdown, activeIndices []int, now time.Time) int {
 	if len(activeIndices) == 0 {
 		return 0
 	}
@@ -711,7 +1323,6 @@ func (t *quotaBurnTracker) SelectGatedDeficitCandidate(cohort []scoredWeeklyCand
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	now := time.Now()
 	for i, c := range cohort {
 		if _, ok := activeSet[i]; ok || c.auth == nil {
 			continue
@@ -854,6 +1465,14 @@ func (t *quotaBurnTracker) resetDeficits(cohort []scoredWeeklyCandidate, keepSet
 // IsPendingStart reports whether an unstarted 5h window recently received an
 // organic inference pick that has not yet been reflected in a running snapshot.
 func (t *quotaBurnTracker) IsPendingStart(authID string, snap budgetWindowSnapshot, now time.Time) bool {
+	return t.IsPendingStartForSession(authID, snap, "", now)
+}
+
+// IsPendingStartForSession reports whether an unstarted 5h window recently
+// received a pick from a different session. Passing the current session's ID
+// prevents a startup control-plane bind from suppressing its own unstarted
+// bonus when Turn 1 arrives seconds later.
+func (t *quotaBurnTracker) IsPendingStartForSession(authID string, snap budgetWindowSnapshot, sessionID string, now time.Time) bool {
 	if t == nil || authID == "" || snap.Provider == "" || !snap.HasFiveHour {
 		return false
 	}
@@ -866,10 +1485,47 @@ func (t *quotaBurnTracker) IsPendingStart(authID string, snap budgetWindowSnapsh
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	st, ok := t.states[key]
-	if !ok {
+	if !ok || !now.Before(st.pendingStartUntil) {
 		return false
 	}
-	return now.Before(st.pendingStartUntil)
+	if sessionID != "" && st.pendingStartSessionID == sessionID {
+		return false
+	}
+	return true
+}
+
+// ReleaseSessionPick removes a pre-generation session's startup commitment,
+// active-session entry, and pending-start claim when the session rebinds away
+// before generating on authID.
+func (t *quotaBurnTracker) ReleaseSessionPick(authID string, snap budgetWindowSnapshot, sessionID string) {
+	if t == nil || authID == "" || snap.Provider == "" || sessionID == "" {
+		return
+	}
+	bucket := snap.BucketKey
+	if bucket == "" {
+		bucket = "default"
+	}
+	key := quotaBucketKey{provider: snap.Provider, authID: authID, bucket: bucket}
+
+	t.mu.Lock()
+	if st, ok := t.states[key]; ok {
+		if st.pendingStartSessionID == sessionID {
+			st.pendingStartUntil = time.Time{}
+			st.pendingStartSessionID = ""
+		}
+		delete(st.activeSessions, sessionID)
+		if len(st.committedPicks) > 0 {
+			kept := st.committedPicks[:0]
+			for _, cp := range st.committedPicks {
+				if cp.sessionID == sessionID {
+					continue
+				}
+				kept = append(kept, cp)
+			}
+			st.committedPicks = kept
+		}
+	}
+	t.mu.Unlock()
 }
 
 // LastFiveHourExpiredAnchor returns the last observed expiration timestamp
@@ -916,6 +1572,21 @@ func (t *quotaBurnTracker) EstimatedAlpha(provider, authID, bucket string) float
 	return defaultWeeklyPerFiveHourAlpha
 }
 
+// isSameFiveHourWindowLocked reports whether snap belongs to the same running
+// 5-hour window currently stored in st. Caller must hold t.mu (or pass st == nil).
+func isSameFiveHourWindowLocked(st *bucketBurnState, snap budgetWindowSnapshot) bool {
+	if st == nil || st.windowResetAt.IsZero() || !snap.FiveHourRunning {
+		return false
+	}
+	if absDuration(snap.FiveHourResetAt.Sub(st.windowResetAt)) > burnWindowResetJitter {
+		return false
+	}
+	if len(st.samples) > 0 && clamp01(1-snap.FiveHourRemaining)+0.05 < st.samples[len(st.samples)-1].used5h {
+		return false
+	}
+	return true
+}
+
 // observedBurnRateLocked computes the pure snapshot-derived 5-hour burn rate
 // (without pending/committed virtual picks). Caller must hold t.mu (or pass st == nil).
 func observedBurnRateLocked(st *bucketBurnState, snap budgetWindowSnapshot, now time.Time) float64 {
@@ -926,13 +1597,16 @@ func observedBurnRateLocked(st *bucketBurnState, snap budgetWindowSnapshot, now 
 	if obsAt.IsZero() {
 		obsAt = now
 	}
+	sameWindow := isSameFiveHourWindowLocked(st, snap)
 	lastObs := obsAt
 	var samples []burnSample
 	if st != nil {
 		if st.lastObservedAt.After(lastObs) {
 			lastObs = st.lastObservedAt
 		}
-		samples = st.samples
+		if sameWindow {
+			samples = st.samples
+		}
 	}
 	used5h := clamp01(1 - snap.FiveHourRemaining)
 	timeLeft := snap.FiveHourResetAt.Sub(now)
@@ -950,6 +1624,16 @@ func observedBurnRateLocked(st *bucketBurnState, snap budgetWindowSnapshot, now 
 		obsAge = 0
 	}
 	idleDecay := math.Exp(-math.Ln2 * obsAge.Minutes() / burnIdleHalfLife.Minutes())
+
+	if sameWindow && st.hasStepSlope {
+		stepAgeHrs := max(0.0, now.Sub(st.lastStepAt).Hours())
+		expectedInt := min(max(st.lastStepDu/max(st.stepSlopePerHr, 0.02), burnStepExpectedMinHours), burnStepExpectedMaxHours)
+		staleHrs := max(0.0, stepAgeHrs-expectedInt)
+		stepDecay := math.Exp(-math.Ln2 * staleHrs / burnIdleHalfLife.Hours())
+		stepRate := st.stepSlopePerHr * stepDecay
+		cumDecayed := cumRatePerHr * stepDecay
+		return (0.65*stepRate + 0.35*cumDecayed) * idleDecay
+	}
 
 	obsRatePerHr := cumRatePerHr * idleDecay
 	if len(samples) >= 2 {
