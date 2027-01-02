@@ -61,8 +61,11 @@ func newTestAntigravityAuthForTOSSkip(id string, now time.Time) *Auth {
 func TestAntigravitySkipRefreshOnTOSViolationDefaultPreservesSelfHealing(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	manager := NewManager(nil, nil, nil)
-	// Default config leaves SkipRefreshOnTOSViolation == false.
-	manager.SetConfigSnapshot(&internalconfig.Config{})
+	// SkipRefreshOnTOSViolation stays false. This fork skips suspended
+	// credentials unless risk-guards.refresh-suspended-credentials is set.
+	cfg := &internalconfig.Config{}
+	cfg.Antigravity.RiskGuards.RefreshSuspendedCredentials = true
+	manager.SetConfigSnapshot(cfg)
 
 	execStub := &tosRefreshStubExecutor{}
 	manager.RegisterExecutor(execStub)
@@ -185,7 +188,11 @@ func TestAntigravitySkipRefreshOnTOSViolationOptInSkipsOnlyTOSCredentials(t *tes
 func TestAntigravitySkipRefreshOnTOSViolationHotReloadReschedulesLoop(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	manager := NewManager(nil, nil, nil)
-	manager.SetConfigSnapshot(&internalconfig.Config{})
+	// This fork skips suspended credentials unless
+	// risk-guards.refresh-suspended-credentials is set.
+	cfgOff := &internalconfig.Config{}
+	cfgOff.Antigravity.RiskGuards.RefreshSuspendedCredentials = true
+	manager.SetConfigSnapshot(cfgOff)
 
 	tosAuth := newTestAntigravityAuthForTOSSkip("ag-hot-reload", now)
 	tosAuth.Disabled = true
@@ -214,6 +221,7 @@ func TestAntigravitySkipRefreshOnTOSViolationHotReloadReschedulesLoop(t *testing
 	// Flip to true via SetConfigSnapshot -> dirty entry queued, applyDirty unschedules it.
 	cfgOn := &internalconfig.Config{}
 	cfgOn.Antigravity.SkipRefreshOnTOSViolation = true
+	cfgOn.Antigravity.RiskGuards.RefreshSuspendedCredentials = true
 	manager.SetConfigSnapshot(cfgOn)
 	loop.applyDirty(now)
 	loop.mu.Lock()
@@ -224,7 +232,7 @@ func TestAntigravitySkipRefreshOnTOSViolationHotReloadReschedulesLoop(t *testing
 	}
 
 	// Flip back to false -> applyDirty re-schedules it.
-	manager.SetConfigSnapshot(&internalconfig.Config{})
+	manager.SetConfigSnapshot(cfgOff)
 	loop.applyDirty(now)
 	loop.mu.Lock()
 	_, scheduledWhenDisabled := loop.index[tosAuth.ID]
