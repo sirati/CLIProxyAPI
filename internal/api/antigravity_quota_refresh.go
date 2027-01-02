@@ -111,20 +111,20 @@ func (s *Server) antigravityQuotaRefresh(run func(context.Context, *auth.Auth, s
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 			return
 		}
+		ctx := c.Request.Context()
 		pin := strings.TrimSpace(cfg.Antigravity.Relay.Credential)
 		if pin != "" {
-			pin = antigravityRelayPinnedCredential(manager, pin)
+			pin = antigravityRelayPinnedCredential(ctx, manager, pin)
 			if pin == "" {
 				c.AbortWithStatus(http.StatusConflict)
 				return
 			}
 		}
 
-		ctx := c.Request.Context()
 		if len(targets) > 0 {
 			var targetID string
 			for _, candidate := range targets {
-				if resolved := antigravityRelayPinnedCredential(manager, candidate); resolved != "" {
+				if resolved := antigravityRelayPinnedCredential(ctx, manager, candidate); resolved != "" {
 					targetID = resolved
 					break
 				}

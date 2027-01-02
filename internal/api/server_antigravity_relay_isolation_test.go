@@ -857,10 +857,10 @@ func TestAntigravityRelaySameAccountForkPassthroughAndCrossAccountIsolates(t *te
 		t.Fatalf("parent Turn 1 unexpectedly modified: token=%s", got.Token)
 	}
 
-	// 2. Fork B Step 1 on Account A via a new agy subprocess instance (credA has higher priority):
+	// 2. Fork B Step 1 on Account A via a new agy subprocess instance preferring a@example.com:
 	//    must pass byte-for-byte unmodified (no external scrambling, no systemInstruction mutation).
 	forkB1 := makeBody(convB, trajB, convA, execA1, sigA1)
-	if resp, body := rt.agy(t, relayRequest{path: "/agy/fork-inst/v1internal:streamGenerateContent?alt=sse", body: forkB1}); resp.StatusCode != http.StatusOK {
+	if resp, body := rt.agy(t, relayRequest{path: "/agy/fork-inst/account/a@example.com/v1internal:streamGenerateContent?alt=sse", body: forkB1}); resp.StatusCode != http.StatusOK {
 		t.Fatalf("fork B Step 1 status = %d %s", resp.StatusCode, body)
 	}
 	calls = upstream.snapshot()
@@ -872,7 +872,7 @@ func TestAntigravityRelaySameAccountForkPassthroughAndCrossAccountIsolates(t *te
 	// 3. Nested Fork C of Fork B on Account A (another new subprocess instance):
 	//    must also pass byte-for-byte unmodified.
 	forkC1 := makeBody(convC, trajC, convB, execB1, sigB1)
-	if resp, body := rt.agy(t, relayRequest{path: "/agy/nested-inst/v1internal:streamGenerateContent?alt=sse", body: forkC1}); resp.StatusCode != http.StatusOK {
+	if resp, body := rt.agy(t, relayRequest{path: "/agy/nested-inst/account/a@example.com/v1internal:streamGenerateContent?alt=sse", body: forkC1}); resp.StatusCode != http.StatusOK {
 		t.Fatalf("nested fork C Step 1 status = %d %s", resp.StatusCode, body)
 	}
 	calls = upstream.snapshot()
@@ -887,7 +887,7 @@ func TestAntigravityRelaySameAccountForkPassthroughAndCrossAccountIsolates(t *te
 	exhaustA = true
 	mu.Unlock()
 	forkD1 := makeBody(convD, trajD, convA, execA1, sigA1)
-	if resp, body := rt.agy(t, relayRequest{path: "/agy/xacct-fork/v1internal:streamGenerateContent?alt=sse", body: forkD1}); resp.StatusCode != http.StatusOK {
+	if resp, body := rt.agy(t, relayRequest{path: "/agy/xacct-fork/account/a@example.com/v1internal:streamGenerateContent?alt=sse", body: forkD1}); resp.StatusCode != http.StatusOK {
 		t.Fatalf("cross-account fork D status = %d %s", resp.StatusCode, body)
 	}
 	calls = upstream.snapshot()

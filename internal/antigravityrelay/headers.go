@@ -34,6 +34,10 @@ var relayRequestOnlyDropped = map[string]bool{
 	"X-Goog-Api-Key": true,
 	"X-Api-Key":      true,
 	"Cookie":         true,
+	// Client-to-proxy account preference headers; never forward to Google.
+	"X-Cliproxy-Pin-Account":       true,
+	"X-Cliproxy-Preferred-Account": true,
+	"X-Cliproxy-Parent-Session-Id": true,
 }
 
 // credentialQueryParams are query parameters that may carry a client key
@@ -97,7 +101,7 @@ func CopyResponseHeaders(dst, src http.Header) {
 	tokens := connectionTokens(src)
 	for name, values := range src {
 		canonical := http.CanonicalHeaderKey(name)
-		if hopByHopHeaders[canonical] || tokens[canonical] {
+		if hopByHopHeaders[canonical] || tokens[canonical] || canonical == "X-Cliproxy-Auth-Id" {
 			continue
 		}
 		dst[canonical] = append([]string(nil), values...)

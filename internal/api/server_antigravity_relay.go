@@ -22,6 +22,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -32,8 +34,8 @@ import (
 // The Antigravity relay lets the official Antigravity CLI (agy) run in
 // Google-account mode against this proxy:
 //
-//	CLOUD_CODE_URL=http://<proxy>/agy/<instance>[/model/<model>]
-//	USER_INFO_OVERRIDE_URL=http://<proxy>/agy/<instance>[/model/<model>]/oauth2/v2/userinfo
+//	CLOUD_CODE_URL=http://<proxy>/agy/<instance>[/account/<account>][/model/<model>]
+//	USER_INFO_OVERRIDE_URL=http://<proxy>/agy/<instance>[/account/<account>][/model/<model>]/oauth2/v2/userinfo
 //
 // agy authenticates with a relay token (relay.client-tokens) or, when none is
 // configured, one of the proxy's client API keys. Each call becomes a
@@ -49,6 +51,7 @@ import (
 
 const (
 	antigravityRelayMaxInstanceLength = 128
+	antigravityRelayMaxAccountLength  = 256
 	antigravityRelayMaxMethodLength   = 64
 )
 
@@ -57,14 +60,19 @@ func (s *Server) registerAntigravityRelayRoutes() {
 	s.engine.POST("/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
 	s.engine.GET("/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
 	s.engine.GET("/oauth2/v2/userinfo", s.handleAntigravityRelay(antigravityrelay.APIUserinfo))
-	s.engine.POST("/agy/:instance/v1internal:method", s.handleAntigravityRelay(antigravityrelay.APICloudCode))
-	s.engine.POST("/agy/:instance/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
-	s.engine.GET("/agy/:instance/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
-	s.engine.GET("/agy/:instance/oauth2/v2/userinfo", s.handleAntigravityRelay(antigravityrelay.APIUserinfo))
-	s.engine.POST("/agy/:instance/model/:model/v1internal:method", s.handleAntigravityRelay(antigravityrelay.APICloudCode))
-	s.engine.POST("/agy/:instance/model/:model/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
-	s.engine.GET("/agy/:instance/model/:model/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
-	s.engine.GET("/agy/:instance/model/:model/oauth2/v2/userinfo", s.handleAntigravityRelay(antigravityrelay.APIUserinfo))
+	for _, prefix := range []string{
+		"/agy/:instance",
+		"/agy/:instance/model/:model",
+		"/agy/:instance/account/:account",
+		"/agy/:instance/account/:account/model/:model",
+		"/agy/:instance/model/:model/account/:account",
+	} {
+		s.engine.POST(prefix+"/v1internal:method", s.handleAntigravityRelay(antigravityrelay.APICloudCode))
+		s.engine.POST(prefix+"/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
+		s.engine.GET(prefix+"/v1alpha:method", s.handleAntigravityRelay(antigravityrelay.APIAICode))
+		s.engine.GET(prefix+"/oauth2/v2/userinfo", s.handleAntigravityRelay(antigravityrelay.APIUserinfo))
+		s.engine.GET(prefix+"/status", s.handleAntigravityRelayStatus)
+	}
 }
 
 // isAntigravityRelayPath reports whether path is one of the relay routes.
@@ -103,6 +111,200 @@ func validAntigravityRelayInstance(instance string) bool {
 	return true
 }
 
+func validAntigravityRelayAccount(account string) bool {
+	if len(account) == 0 || len(account) > antigravityRelayMaxAccountLength || strings.Contains(account, "..") {
+		return false
+	}
+	for _, r := range account {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
+			r == '-', r == '_', r == '.', r == '@', r == '+', r == ':':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) resolveAntigravityRelayAccountHints(
+	c *gin.Context,
+	manager *coreauth.Manager,
+	relayCfg config.AntigravityRelayConfig,
+	urlAccount string,
+	peerAuthenticated bool,
+) (pinnedID, preferredID string, ok bool) {
+	if peerPinned, exists := c.Get(peerPinnedAuthContextKey); exists {
+		if id, okStr := peerPinned.(string); okStr && strings.TrimSpace(id) != "" {
+			pinnedID = strings.TrimSpace(id)
+		}
+	}
+	if want := strings.TrimSpace(relayCfg.Credential); want != "" && !peerAuthenticated {
+		configured := antigravityRelayPinnedCredential(c.Request.Context(), manager, want)
+		if configured == "" {
+			log.Warnf("antigravity relay: configured credential %q is not an Antigravity credential", want)
+			writeAntigravityRelayError(c, http.StatusForbidden, "PERMISSION_DENIED", "The proxy's configured Antigravity credential is not available.")
+			return "", "", false
+		}
+		if pinnedID != "" && pinnedID != configured {
+			writeAntigravityRelayError(c, http.StatusForbidden, "PERMISSION_DENIED", "The requested Antigravity account conflicts with the proxy's configured credential.")
+			return "", "", false
+		}
+		pinnedID = configured
+	}
+	// Soft account affinity: prefer URL /account/<account>, then
+	// X-CLIProxy-Preferred-Account, then X-CLIProxy-Pin-Account. Unknown or
+	// disabled accounts are ignored so routing falls back normally.
+	if pinnedID == "" {
+		want := strings.TrimSpace(urlAccount)
+		if want == "" {
+			want = handlers.AccountPreferenceHeaderFromHeaders(c.Request.Header)
+		}
+		if want != "" {
+			if resolved, found := manager.ResolvePreferredAuthID(c.Request.Context(), want, "antigravity"); found && resolved != "" {
+				preferredID = resolved
+			}
+		}
+	}
+	return pinnedID, preferredID, true
+}
+
+type antigravityRelayStatusResponse struct {
+	Instance   string `json:"instance"`
+	Bound      bool   `json:"bound"`
+	AuthID     string `json:"auth_id,omitempty"`
+	AuthIndex  string `json:"auth_index,omitempty"`
+	AuthName   string `json:"auth_name,omitempty"`
+	Email      string `json:"email,omitempty"`
+	LastUsedAt string `json:"last_used_at,omitempty"`
+	ExpiresAt  string `json:"expires_at,omitempty"`
+}
+
+func antigravityRelayAuthEmail(auth *coreauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if auth.Metadata != nil {
+		if email, ok := auth.Metadata["email"].(string); ok && strings.TrimSpace(email) != "" {
+			return strings.TrimSpace(email)
+		}
+	}
+	if auth.Attributes != nil {
+		if email := strings.TrimSpace(auth.Attributes["email"]); email != "" {
+			return email
+		}
+		if email := strings.TrimSpace(auth.Attributes["account_email"]); email != "" {
+			return email
+		}
+	}
+	return ""
+}
+
+// handleAntigravityRelayStatus reports which Antigravity credential an instance
+// (or optional cascade_id query) is currently bound to, using relay-token
+// authentication without issuing any upstream Google call.
+func (s *Server) handleAntigravityRelayStatus(c *gin.Context) {
+	cfg := s.getConfig()
+	if cfg == nil {
+		closeUnconsumedRequestOnAbort(c)
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	relayCfg := cfg.Antigravity.Relay
+	instance := c.Param("instance")
+	hintModel := strings.TrimSpace(c.Param("model"))
+	urlAccount := strings.TrimSpace(c.Param("account"))
+	if !validAntigravityRelayInstance(instance) ||
+		(hintModel != "" && !validAntigravityRelayInstance(hintModel)) ||
+		(urlAccount != "" && !validAntigravityRelayAccount(urlAccount)) {
+		closeUnconsumedRequestOnAbort(c)
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	principal := ""
+	peerAuthenticated := false
+	if inboundPeer, handled := s.tryAuthenticateInboundPeer(c, false); handled {
+		if c.IsAborted() {
+			return
+		}
+		principal = "peer:" + inboundPeer.ID
+		peerAuthenticated = true
+	} else {
+		if !relayCfg.Enabled {
+			closeUnconsumedRequestOnAbort(c)
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+		var ok bool
+		principal, ok = s.authenticateAntigravityRelay(c, relayCfg)
+		if !ok {
+			return
+		}
+	}
+	manager := s.relayAuthManager()
+	if manager == nil {
+		writeAntigravityRelayError(c, http.StatusServiceUnavailable, "UNAVAILABLE", "The proxy has no credential manager.")
+		return
+	}
+
+	pinnedID, _, okHints := s.resolveAntigravityRelayAccountHints(c, manager, relayCfg, urlAccount, peerAuthenticated)
+	if !okHints {
+		return
+	}
+	var (
+		authID     string
+		lastUsedAt time.Time
+		expiresAt  time.Time
+	)
+	sessionCacheID := "header:" + antigravityRelaySessionKey(principal, instance)
+	if binding, found := manager.LookupSessionAffinityBinding(sessionCacheID); found && strings.TrimSpace(binding.AuthID) != "" {
+		authID = strings.TrimSpace(binding.AuthID)
+		lastUsedAt = binding.LastUsedAt
+		expiresAt = binding.ExpiresAt
+	}
+	if authID == "" {
+		authID = strings.TrimSpace(antigravityrelay.LookupSessionBinding(sessionCacheID))
+	}
+	if authID == "" {
+		cascadeID := strings.TrimSpace(c.Query("cascade_id"))
+		if cascadeID == "" {
+			cascadeID = strings.TrimSpace(c.Query("conversation_id"))
+		}
+		if cascadeID != "" {
+			authID = strings.TrimSpace(antigravityrelay.LookupConversationBindingByID(cascadeID))
+		}
+	}
+	if authID == "" {
+		authID = pinnedID
+	}
+
+	resp := antigravityRelayStatusResponse{
+		Instance: instance,
+	}
+	if authID != "" {
+		if auth, found := manager.GetByID(authID); found && auth != nil {
+			if scope := coreauth.PeerScopeFromContext(c.Request.Context()); scope == nil || scope.AllowsAuth(auth) {
+				resp.Bound = true
+				resp.AuthID = auth.ID
+				resp.AuthIndex = auth.EnsureIndex()
+				if name := strings.TrimSpace(auth.FileName); name != "" {
+					resp.AuthName = name
+				} else {
+					resp.AuthName = auth.ID
+				}
+				resp.Email = antigravityRelayAuthEmail(auth)
+				if !lastUsedAt.IsZero() {
+					resp.LastUsedAt = lastUsedAt.UTC().Format(time.RFC3339)
+				}
+				if !expiresAt.IsZero() {
+					resp.ExpiresAt = expiresAt.UTC().Format(time.RFC3339)
+				}
+				logging.SetGinSelectedAuthID(c, auth.ID)
+			}
+		}
+	}
+	writeAntigravityRelayJSON(c, http.StatusOK, resp)
+}
+
 func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		cfg := s.getConfig()
@@ -114,6 +316,7 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 		relayCfg := cfg.Antigravity.Relay
 		instance := c.Param("instance")
 		hintModel := strings.TrimSpace(c.Param("model"))
+		urlAccount := strings.TrimSpace(c.Param("account"))
 		call := ""
 		if api != antigravityrelay.APIUserinfo {
 			var ok bool
@@ -124,7 +327,9 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 				return
 			}
 		}
-		if !validAntigravityRelayInstance(instance) || (hintModel != "" && !validAntigravityRelayInstance(hintModel)) {
+		if !validAntigravityRelayInstance(instance) ||
+			(hintModel != "" && !validAntigravityRelayInstance(hintModel)) ||
+			(urlAccount != "" && !validAntigravityRelayAccount(urlAccount)) {
 			closeUnconsumedRequestOnAbort(c)
 			c.AbortWithStatus(http.StatusNotFound)
 			return
@@ -184,24 +389,33 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 			return
 		}
 		metadata := map[string]any{cliproxyexecutor.RequestPathMetadataKey: c.Request.URL.Path}
-		if peerPinned, ok := c.Get(peerPinnedAuthContextKey); ok {
-			if pinnedID, okStr := peerPinned.(string); okStr && pinnedID != "" {
-				metadata[cliproxyexecutor.PinnedAuthMetadataKey] = pinnedID
-			}
-		}
+		var selectedCallbacks []func(string)
 		if peerCB, ok := c.Get(peerSelectedCBContextKey); ok {
 			if cb, okFn := peerCB.(func(string)); okFn && cb != nil {
-				metadata[cliproxyexecutor.SelectedAuthCallbackMetadataKey] = cb
+				selectedCallbacks = append(selectedCallbacks, cb)
 			}
 		}
-		if want := strings.TrimSpace(relayCfg.Credential); want != "" && !peerAuthenticated {
-			pinned := antigravityRelayPinnedCredential(manager, want)
-			if pinned == "" {
-				log.Warnf("antigravity relay: configured credential %q is not an Antigravity credential", want)
-				writeAntigravityRelayError(c, http.StatusForbidden, "PERMISSION_DENIED", "The proxy's configured Antigravity credential is not available.")
-				return
+		if authIDCB := logging.GinSelectedAuthIDCallback(c); authIDCB != nil {
+			selectedCallbacks = append(selectedCallbacks, authIDCB)
+		}
+		if len(selectedCallbacks) == 1 {
+			metadata[cliproxyexecutor.SelectedAuthCallbackMetadataKey] = selectedCallbacks[0]
+		} else if len(selectedCallbacks) > 1 {
+			metadata[cliproxyexecutor.SelectedAuthCallbackMetadataKey] = func(authID string) {
+				for _, cb := range selectedCallbacks {
+					cb(authID)
+				}
 			}
-			metadata[cliproxyexecutor.PinnedAuthMetadataKey] = pinned
+		}
+
+		pinnedAuthID, preferredAuthID, okHints := s.resolveAntigravityRelayAccountHints(c, manager, relayCfg, urlAccount, peerAuthenticated)
+		if !okHints {
+			return
+		}
+		if pinnedAuthID != "" {
+			metadata[cliproxyexecutor.PinnedAuthMetadataKey] = pinnedAuthID
+		} else if preferredAuthID != "" {
+			metadata[cliproxyexecutor.PreferredAuthMetadataKey] = preferredAuthID
 		}
 
 		model := antigravityrelay.ExtractRequestModel(api, body)
@@ -209,27 +423,30 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 			metadata[cliproxyexecutor.AntigravityStartupModelHintMetadataKey] = hintModel
 		}
 		if private {
-			if configured, ok := metadata[cliproxyexecutor.PinnedAuthMetadataKey]; ok && configured != pin.id {
-				c.AbortWithStatus(http.StatusForbidden)
-				return
-			}
 			if antigravityrelay.GenerateMethod(call) && (pin.model == "" || model != pin.model) {
 				c.AbortWithStatus(http.StatusForbidden)
 				return
 			}
+			pinnedAuthID = pin.id
+			delete(metadata, cliproxyexecutor.PreferredAuthMetadataKey)
 			metadata[cliproxyexecutor.PinnedAuthMetadataKey] = pin.id
 			metadata[cliproxyexecutor.InternalRequestMetadataKey] = true
+		}
+		if pinnedAuthID != "" {
+			logging.SetGinSelectedAuthID(c, pinnedAuthID)
 		}
 		stream := call == "streamGenerateContent" || strings.Contains(c.Request.URL.RawQuery, "alt=sse")
 
 		var answerMu sync.Mutex
 		answerStatus := http.StatusOK
+		reqHeader := c.Request.Header.Clone()
+		handlers.StripAccountPreferenceHeaders(reqHeader)
 		pt := &cliproxyexecutor.PassthroughRequest{
 			Method:   c.Request.Method,
 			API:      api,
 			Call:     call,
 			RawQuery: antigravityrelay.ForwardQuery(c.Request.URL.RawQuery),
-			Header:   c.Request.Header.Clone(),
+			Header:   reqHeader,
 			Body:     body,
 			Response: func(status int, _ http.Header) {
 				answerMu.Lock()
@@ -323,21 +540,14 @@ func (s *Server) relayAuthManager() *coreauth.Manager {
 	return s.handlers.AuthManager
 }
 
-// antigravityRelayPinnedCredential resolves relay.credential (auth ID, file
-// name, auth index or email) to the ID of an Antigravity credential.
-func antigravityRelayPinnedCredential(manager *coreauth.Manager, want string) string {
-	for _, auth := range manager.List() {
-		if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
-			continue
-		}
-		if auth.ID == want || auth.FileName == want || auth.EnsureIndex() == want {
-			return auth.ID
-		}
-		if email, _ := auth.Metadata["email"].(string); email != "" && strings.EqualFold(strings.TrimSpace(email), want) {
-			return auth.ID
-		}
+// antigravityRelayPinnedCredential resolves a credential selector (auth ID,
+// file name, auth index or email) to the ID of an Antigravity credential.
+func antigravityRelayPinnedCredential(ctx context.Context, manager *coreauth.Manager, want string) string {
+	id, ok := manager.ResolvePinnedAuthID(ctx, want, "antigravity")
+	if !ok {
+		return ""
 	}
-	return ""
+	return id
 }
 
 // authenticateAntigravityRelay checks the client's Bearer token: a relay token
@@ -476,7 +686,7 @@ func appendAntigravityRelayRecoveryMarker(header http.Header, body []byte, marke
 }
 
 // antigravityRelayEarliestRecovery returns the pool's earliest recovery time for
-// model when every Antigravity credential is currently unavailable.
+// model when every credential is cooling down.
 func antigravityRelayEarliestRecovery(manager *coreauth.Manager, err error, model string, now time.Time) (time.Time, bool) {
 	if manager == nil {
 		return time.Time{}, false

@@ -49,6 +49,10 @@ const GenerateMetadataKey = "generate"
 const (
 	// PinnedAuthMetadataKey locks execution to a specific auth ID.
 	PinnedAuthMetadataKey = "pinned_auth_id"
+	// PreferredAuthMetadataKey hints a preferred auth ID for soft account affinity.
+	// When that credential is eligible, healthy, and has quota, routing prefers it for
+	// prompt-cache reuse; otherwise routing falls back normally to another healthy credential.
+	PreferredAuthMetadataKey = "preferred_auth_id"
 	// ExcludedAuthIDsMetadataKey excludes specific auth IDs from selection for the current attempt.
 	ExcludedAuthIDsMetadataKey = "excluded_auth_ids"
 	// SelectionIDMetadataKey stores the per-selection ID generated for a plugin scheduler pick.
