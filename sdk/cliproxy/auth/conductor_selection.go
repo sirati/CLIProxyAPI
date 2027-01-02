@@ -3459,7 +3459,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 						if _, okProv := providerSet[provKey]; !okProv {
 							continue
 						}
-						if _, okExec := m.executorForAuthLocked(cand); !okExec {
+						if _, okExec := m.executorForAuthLocked(cand, provKey); !okExec {
 							continue
 						}
 						if !eligibility.allows(cand, model) {
