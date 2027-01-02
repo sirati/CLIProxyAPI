@@ -5,12 +5,16 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 )
 
 func TestRelayErrorFrame(t *testing.T) {
@@ -252,4 +256,180 @@ func TestCompactRelayErrorSummary(t *testing.T) {
 			t.Fatalf("unexpected truncation: len=%d summary=%q", len(summary), summary)
 		}
 	})
+}
+
+func TestPrepareAntigravityRelayRequestForkIsolation(t *testing.T) {
+	ctx := context.Background()
+	cache.ClearAntigravityCredentialSignatures()
+	antigravityrelay.ResetIsolationForTest()
+	t.Cleanup(func() {
+		cache.ClearAntigravityCredentialSignatures()
+		antigravityrelay.ResetIsolationForTest()
+	})
+
+	dbPath := filepath.Join(t.TempDir(), "fork-iso.db")
+	if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+		t.Fatalf("ShutdownLocal() error = %v", errShutdown)
+	}
+	if errCfg := kvstore.ConfigureLocal(true, dbPath); errCfg != nil {
+		t.Fatalf("ConfigureLocal() error = %v", errCfg)
+	}
+	t.Cleanup(func() {
+		_ = kvstore.ShutdownLocal()
+	})
+
+	const (
+		scopeA = "antigravity:account-a"
+		scopeB = "antigravity:account-b"
+		model  = "gemini-4-neon-xhigh"
+
+		convA  = "10000000-0000-4000-8000-000000000001"
+		trajA  = "10000000-0000-4000-8000-000000000011"
+		sigA1  = "sig-fork-A-turn1-opaque-payload-000000000000000000000000000000001"
+		execA1 = "10000000-0000-4000-8000-000000000111"
+
+		convB  = "20000000-0000-4000-8000-000000000002"
+		trajB  = "20000000-0000-4000-8000-000000000022"
+		sigB1  = "sig-fork-B-turn1-opaque-payload-000000000000000000000000000000002"
+		execB1 = "20000000-0000-4000-8000-000000000222"
+
+		convC = "30000000-0000-4000-8000-000000000003"
+		trajC = "30000000-0000-4000-8000-000000000033"
+
+		convExt    = "40000000-0000-4000-8000-000000000004"
+		convExtSrc = "40000000-0000-4000-8000-000000000040"
+		trajExt    = "40000000-0000-4000-8000-000000000044"
+	)
+
+	makeSys := func(cid string) string {
+		return `<identity>Agent</identity>\n<user_information>\nConversation ID: ` + cid + `\nArtifact Directory Path: /app/brain/` + cid + `\n</user_information>`
+	}
+	makePayload := func(cid, traj, forkSource, lastExec, modelSig string) []byte {
+		sid := HashAntigravitySessionID([]byte(cid))
+		labels := `"cascade_id":"` + cid + `","root_cascade_id":"` + cid + `","trajectory_id":"` + traj + `","request_id":"` + traj + `-1"`
+		if forkSource != "" {
+			labels += `,"fork_source_cascade_id":"` + forkSource + `","fork_boundary_step_index":"3"`
+		}
+		if lastExec != "" {
+			labels += `,"last_execution_id":"` + lastExec + `"`
+		}
+		contents := `[{"role":"user","parts":[{"text":"hello"}]}]`
+		if modelSig != "" {
+			contents = `[{"role":"user","parts":[{"text":"hello"}]},{"role":"model","parts":[{"text":"hi","thoughtSignature":"` + modelSig + `"}]},{"role":"user","parts":[{"text":"next"}]}]`
+		}
+		return []byte(`{"requestId":"agent/` + cid + `/1000/` + traj + `/1","model":"` + model + `","request":{"systemInstruction":{"parts":[{"text":"` + makeSys(cid) + `"}]},"contents":` + contents + `,"sessionId":"` + sid + `","labels":{` + labels + `}}}`)
+	}
+
+	// 1. Parent A Turn 1 on Account A: untouched and claims ownership of convA.
+	parentIn := makePayload(convA, trajA, "", "", "")
+	parentOut, mutated, err := PrepareAntigravityRelayRequest(ctx, parentIn, AntigravityRelayPrepareParams{
+		API:      antigravityrelay.APICloudCode,
+		Call:     "streamGenerateContent",
+		AuthID:   "ag-a",
+		Scope:    scopeA,
+		Model:    model,
+		Generate: true,
+	})
+	if err != nil {
+		t.Fatalf("parent Turn 1 error = %v", err)
+	}
+	if mutated || string(parentOut) != string(parentIn) {
+		t.Fatalf("parent Turn 1 should stay untouched, mutated=%v", mutated)
+	}
+	cache.RecordAntigravityCredentialSignatureContext(ctx, scopeA, sigA1)
+
+	// 2. Same-account Fork B Step 1 on Account A:
+	//    must pass byte-for-byte unchanged (IDs not misclassified as external,
+	//    systemInstruction untouched, sigA1 preserved).
+	forkBStep1 := makePayload(convB, trajB, convA, execA1, sigA1)
+	outB1, mutatedB1, err := PrepareAntigravityRelayRequest(ctx, forkBStep1, AntigravityRelayPrepareParams{
+		API:      antigravityrelay.APICloudCode,
+		Call:     "streamGenerateContent",
+		AuthID:   "ag-a",
+		Scope:    scopeA,
+		Model:    model,
+		Generate: true,
+	})
+	if err != nil {
+		t.Fatalf("fork B Step 1 error = %v", err)
+	}
+	if mutatedB1 || string(outB1) != string(forkBStep1) {
+		t.Fatalf("same-account fork B Step 1 must pass byte-for-byte unchanged, mutated=%v out=%s", mutatedB1, string(outB1))
+	}
+	cache.RecordAntigravityCredentialSignatureContext(ctx, scopeA, sigB1)
+
+	// 3. Nested Fork C of Fork B on Account A (after proxy restart):
+	//    must also pass byte-for-byte unchanged.
+	antigravityrelay.ResetIsolationForTest()
+	forkCStep1 := makePayload(convC, trajC, convB, execB1, sigB1)
+	outC1, mutatedC1, err := PrepareAntigravityRelayRequest(ctx, forkCStep1, AntigravityRelayPrepareParams{
+		API:      antigravityrelay.APICloudCode,
+		Call:     "streamGenerateContent",
+		AuthID:   "ag-a",
+		Scope:    scopeA,
+		Model:    model,
+		Generate: true,
+	})
+	if err != nil {
+		t.Fatalf("nested fork C Step 1 error = %v", err)
+	}
+	if mutatedC1 || string(outC1) != string(forkCStep1) {
+		t.Fatalf("same-account nested fork C must pass byte-for-byte unchanged, mutated=%v out=%s", mutatedC1, string(outC1))
+	}
+
+	// 4. Cross-account failover of Fork B onto Account B:
+	//    must remap fork_source_cascade_id and cascade_id, scrub sigA1,
+	//    and leave systemInstruction untouched.
+	outBX, mutatedBX, err := PrepareAntigravityRelayRequest(ctx, forkBStep1, AntigravityRelayPrepareParams{
+		API:          antigravityrelay.APICloudCode,
+		Call:         "streamGenerateContent",
+		AuthID:       "ag-b",
+		Scope:        scopeB,
+		Model:        model,
+		CrossAccount: true,
+		Generate:     true,
+	})
+	if err != nil {
+		t.Fatalf("cross-account fork B error = %v", err)
+	}
+	if !mutatedBX {
+		t.Fatal("cross-account fork B expected mutated=true")
+	}
+	if got := ojson.GetBytesNoCopy(outBX, "request.labels.cascade_id").String(); got == convB {
+		t.Fatalf("cross-account fork B leaked cascade_id %q", got)
+	}
+	if got := ojson.GetBytesNoCopy(outBX, "request.labels.fork_source_cascade_id").String(); got == convA {
+		t.Fatalf("cross-account fork B leaked Account A's fork_source_cascade_id %q", got)
+	}
+	if strings.Contains(string(outBX), sigA1) {
+		t.Fatalf("cross-account fork B leaked Account A's thoughtSignature")
+	}
+	if got := ojson.GetBytesNoCopy(outBX, "request.systemInstruction.parts.0.text").String(); strings.Contains(got, convA) {
+		t.Fatalf("cross-account fork B leaked Account A's convA into systemInstruction: %s", got)
+	}
+
+	// 5. External pre-proxy fork (fork_source_cascade_id never seen by proxy):
+	//    must still be marked external and remap fork_source_cascade_id & cascade_id.
+	extFork := makePayload(convExt, trajExt, convExtSrc, "", "")
+	extFork = []byte(strings.Replace(string(extFork), `[{"role":"user","parts":[{"text":"hello"}]}]`, `[{"role":"user","parts":[{"text":"hello"}]},{"role":"model","parts":[{"text":"prev"}]},{"role":"user","parts":[{"text":"next"}]}]`, 1))
+	outExt, mutatedExt, err := PrepareAntigravityRelayRequest(ctx, extFork, AntigravityRelayPrepareParams{
+		API:      antigravityrelay.APICloudCode,
+		Call:     "streamGenerateContent",
+		AuthID:   "ag-a",
+		Scope:    scopeA,
+		Model:    model,
+		Generate: true,
+	})
+	if err != nil {
+		t.Fatalf("external fork error = %v", err)
+	}
+	if !mutatedExt {
+		t.Fatal("external fork expected mutated=true")
+	}
+	if got := ojson.GetBytesNoCopy(outExt, "request.labels.cascade_id").String(); got == convExt {
+		t.Fatalf("external fork cascade_id was not remapped: %q", got)
+	}
+	if got := ojson.GetBytesNoCopy(outExt, "request.labels.fork_source_cascade_id").String(); got == convExtSrc {
+		t.Fatalf("external fork fork_source_cascade_id was not remapped: %q", got)
+	}
 }

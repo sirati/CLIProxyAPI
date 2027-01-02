@@ -321,14 +321,16 @@ var antigravityRelayCreditFields = []string{
 //   - replaces or removes foreign personal Cloud Code project IDs and
 //     X-Goog-User-Project headers;
 //   - tracks ownership of conversation IDs (cascade_id, root_cascade_id,
-//     parent_cascade_id, trajectory_id, last_execution_id, request_id,
-//     requestId, sessionId, and X-Aicode-* headers) and deterministically
-//     remaps foreign IDs to credential-scoped UUIDv4 / FNV-1a values;
+//     parent_cascade_id, fork_source_cascade_id, trajectory_id,
+//     last_execution_id, request_id, requestId, sessionId, and X-Aicode-*
+//     headers) and deterministically remaps foreign IDs to credential-scoped
+//     UUIDv4 / FNV-1a values;
 //   - scrubs foreign or unverified thoughtSignatures (Claude- and Gemini-aware)
 //     and refuses to forward if any unowned signature remains.
 //
-// When no field needs changing (ordinary same-account turns), the original body
-// bytes are returned unchanged without re-serialization.
+// When no field needs changing (ordinary same-account turns and verified
+// same-account forks), the original body bytes are returned unchanged without
+// re-serialization.
 func PrepareAntigravityRelayRequest(ctx context.Context, body []byte, params AntigravityRelayPrepareParams) ([]byte, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -593,6 +595,7 @@ func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params 
 	rawCascade := docTrimmedString(doc, labelsPath+".cascade_id")
 	rawRoot := docTrimmedString(doc, labelsPath+".root_cascade_id")
 	rawParent := docTrimmedString(doc, labelsPath+".parent_cascade_id")
+	rawForkSource := docTrimmedString(doc, labelsPath+".fork_source_cascade_id")
 	rawTrajectory := docTrimmedString(doc, labelsPath+".trajectory_id")
 	rawLastExec := docTrimmedString(doc, labelsPath+".last_execution_id")
 	rawLabelReqID := docTrimmedString(doc, labelsPath+".request_id")
@@ -629,28 +632,52 @@ func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params 
 		trajectoryKey = hdrTrajectory
 	}
 
-	if cascadeKey == "" && rawRoot == "" && rawParent == "" && trajectoryKey == "" && rawLastExec == "" && rawSessionID == "" && reqIDCheckpointUID == "" {
+	if cascadeKey == "" && rawRoot == "" && rawParent == "" && rawForkSource == "" && trajectoryKey == "" && rawLastExec == "" && rawSessionID == "" && reqIDCheckpointUID == "" {
 		isolateRelayAICodeHeaders(params.Header, scopeHash, params.CrossAccount, "", "")
 		return false
 	}
+
+	signaturesOwnedChecked := false
+	signaturesOwned := false
+	checkSignaturesOwned := func() bool {
+		if !signaturesOwnedChecked {
+			signaturesOwned = AntigravityRequestSignaturesOwnedForModel(ctx, doc, scope, params.Model)
+			signaturesOwnedChecked = true
+		}
+		return signaturesOwned
+	}
+
+	// A session/fork created from a conversation already owned by this
+	// credential arrives on Step 1 with brand-new cascade/trajectory/session
+	// IDs alongside the parent's model history and thought signatures. Recognize
+	// it as a verified same-account fork instead of classifying its IDs as
+	// external, while still failing closed if any signature or label belongs to
+	// a different credential.
+	sameAccountFork := params.Generate &&
+		!params.CrossAccount &&
+		rawForkSource != "" &&
+		rawForkSource != cascadeKey &&
+		antigravityrelay.OwnerForID("cascade", rawForkSource) == scopeHash &&
+		checkSignaturesOwned()
 
 	// If a generate request arrives with pre-existing model history (for example
 	// a thread resumed after running directly against Google before cutover to
 	// the proxy) and none of its primary IDs have recorded provenance yet, mark
 	// them as external so no pooled account reuses another account's raw IDs.
-	if params.Generate {
+	if params.Generate && !sameAccountFork {
 		primaryOwned := antigravityrelay.OwnerForID("cascade", cascadeKey) != "" ||
 			antigravityrelay.OwnerForID("trajectory", trajectoryKey) != "" ||
 			antigravityrelay.OwnerForID("session_id", rawSessionID) != ""
 		if !primaryOwned {
 			hasPriorHistory := relayContentsHasModelTurn(doc.Get(contentsPath)) ||
 				rawLastExec != "" ||
-				!AntigravityRequestSignaturesOwned(ctx, doc, scope)
+				!checkSignaturesOwned()
 			if hasPriorHistory {
 				for _, pair := range [][2]string{
 					{"cascade", cascadeKey},
 					{"cascade", rawRoot},
 					{"cascade", rawParent},
+					{"cascade", rawForkSource},
 					{"trajectory", trajectoryKey},
 					{"exec", rawLastExec},
 					{"session_id", rawSessionID},
@@ -683,6 +710,7 @@ func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params 
 	checkOwner("cascade", cascadeKey, true)
 	checkOwner("cascade", rawRoot, false)
 	checkOwner("cascade", rawParent, false)
+	checkOwner("cascade", rawForkSource, false)
 	checkOwner("trajectory", trajectoryKey, true)
 	checkOwner("exec", rawLastExec, false)
 	checkOwner("session_id", rawSessionID, true)
@@ -728,6 +756,19 @@ func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params 
 			effParent = resolveUUID("cascade", rawParent, effCascade)
 		}
 	}
+	effForkSource := ""
+	if rawForkSource != "" {
+		switch rawForkSource {
+		case cascadeKey:
+			effForkSource = effCascade
+		case rawRoot:
+			effForkSource = effRoot
+		case rawParent:
+			effForkSource = effParent
+		default:
+			effForkSource = resolveUUID("cascade", rawForkSource, effCascade)
+		}
+	}
 	effTrajectory := resolveUUID("trajectory", trajectoryKey)
 	effLastExec := resolveUUID("exec", rawLastExec)
 	effCheckpointUID := resolveUUID("checkpoint", reqIDCheckpointUID)
@@ -744,6 +785,7 @@ func isolateRelayConversationIDsDoc(ctx context.Context, doc *ojson.Doc, params 
 	setIfChanged(labelsPath+".cascade_id", rawCascade, effCascade)
 	setIfChanged(labelsPath+".root_cascade_id", rawRoot, effRoot)
 	setIfChanged(labelsPath+".parent_cascade_id", rawParent, effParent)
+	setIfChanged(labelsPath+".fork_source_cascade_id", rawForkSource, effForkSource)
 	setIfChanged(labelsPath+".trajectory_id", rawTrajectory, effTrajectory)
 	setIfChanged(labelsPath+".last_execution_id", rawLastExec, effLastExec)
 	if rawLabelReqID != "" && trajectoryKey != "" && effTrajectory != "" && effTrajectory != trajectoryKey {
