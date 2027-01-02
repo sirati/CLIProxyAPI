@@ -15,6 +15,7 @@ import (
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -230,6 +231,68 @@ func TestRequestAntigravityTokenSucceedsAndTrimsProjectIDWithoutProxy(t *testing
 	gotProject, _ := registered[0].Metadata["project_id"].(string)
 	if gotProject != "ag-proj-123" {
 		t.Fatalf("registered Metadata[project_id] = %q, want %q", gotProject, "ag-proj-123")
+	}
+}
+
+func TestRequestAntigravityTokenV8SkipsProjectDiscoveryWhenRelayEnabled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	antigravityrelay.Configure(antigravityrelay.Settings{Enabled: true})
+	t.Cleanup(func() { antigravityrelay.Configure(antigravityrelay.Settings{}) })
+
+	origFactory := newAntigravityOAuthService
+	newAntigravityOAuthService = func(*config.Config) antigravityOAuthService {
+		return &stubAntigravityProjectOAuthService{
+			email:      "relay-v8@example.com",
+			projectErr: antigravity.ErrProjectDiscoveryOff,
+		}
+	}
+	t.Cleanup(func() { newAntigravityOAuthService = origFactory })
+
+	authDir := t.TempDir()
+	manager := coreauth.NewManager(nil, nil, nil)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
+
+	router := gin.New()
+	router.POST("/v8/management/oauth/auth-url", h.StartOAuthV8)
+	router.GET("/status", h.GetAuthStatus)
+
+	startRec := httptest.NewRecorder()
+	startReq := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/auth-url", strings.NewReader(`{"provider":"antigravity"}`))
+	startReq.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("StartOAuthV8 status = %d, body = %s", startRec.Code, startRec.Body.String())
+	}
+
+	var startResp struct {
+		State string `json:"state"`
+	}
+	if errUnmarshal := json.Unmarshal(startRec.Body.Bytes(), &startResp); errUnmarshal != nil {
+		t.Fatalf("unmarshal start response: %v", errUnmarshal)
+	}
+	t.Cleanup(func() { CancelOAuthSession(startResp.State) })
+
+	if _, errCb := WriteOAuthCallbackFileForPendingSession(authDir, "antigravity", startResp.State, "ag-code", ""); errCb != nil {
+		t.Fatalf("write callback file: %v", errCb)
+	}
+
+	statusResp := waitForOAuthStatus(t, router, startResp.State)
+	if statusResp.Status != "ok" {
+		t.Fatalf("status = %#v, want ok", statusResp)
+	}
+
+	expectedFile := "antigravity-" + antigravity.LoginAccountBinding("10001") + ".json"
+	if _, errStat := os.Stat(filepath.Join(authDir, expectedFile)); errStat != nil {
+		t.Fatalf("expected persisted credential file %s: %v", expectedFile, errStat)
+	}
+
+	registered := manager.List()
+	if len(registered) != 1 {
+		t.Fatalf("expected 1 registered auth, got %d", len(registered))
+	}
+	if gotProject, _ := registered[0].Metadata["project_id"].(string); gotProject != "" {
+		t.Fatalf("registered Metadata[project_id] = %q, want empty while relay is enabled", gotProject)
 	}
 }
 

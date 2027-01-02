@@ -372,7 +372,7 @@ func ScrubForeignAntigravityThoughtSignaturesForScopeDoc(ctx context.Context, do
 		return
 	}
 	scope = strings.TrimSpace(scope)
-	isClaude := IsAntigravityAnthropicModel(modelName)
+	isClaude := antigravityDocEffectiveTargetIsClaude(doc, modelName)
 
 	var ownedCache map[string]bool
 	isOwned := func(sig string) bool {
@@ -413,7 +413,8 @@ func ScrubForeignAntigravityThoughtSignaturesForScopeDoc(ctx context.Context, do
 		anyEarlierNeedsDrop := false
 		for i, m := range reqMembers {
 			if m.keyStr == "request" && i != lastRequestIdx && m.val.IsObject() {
-				if forceFailover || antigravityContainerHasUnownedSignature(m.val, isClaude, isOwned) {
+				if forceFailover || antigravityContainerHasUnownedSignature(m.val, isClaude, isOwned) ||
+					(isClaude && antigravityContainerHasUnsignedClaudeThought(m.val, isOwned)) {
 					anyEarlierNeedsDrop = true
 					break
 				}
@@ -467,7 +468,8 @@ func scrubAntigravityContentsContainerDoc(doc *ojson.Doc, containerPath string, 
 			anyEarlierNeedsDrop := false
 			for i, m := range members {
 				if m.keyStr == "contents" && i != lastContentsIdx {
-					if forceFailover || antigravityContentsArrayHasUnownedSignature(m.val, isClaude, isOwned) {
+					if forceFailover || antigravityContentsArrayHasUnownedSignature(m.val, isClaude, isOwned) ||
+						(isClaude && antigravityContentsArrayHasUnsignedClaudeThought(m.val, isOwned)) {
 						anyEarlierNeedsDrop = true
 						break
 					}
@@ -574,7 +576,8 @@ func scrubAntigravitySystemInstructionContentDoc(doc *ojson.Doc, contentPath str
 						dupPartsNeedsCanonical = true
 						break
 					}
-				} else if antigravityPartsArrayHasUnownedSignature(m.val, isClaude, isOwned) {
+				} else if antigravityPartsArrayHasUnownedSignature(m.val, isClaude, isOwned) ||
+					(isClaude && antigravityClaudePartsHasUnsignedThought(m.val, isOwned)) {
 					dupPartsNeedsCanonical = true
 					break
 				}
@@ -942,6 +945,127 @@ func antigravityPartsArrayHasAnySignatureKey(parts ojson.Result) bool {
 	return found
 }
 
+// antigravityClaudeTurnHasOwnedSiblingSignature reports whether any non-thought
+// part in partElems carries a direct signature accepted by isOwned. Legacy agy
+// requests (ccpa.attachMasterMessageThoughtSignature) place the turn's
+// thoughtSignature on a non-thought sibling part (text or functionCall) rather
+// than on the thought:true part itself.
+func antigravityClaudeTurnHasOwnedSiblingSignature(partElems []ojson.Result, isOwned func(string) bool) bool {
+	for _, part := range partElems {
+		if !part.IsObject() || partIsThought(part) {
+			continue
+		}
+		sigs, _, _ := collectAntigravityPartDirectThoughtSignatures(part)
+		for _, sig := range sigs {
+			if isOwned != nil {
+				if isOwned(sig) {
+					return true
+				}
+			} else if !isAntigravityGeminiBypassSentinel(sig) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// antigravityClaudePartsHasUnsignedThought reports whether parts contains any
+// thought:true part that lacks both a valid direct signature and (when it has
+// no direct signature key at all) a valid direct signature on a non-thought
+// sibling part in the same turn.
+func antigravityClaudePartsHasUnsignedThought(parts ojson.Result, isOwned func(string) bool) bool {
+	if !parts.IsArray() {
+		return false
+	}
+	partElems := collectArrayElements(parts)
+	turnHasSiblingSig := antigravityClaudeTurnHasOwnedSiblingSignature(partElems, isOwned)
+	for _, part := range partElems {
+		if !part.IsObject() || !partIsThought(part) {
+			continue
+		}
+		sigs, hasAnyKey, _ := collectAntigravityPartDirectThoughtSignatures(part)
+		hasValidDirectSig := false
+		for _, sig := range sigs {
+			if isOwned != nil {
+				if isOwned(sig) {
+					hasValidDirectSig = true
+					break
+				}
+			} else if !isAntigravityGeminiBypassSentinel(sig) {
+				hasValidDirectSig = true
+				break
+			}
+		}
+		if hasValidDirectSig {
+			continue
+		}
+		if !hasAnyKey && turnHasSiblingSig {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func antigravityContentsArrayHasUnsignedClaudeThought(contents ojson.Result, isOwned func(string) bool) bool {
+	if !contents.IsArray() {
+		return false
+	}
+	found := false
+	contents.ForEach(func(_, content ojson.Result) bool {
+		if !content.IsObject() {
+			return true
+		}
+		content.ForEach(func(key, val ojson.Result) bool {
+			if key.Str == "parts" && antigravityClaudePartsHasUnsignedThought(val, isOwned) {
+				found = true
+				return false
+			}
+			return true
+		})
+		return !found
+	})
+	return found
+}
+
+func antigravityContainerHasUnsignedClaudeThought(container ojson.Result, isOwned func(string) bool) bool {
+	if !container.IsObject() {
+		return false
+	}
+	found := false
+	container.ForEach(func(key, val ojson.Result) bool {
+		if key.Str == "contents" && antigravityContentsArrayHasUnsignedClaudeThought(val, isOwned) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func antigravityDocHasUnsignedClaudeThought(doc *ojson.Doc) bool {
+	if doc == nil {
+		return false
+	}
+	found := false
+	doc.Get("@this").ForEach(func(key, value ojson.Result) bool {
+		switch key.Str {
+		case "request":
+			if antigravityContainerHasUnsignedClaudeThought(value, nil) {
+				found = true
+				return false
+			}
+		case "contents":
+			if antigravityContentsArrayHasUnsignedClaudeThought(value, nil) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
 func scrubAntigravityContentDoc(doc *ojson.Doc, contentPath string, content ojson.Result, isClaude, forceFailover bool, isOwned func(string) bool) (changed bool, dropTurn bool) {
 	if !content.IsObject() {
 		return false, false
@@ -979,7 +1103,8 @@ func scrubAntigravityContentDoc(doc *ojson.Doc, contentPath string, content ojso
 						dupPartsNeedsCanonical = true
 						break
 					}
-				} else if antigravityPartsArrayHasUnownedSignature(m.val, isClaude, isOwned) {
+				} else if antigravityPartsArrayHasUnownedSignature(m.val, isClaude, isOwned) ||
+					(isClaude && antigravityClaudePartsHasUnsignedThought(m.val, isOwned)) {
 					dupPartsNeedsCanonical = true
 					break
 				}
@@ -1162,10 +1287,13 @@ func scrubAntigravityGeminiPartsDoc(doc *ojson.Doc, partsPath string, parts ojso
 
 func scrubAntigravityClaudePartsDoc(doc *ojson.Doc, partsPath string, parts ojson.Result, forceFailover bool, isOwned func(string) bool) (changed bool, remaining int) {
 	partElems := collectArrayElements(parts)
-	if !forceFailover && !antigravityPartsArrayHasUnownedSignature(parts, true, isOwned) {
+	if !forceFailover &&
+		!antigravityPartsArrayHasUnownedSignature(parts, true, isOwned) &&
+		!antigravityClaudePartsHasUnsignedThought(parts, isOwned) {
 		return false, len(partElems)
 	}
 
+	turnHasOwnedSiblingSig := antigravityClaudeTurnHasOwnedSiblingSignature(partElems, isOwned)
 	remaining = len(partElems)
 	for i := len(partElems) - 1; i >= 0; i-- {
 		part := partElems[i]
@@ -1191,31 +1319,25 @@ func scrubAntigravityClaudePartsDoc(doc *ojson.Doc, partsPath string, parts ojso
 		partPath := joinDocPath(partsPath, strconv.Itoa(i))
 
 		if partIsThought(part) {
-			if forceFailover {
-				if ownedSig == "" {
-					_ = doc.Delete(partPath)
-					changed = true
-					remaining--
+			if ownedSig == "" {
+				// Preserve a direct-signature-less thought:true part only when a
+				// non-thought sibling part in this turn retains an owned signature
+				// (legacy agy attachMasterMessageThoughtSignature wire format).
+				// Otherwise delete it unconditionally so Anthropic never receives
+				// an unsigned thinking block (400 thinking.signature: Field required).
+				if !hasAnyKey && turnHasOwnedSiblingSig {
+					if scrubAntigravityNestedFunctionResponsePartsDoc(doc, partPath, part, true, forceFailover, isOwned, 0) {
+						changed = true
+					}
 					continue
 				}
-				if hasUnowned || hasNonCanonicalOrDup {
-					scrubAntigravityPartDoc(doc, partPath, part, ownedSig)
-					changed = true
-					part = doc.Get(partPath)
-				}
-				if scrubAntigravityNestedFunctionResponsePartsDoc(doc, partPath, part, true, forceFailover, isOwned, 0) {
-					changed = true
-				}
+				_ = doc.Delete(partPath)
+				changed = true
+				remaining--
 				continue
 			}
-			if hasUnowned {
-				if keepSig == "" {
-					_ = doc.Delete(partPath)
-					changed = true
-					remaining--
-					continue
-				}
-				scrubAntigravityPartDoc(doc, partPath, part, keepSig)
+			if hasUnowned || (forceFailover && hasNonCanonicalOrDup) {
+				scrubAntigravityPartDoc(doc, partPath, part, ownedSig)
 				changed = true
 				part = doc.Get(partPath)
 			}

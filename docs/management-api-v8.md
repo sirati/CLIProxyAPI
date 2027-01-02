@@ -176,6 +176,8 @@ retain the corresponding business operation's fields.
 | `/routing/outage-backoff` | GET, DELETE | List (`GET`) or clear (`DELETE`, optional `auth_index` and/or `model` query or JSON filters) active outage backoffs: `{observed_at, backoffs: [{auth_index, model, interval_ms, next_retry_in_ms, waiting, probing}]}`. |
 | `/routing/network-quarantine` | GET, DELETE | List (`GET`) or clear (`DELETE`, optional `network_hash` query or JSON filter; omitting clears all) active Antigravity risk-guard network quarantines: `{observed_at, quarantines: [{network_hash, until, remaining_ms, reason, trigger_credential_hash}]}`. |
 | `/routing/model-definitions/<channel>` | GET | Get model definitions. |
+| `/antigravity/quota` | GET | Quota of each Antigravity credential, read from answers the Antigravity relay passed on; see [Antigravity relay](#antigravity-relay). |
+| `/antigravity/relay/sessions` | GET | Which Antigravity account each relayed agy instance is bound to; see [Antigravity relay](#antigravity-relay). |
 | `/observability/logs` | GET, DELETE | Read or clear application logs. |
 | `/observability/logs/errors` | GET | List error-log files. |
 | `/observability/logs/errors/<name>` | GET | Download an error-log file. |
@@ -212,6 +214,98 @@ routes `public` to `upstream`. Use JSON booleans for `fork`, `force-mapping` and
 `openapi`. Invalid types and nested alias patches are rejected before saving
 the credential. Patching the field with `[]` or `null` clears the override.
 Aliases in `models`, plugin defaults and global rules can still apply.
+
+### Antigravity relay
+
+The Antigravity relay (`oauth.providers.antigravity.relay`, documented in
+`config.example.yaml`) lets the official Antigravity CLI (agy) run in
+Google-account mode against the proxy. Each relayed call runs through the
+normal credential pipeline. Pooling several credentials needs
+`routing.session-affinity: true`: each agy instance (`/agy/<instance>/...`) is
+then one session bound to one account. While the relay is enabled,
+`/requests/api-call` refuses Antigravity credentials with 403, since only the
+official CLI may call Google with them.
+
+#### Antigravity quota
+
+`GET /v8/management/antigravity/quota` lists the quota of every Antigravity
+credential as the relay read it from Cloud Code answers on their way to agy.
+The proxy never asks Cloud Code for quota itself: `models` comes from
+`fetchAvailableModels`, `summary` from `retrieveUserQuotaSummary`, and
+`credits` from `loadCodeAssist`. A section no answer has filled yet has
+`queried_at: null` and empty lists. Each section keeps its last values,
+persisted in the KV store (`server.kv-store`) when it is enabled and in memory
+otherwise.
+
+```json
+{
+  "credentials": [
+    {
+      "auth_index": "3",
+      "auth_name": "antigravity-user@example.com.json",
+      "email": "user@example.com",
+      "models": {
+        "queried_at": "2026-11-28T10:00:00Z",
+        "items": [
+          {"model": "gemini-3-pro-high", "display_name": "Gemini 3 Pro (High)", "remaining_fraction": 0.8, "reset_time": "2026-11-28T15:00:00Z"}
+        ]
+      },
+      "summary": {
+        "queried_at": "2026-11-28T09:58:00Z",
+        "groups": [
+          {
+            "display_name": "Gemini",
+            "description": "Gemini models",
+            "buckets": [
+              {"bucket_id": "gemini-weekly", "display_name": "Weekly", "window": "WEEKLY", "remaining_fraction": 0.5, "remaining_amount": "120", "reset_time": "2026-12-01T00:00:00Z", "disabled": false}
+            ]
+          }
+        ]
+      },
+      "credits": {
+        "queried_at": "2026-11-28T09:58:00Z",
+        "tier": "g1-pro-tier",
+        "available_credits": [{"creditType": "GOOGLE_ONE_AI", "creditAmount": "500"}]
+      }
+    }
+  ]
+}
+```
+
+Field types: `queried_at` and `reset_time` are RFC 3339 strings or null;
+`display_name` of a model, `remaining_fraction` and `tier` may be null;
+`remaining_amount` and `available_credits` are the upstream JSON values (or
+null). Top-level `buckets` of `retrieveUserQuotaSummary` that no group lists
+form one more group with an empty `display_name`. Credentials are sorted by
+`auth_name`.
+
+#### Antigravity relay sessions
+
+`GET /v8/management/antigravity/relay/sessions` lists the live relay sessions
+from the session-affinity state, sorted by `instance`. It never shows tokens.
+`last_used_at` is when the binding was last used and `expires_at` when it
+lapses (`routing.session-affinity-ttl` later). A session whose account Google
+suspended (TOS_VIOLATION or VALIDATION_REQUIRED) stays listed on that account:
+its calls are refused locally until the credential is re-enabled or the
+session lapses. The list is empty while session affinity is off.
+
+```json
+{
+  "sessions": [
+    {
+      "instance": "work",
+      "auth_index": "3",
+      "auth_name": "antigravity-user@example.com.json",
+      "email": "user@example.com",
+      "last_used_at": "2026-11-29T17:40:00Z",
+      "expires_at": "2026-11-29T18:40:00Z"
+    }
+  ]
+}
+```
+
+`instance` is `""` for the routes without `/agy/<instance>`. Two relay tokens
+that use the same instance name are two sessions and appear twice.
 
 ## OAuth
 

@@ -213,6 +213,9 @@ func (a *antigravityCitationMetadataAccumulator) merge(cv ojson.Result) {
 
 // Execute performs a non-streaming request to the Antigravity API.
 func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+	if opts.Passthrough != nil {
+		return e.executePassthrough(ctx, auth, req, opts)
+	}
 	if helps.IsOpenAIImageRequest(opts) {
 		return helps.ExecuteGeminiOpenAIImage(ctx, e.Identifier(), auth, req, opts, e.Execute)
 	}

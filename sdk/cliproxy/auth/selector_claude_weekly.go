@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -39,8 +40,9 @@ func (s *ClaudeWeeklyResetFirstSelector) fallback() Selector {
 	return s.Fallback
 }
 
-// Pick returns the usable Claude credential with the soonest weekly reset, or
-// defers to Fallback when none has a running weekly window.
+// Pick returns the usable credential with the soonest weekly reset (for Claude
+// via Anthropic headers and for Antigravity via passive relay quota buckets),
+// or defers to Fallback when none has a running weekly window.
 func (s *ClaudeWeeklyResetFirstSelector) Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
 	fallback := s.fallback()
 	candidates := auths
@@ -53,10 +55,55 @@ func (s *ClaudeWeeklyResetFirstSelector) Pick(ctx context.Context, provider, mod
 		return nil, err
 	}
 
+	picked, open, resetAt := s.rankWeeklyCandidates(available, model, now)
+	if picked != nil {
+		selectorLogEntry(ctx).Debugf("claude-weekly-reset-first: picked %s, weekly window resets %s", picked.ID, resetAt.Format(time.RFC3339))
+		return picked, nil
+	}
+	if len(open) == 0 {
+		// Every candidate reported a rejected or exhausted window. Let Fallback
+		// choose and the upstream answer decide.
+		open = available
+	}
+	return fallback.Pick(ctx, provider, model, opts, open)
+}
+
+// preferredWeeklyAuth returns the soonest-resetting usable credential when at
+// least one candidate has an observed running weekly window for model. It
+// returns (nil, false) when selection would fall back to round-robin.
+func (s *ClaudeWeeklyResetFirstSelector) preferredWeeklyAuth(auths []*Auth, model string, now time.Time) (*Auth, bool) {
+	if s == nil || len(auths) == 0 || strings.TrimSpace(model) == "" {
+		return nil, false
+	}
+	candidates := auths
+	if selectorUsesWeights(s.fallback()) {
+		candidates = positiveWeightAuths(auths)
+	}
+	picked, _, _ := s.rankWeeklyCandidates(candidates, model, now)
+	return picked, picked != nil
+}
+
+func (s *ClaudeWeeklyResetFirstSelector) rankWeeklyCandidates(available []*Auth, model string, now time.Time) (picked *Auth, open []*Auth, resetAt time.Time) {
 	fable := isClaudeFableModel(model)
-	var ranked, reserved, open []*Auth
+	var ranked, reserved []*Auth
 	resets := make(map[string]time.Time, len(available))
 	for _, auth := range available {
+		if auth == nil {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), antigravityRelayProvider) && strings.TrimSpace(model) != "" {
+			agReset, exhausted, running := antigravityrelay.WeeklyBucketReset(auth.ID, model, now)
+			if exhausted {
+				continue
+			}
+			if !running {
+				open = append(open, auth)
+				continue
+			}
+			resets[auth.ID] = agReset
+			ranked = append(ranked, auth)
+			continue
+		}
 		signals := claudeUnifiedSignals(auth)
 		if signals == nil {
 			open = append(open, auth)
@@ -65,12 +112,12 @@ func (s *ClaudeWeeklyResetFirstSelector) Pick(ctx context.Context, provider, mod
 		if claudeWindowsRejected(signals, model, now) {
 			continue
 		}
-		resetAt, running := claudeWindowReset(signals, "7d", now)
+		claudeReset, running := claudeWindowReset(signals, "7d", now)
 		if !running {
 			open = append(open, auth)
 			continue
 		}
-		resets[auth.ID] = resetAt
+		resets[auth.ID] = claudeReset
 		if !fable && claudeWeeklyReservedForFable(signals, now) {
 			reserved = append(reserved, auth)
 			continue
@@ -91,16 +138,9 @@ func (s *ClaudeWeeklyResetFirstSelector) Pick(ctx context.Context, provider, mod
 			}
 			return ranked[i].ID < ranked[j].ID
 		})
-		picked := ranked[0]
-		selectorLogEntry(ctx).Debugf("claude-weekly-reset-first: picked %s, weekly window resets %s", picked.ID, resets[picked.ID].Format(time.RFC3339))
-		return picked, nil
+		return ranked[0], open, resets[ranked[0].ID]
 	}
-	if len(open) == 0 {
-		// Every candidate reported a rejected window. Their cooldowns are not
-		// recorded yet, so let Fallback choose and the upstream answer decide.
-		open = available
-	}
-	return fallback.Pick(ctx, provider, model, opts, open)
+	return nil, open, time.Time{}
 }
 
 // claudeFableReserveMargin is how close (as a share of the weekly window) the
