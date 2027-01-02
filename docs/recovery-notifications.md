@@ -69,6 +69,79 @@ A new subscription rechecks current state, so recovery between the original erro
 
 Tickets live for 24 hours, are process-local, and are lost on restart. At most 4096 tickets are retained per process. When the ticket capacity is exhausted, errors retain their ordinary reset/retry information without a new ID. In a multi-instance deployment, send status and subscription requests to the instance that issued the error. On 404, restart, or transport failure, retain the existing timed-resume behavior as a fallback. An available route can become busy again before a resumed request reaches it.
 
+## Direct route availability and SSE watch (no opaque ticket required)
+
+Clients that know the thread's `(provider, model)` can query or watch route availability directly without scraping a `[cliproxy-recovery:...]` marker out of a CLI error string (for example, when `agy` normalizes a 429 into a generic message). This endpoint works on any locally managed instance regardless of `routing.recovery-notifications` (Home-managed instances return `503`).
+
+```http
+GET /v8/management/routing/availability?provider=antigravity&model=claude-opus-5-5-high&session_id=<id>&preferred_account=<account>
+Authorization: Bearer <management-key>
+```
+
+Parameters:
+
+- `provider` (required): single provider family (`antigravity`, `claude`, `codex`, `gemini`, etc.). Evaluation never crosses provider families.
+- `model` (required): target model ID. Separate provider budgets (such as Antigravity `gemini-weekly`/`gemini-5h` vs `3p-weekly`/`3p-5h`) and per-account free-tier vs paid model catalogs are evaluated independently.
+- `session_id` (optional): harness session ID (Claude session UUID, Codex thread ID, Antigravity relay instance or `cascade_id`). Accounts for soft session affinity, suspended session tombstones, and Antigravity switchover cooldowns.
+- `preferred_account` (optional): preferred credential selector (`auth_id`, file name, `auth_index`, or email).
+- `watch=true` (optional): opens a `text/event-stream` response that immediately emits `available` or `waiting`, pushes immediately whenever quota/cooldown/outage/quarantine state or `retry_at` changes (plus a 1-second timer check and 15-second heartbeat), and closes after emitting `available`.
+
+Response shape (HTTP 200, `Cache-Control: no-store`):
+
+```json
+{
+  "provider": "antigravity",
+  "model": "claude-opus-5-5-high",
+  "state": "waiting",
+  "available": false,
+  "retry_at": "2026-12-23T18:00:00Z",
+  "retry_after_seconds": 6942,
+  "reason": "quota_exhausted",
+  "bucket": "3p-weekly",
+  "switchover": false,
+  "eligible_credentials": 5,
+  "available_credentials": 0,
+  "bound_auth_id": "antigravity-user@example.com.json",
+  "bound_available": false,
+  "checked_at": "2026-12-23T16:04:18Z"
+}
+```
+
+`reason` is `"ready"` or `"switchover_available"` when `available` is `true`, and one of `"switchover_cooldown"`, `"quota_exhausted"`, `"cooldown"`, `"network_quarantine"`, `"outage_backoff"`, `"session_suspended"`, `"routing_stopped"`, `"auth_error"`, `"all_disabled"`, or `"no_eligible_credentials"` when `available` is `false`.
+
+## Aggregated per-provider model catalog
+
+Query the union of models supported across all enabled credentials of a single provider without making any upstream call:
+
+```http
+GET /v8/management/routing/providers/antigravity/models
+Authorization: Bearer <management-key>
+```
+
+Response shape:
+
+```json
+{
+  "provider": "antigravity",
+  "observed_at": "2026-12-23T16:10:00Z",
+  "credentials_total": 6,
+  "credentials_enabled": 6,
+  "tiers": ["free-tier", "g1-pro-tier", "g1-ultra-tier"],
+  "models": [
+    {
+      "id": "gemini-4-neon-high",
+      "display_name": "Gemini 4 Neon (High)",
+      "bucket": "gemini-weekly",
+      "available": true,
+      "supporting_credentials": 5,
+      "available_credentials": 2,
+      "tiers": ["g1-pro-tier", "g1-ultra-tier"],
+      "free_tier_supported": false
+    }
+  ]
+}
+```
+
 ## T3 Code integration
 
 The inspected T3 checkout already has `UsageLimitSourceConfig.url` and `managementKey`. Its current management client is `apps/server/src/usage/cliproxyApi.ts`; it builds `/v0/management` URLs and gives ordinary requests a 15-second timeout. Build this operation against `/v8/management` and use a separate long-lived request for the subscription. Do not apply the ordinary request timeout to it. Use server-side `fetch` with a bearer header and an `AbortSignal`; browser `EventSource` cannot attach this bearer header.

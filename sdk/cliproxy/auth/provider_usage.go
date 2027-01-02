@@ -496,6 +496,14 @@ func (m *Manager) applyUsageObservation(ctx context.Context, before *Auth, obser
 		if !observation.available || hasUnauthorizedAuthFailure(auth) || strings.HasPrefix(auth.StatusMessage, "usage guard: ") {
 			return changed
 		}
+		if len(observation.signals) == 0 && len(auth.Quota.Signals) > 0 {
+			for k, v := range auth.Quota.Signals {
+				if strings.HasSuffix(strings.ToLower(k), "-status") && strings.EqualFold(strings.TrimSpace(v), "rejected") {
+					delete(auth.Quota.Signals, k)
+					changed = true
+				}
+			}
+		}
 		credentialQuota := auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota"
 		authQuota := auth.Quota.Exceeded && explicitUsageExhaustion(auth.LastError)
 		released := false

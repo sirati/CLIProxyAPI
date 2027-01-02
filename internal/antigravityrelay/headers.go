@@ -34,10 +34,11 @@ var relayRequestOnlyDropped = map[string]bool{
 	"X-Goog-Api-Key": true,
 	"X-Api-Key":      true,
 	"Cookie":         true,
-	// Client-to-proxy account preference headers; never forward to Google.
+	// Client-to-proxy account preference and provider isolation headers; never forward to Google.
 	"X-Cliproxy-Pin-Account":       true,
 	"X-Cliproxy-Preferred-Account": true,
 	"X-Cliproxy-Parent-Session-Id": true,
+	"X-Cliproxy-Provider":          true,
 }
 
 // credentialQueryParams are query parameters that may carry a client key

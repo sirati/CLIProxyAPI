@@ -81,9 +81,17 @@ func isPassthroughRequest(ctx context.Context) bool {
 }
 
 // authServesRouteModel is authSupportsRouteModel for a request: a passthrough
-// request may name any model, so every credential of the provider serves it.
+// request may name any model, except Antigravity credentials whose observed
+// fetchAvailableModels catalog explicitly omits routeModel (for example, free-
+// tier accounts when a paid-only model is requested).
 func (m *Manager) authServesRouteModel(ctx context.Context, registryRef *registry.ModelRegistry, auth *Auth, routeModel string) bool {
 	if isPassthroughRequest(ctx) {
+		if auth != nil && strings.TrimSpace(routeModel) != "" &&
+			strings.EqualFold(strings.TrimSpace(auth.Provider), antigravityRelayProvider) {
+			if supported, known := antigravityrelay.SupportsModel(auth.ID, routeModel); known && !supported {
+				return false
+			}
+		}
 		return true
 	}
 	return m.authSupportsRouteModel(registryRef, auth, routeModel)
@@ -716,6 +724,11 @@ func isAuthBlockedForPassthroughStartupModelHint(ctx context.Context, auth *Auth
 	if auth == nil || hintModel == "" {
 		return false
 	}
+	if strings.EqualFold(strings.TrimSpace(auth.Provider), antigravityRelayProvider) {
+		if supported, known := antigravityrelay.SupportsModel(auth.ID, hintModel); known && !supported {
+			return true
+		}
+	}
 	for _, candidateModel := range antigravityrelay.EffortSiblingModels(hintModel) {
 		if blocked, _, _ := isAuthBlockedForModelForRequest(ctx, auth, candidateModel, now); blocked {
 			return true
@@ -727,6 +740,39 @@ func isAuthBlockedForPassthroughStartupModelHint(ctx context.Context, auth *Auth
 		}
 	}
 	return false
+}
+
+// preferFreeTierAntigravityCandidates narrows candidates to healthy free-tier
+// Antigravity credentials when model is non-empty and at least one free-tier
+// credential explicitly supports model and is not exhausted. This spends free
+// budget on free-supported models first and preserves paid weekly quota for
+// paid-only models, falling back to paid credentials when free accounts are
+// exhausted or absent.
+func preferFreeTierAntigravityCandidates(candidates []*Auth, model string, now time.Time) []*Auth {
+	trimmedModel := strings.TrimSpace(model)
+	if trimmedModel == "" || len(candidates) <= 1 {
+		return candidates
+	}
+	free := make([]*Auth, 0, len(candidates))
+	for _, auth := range candidates {
+		if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), antigravityRelayProvider) {
+			continue
+		}
+		if isFree, knownTier := antigravityrelay.IsFreeTier(auth.ID); !knownTier || !isFree {
+			continue
+		}
+		if supported, knownCatalog := antigravityrelay.SupportsModel(auth.ID, trimmedModel); !knownCatalog || !supported {
+			continue
+		}
+		if _, exhausted, _ := antigravityrelay.WeeklyBucketReset(auth.ID, trimmedModel, now); exhausted {
+			continue
+		}
+		free = append(free, auth)
+	}
+	if len(free) > 0 {
+		return free
+	}
+	return candidates
 }
 
 // selectPassthroughControlPlaneAuths narrows unbound control-plane passthrough
@@ -769,6 +815,30 @@ func selectPassthroughControlPlaneAuths(ctx context.Context, candidates []*Auth,
 func preferUnexhaustedPassthroughControlPlaneAuths(candidates []*Auth, now time.Time) []*Auth {
 	if len(candidates) <= 1 {
 		return candidates
+	}
+	// For model-less startup control-plane calls (such as agy's initial
+	// loadCodeAssist / fetchAvailableModels), prefer non-free Antigravity
+	// accounts whenever any exist so a free-tier account never poisons agy's
+	// advertised model catalog with a free-only list.
+	nonFree := make([]*Auth, 0, len(candidates))
+	hasFree := false
+	for _, auth := range candidates {
+		if auth == nil {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), antigravityRelayProvider) {
+			if isFree, known := antigravityrelay.IsFreeTier(auth.ID); known && isFree {
+				hasFree = true
+				continue
+			}
+		}
+		nonFree = append(nonFree, auth)
+	}
+	if hasFree && len(nonFree) > 0 {
+		candidates = nonFree
+		if len(candidates) == 1 {
+			return candidates
+		}
 	}
 	type rankedCandidate struct {
 		auth      *Auth
@@ -866,13 +936,39 @@ func (m *Manager) ClearAntigravityModelQuotaCooldowns(authID string, models []st
 		return
 	}
 	lookup := make(map[string]struct{}, len(models))
+	clearGeminiFamily := false
+	clear3PFamily := false
 	for _, model := range models {
-		if key := canonicalModelLookupKey(model); key != "" {
+		trimmed := strings.TrimSpace(model)
+		switch trimmed {
+		case "__family:gemini":
+			clearGeminiFamily = true
+			continue
+		case "__family:3p":
+			clear3PFamily = true
+			continue
+		}
+		if key := canonicalModelLookupKey(trimmed); key != "" {
 			lookup[key] = struct{}{}
 		}
 	}
-	if len(lookup) == 0 {
+	if len(lookup) == 0 && !clearGeminiFamily && !clear3PFamily {
 		return
+	}
+	matchesCleared := func(auth *Auth, stateModel string) bool {
+		if _, ok := lookup[modelStateLookupKey(auth, stateModel)]; ok {
+			return true
+		}
+		if clearGeminiFamily || clear3PFamily {
+			weeklyID, _ := antigravityrelay.WeeklyBucketIDForModel(stateModel)
+			if clearGeminiFamily && weeklyID == "gemini-weekly" {
+				return true
+			}
+			if clear3PFamily && weeklyID == "3p-weekly" {
+				return true
+			}
+		}
+		return false
 	}
 	now := time.Now()
 	var (
@@ -886,7 +982,7 @@ func (m *Manager) ClearAntigravityModelQuotaCooldowns(authID string, models []st
 			if state == nil || state.Status == StatusDisabled {
 				continue
 			}
-			if _, ok := lookup[modelStateLookupKey(auth, stateModel)]; !ok {
+			if !matchesCleared(auth, stateModel) {
 				continue
 			}
 			if !state.Quota.Exceeded || state.nonQuotaCooldownUntil.After(now) {
@@ -895,7 +991,12 @@ func (m *Manager) ClearAntigravityModelQuotaCooldowns(authID string, models []st
 			resetModelState(state, now)
 			clearedModels = append(clearedModels, stateModel)
 		}
-		if len(clearedModels) > 0 {
+		clearedCredentialQuota := false
+		if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && (clearGeminiFamily || clear3PFamily || len(clearedModels) > 0) {
+			applyCooldownFields(&auth.Quota, QuotaState{})
+			clearedCredentialQuota = true
+		}
+		if len(clearedModels) > 0 || clearedCredentialQuota {
 			updateAggregatedAvailability(auth, now)
 			if !hasModelError(auth, now) && !effectiveAuthForceUntil(auth).After(now) {
 				auth.LastError = nil
@@ -914,5 +1015,7 @@ func (m *Manager) ClearAntigravityModelQuotaCooldowns(authID string, models []st
 	if m.scheduler != nil {
 		m.scheduler.upsertAuthResult(authSnapshot, clearedModels, false)
 	}
+	antigravityrelay.ClearSwitchoverGatesForAuth(authID)
 	m.persistCooldownStates(context.Background())
+	m.NotifyAvailabilityChanged()
 }

@@ -70,6 +70,10 @@ func (s *ClaudeWeeklyResetFirstSelector) Pick(ctx context.Context, provider, mod
 		available = highestPriorityAuths(available)
 	}
 
+	if rankModel != "" {
+		available = preferFreeTierAntigravityCandidates(available, rankModel, now)
+	}
+
 	picked, open, resetAt := s.rankWeeklyCandidates(available, rankModel, now)
 	if picked != nil {
 		selectorLogEntry(ctx).Debugf("claude-weekly-reset-first: picked %s, weekly window resets %s", picked.ID, resetAt.Format(time.RFC3339))

@@ -3,6 +3,7 @@ package antigravityrelay
 import (
 	"container/list"
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -705,6 +706,47 @@ func LookupSuspendedAuths(sessionKey string, body []byte) []string {
 	return out
 }
 
+// LookupSuspendedAuthIDsBySessionOrID inspects terminal-ban tombstones using
+// an optional bound session key and/or raw conversation/cascade/session ID.
+func LookupSuspendedAuthIDsBySessionOrID(sessionKey, rawID string) []string {
+	keys := make([]string, 0, 4)
+	if sk := strings.TrimSpace(sessionKey); sk != "" {
+		keys = append(keys, "session_key:"+sk)
+	}
+	if rid := strings.TrimSpace(rawID); rid != "" {
+		keys = append(keys, "cascade:"+rid, "root:"+rid, "session:"+rid)
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	out := make([]string, 0, 2)
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || slices.Contains(out, id) {
+			return
+		}
+		out = append(out, id)
+	}
+	for _, key := range keys {
+		isolationMu.Lock()
+		authID, ok := suspendedBindings.Get(key)
+		isolationMu.Unlock()
+		if ok && authID != "" {
+			add(authID)
+			continue
+		}
+		var persisted persistedStringValue
+		if _, found := kvstore.KVGetJSONBestEffort(context.Background(), suspendedSessionKVPrefix+kvstore.HashKeyPart(key), &persisted); found && strings.TrimSpace(persisted.Value) != "" {
+			authID = strings.TrimSpace(persisted.Value)
+			isolationMu.Lock()
+			lruSet(suspendedBindings, key, authID)
+			isolationMu.Unlock()
+			add(authID)
+		}
+	}
+	return out
+}
+
 func suspendedTombstoneKeys(sessionKey string, body []byte) []string {
 	keys := make([]string, 0, 4)
 	if sk := strings.TrimSpace(sessionKey); sk != "" {
@@ -796,6 +838,71 @@ func LookupSwitchoverGate(sessionKey string, body []byte, fromAuthID string) (ti
 	return time.Time{}, false
 }
 
+// LookupSwitchoverGateBySessionOrID looks up an active switchover deadline for
+// leaving fromAuthID using an optional bound session key and/or raw session/cascade ID.
+func LookupSwitchoverGateBySessionOrID(sessionKey, rawID, fromAuthID string) (time.Time, bool) {
+	fromAuthID = strings.TrimSpace(fromAuthID)
+	if fromAuthID == "" {
+		return time.Time{}, false
+	}
+	keys := make([]string, 0, 3)
+	if sk := strings.TrimSpace(sessionKey); sk != "" {
+		keys = append(keys, "session_key:"+sk)
+	}
+	if rid := strings.TrimSpace(rawID); rid != "" {
+		keys = append(keys, "cascade:"+rid, "session:"+rid)
+	}
+	for _, key := range keys {
+		isolationMu.Lock()
+		raw, ok := switchoverGates.Get(key)
+		isolationMu.Unlock()
+		if ok && raw != "" {
+			var gate persistedSwitchoverGate
+			if err := json.Unmarshal([]byte(raw), &gate); err == nil && gate.FromAuthID == fromAuthID && gate.ReadyAtUnix > 0 {
+				return time.Unix(gate.ReadyAtUnix, 0).UTC(), true
+			}
+		}
+		var persisted persistedSwitchoverGate
+		if _, found := kvstore.KVGetJSONBestEffort(context.Background(), switchoverGateKVPrefix+kvstore.HashKeyPart(key), &persisted); found && persisted.FromAuthID == fromAuthID && persisted.ReadyAtUnix > 0 {
+			if encoded, err := json.Marshal(persisted); err == nil {
+				isolationMu.Lock()
+				lruSet(switchoverGates, key, string(encoded))
+				isolationMu.Unlock()
+			}
+			return time.Unix(persisted.ReadyAtUnix, 0).UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// ClearSwitchoverGatesForAuth clears in-memory switchover gates waiting to
+// leave fromAuthID when fromAuthID recovers early.
+func ClearSwitchoverGatesForAuth(fromAuthID string) {
+	fromAuthID = strings.TrimSpace(fromAuthID)
+	if fromAuthID == "" {
+		return
+	}
+	var kvKeys []string
+	isolationMu.Lock()
+	var toDelete []string
+	for key, elem := range switchoverGates.entries {
+		raw := elem.Value.(stringLRUEntry).value
+		var gate persistedSwitchoverGate
+		if err := json.Unmarshal([]byte(raw), &gate); err == nil && gate.FromAuthID == fromAuthID {
+			toDelete = append(toDelete, key)
+			kvKeys = append(kvKeys, switchoverGateKVPrefix+kvstore.HashKeyPart(key))
+		}
+	}
+	for _, key := range toDelete {
+		switchoverGates.Delete(key)
+	}
+	isolationMu.Unlock()
+	if len(kvKeys) > 0 {
+		kvstore.KVDelBestEffort(context.Background(), kvKeys...)
+		notifyAvailabilityChange()
+	}
+}
+
 // EnsureSwitchoverGate returns an existing non-stale switchover deadline for
 // leaving fromAuthID (never pushing an existing deadline backwards), or records
 // a new deadline at CeilTimeToSecond(anchor+cooldown). When anchor+cooldown has
@@ -841,6 +948,7 @@ func EnsureSwitchoverGate(sessionKey string, body []byte, fromAuthID string, now
 		isolationMu.Unlock()
 		kvstore.KVSetJSONBestEffort(ctx, switchoverGateKVPrefix+kvstore.HashKeyPart(key), gate, ttl)
 	}
+	notifyAvailabilityChange()
 	return readyAt
 }
 
@@ -859,6 +967,7 @@ func ClearSwitchoverGate(sessionKey string, body []byte) {
 	}
 	isolationMu.Unlock()
 	kvstore.KVDelBestEffort(context.Background(), kvKeys...)
+	notifyAvailabilityChange()
 }
 
 type persistedGenerateBinding struct {

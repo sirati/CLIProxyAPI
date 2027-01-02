@@ -71,6 +71,9 @@ func (h *Handler) ResetNetworkQuarantines(c *gin.Context) {
 	}
 
 	cleared := riskguard.DefaultBreaker().Clear(networkHash)
+	if cleared > 0 && h.authManager != nil {
+		h.authManager.NotifyAvailabilityChanged()
+	}
 	resp := gin.H{
 		"status":  "ok",
 		"cleared": cleared,
