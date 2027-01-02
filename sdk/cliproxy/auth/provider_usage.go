@@ -360,6 +360,27 @@ func parseUsageObservation(provider string, body []byte) (usageObservation, erro
 		if reset := firstGJSON(window, "reset_at", "resetAt"); reset.Type == ojson.Number {
 			observation.signals[http.CanonicalHeaderKey("x-codex-"+entry.name+"-reset-at")] = reset.Raw
 		}
+		if seconds := firstGJSON(window, "limit_window_seconds", "limitWindowSeconds"); seconds.Type == ojson.Number && seconds.Int() > 0 {
+			observation.signals[http.CanonicalHeaderKey("x-codex-"+entry.name+"-window-minutes")] = strconv.FormatInt(seconds.Int()/60, 10)
+		}
+	}
+	// The credit balance feeds the credit gate like the x-codex-credits-*
+	// response headers do.
+	if credits := ojson.ParseBytes(body).Get("credits"); credits.IsObject() {
+		for _, entry := range []struct {
+			header string
+			keys   []string
+		}{{"X-Codex-Credits-Has-Credits", []string{"has_credits", "hasCredits"}}, {"X-Codex-Credits-Unlimited", []string{"unlimited"}}, {"X-Codex-Credits-Balance", []string{"balance"}}} {
+			value := firstGJSON(credits, entry.keys...)
+			switch value.Type {
+			case ojson.True, ojson.False, ojson.Number:
+				observation.signals[entry.header] = value.Raw
+			case ojson.String:
+				if text := strings.TrimSpace(value.String()); validQuotaSignalValue(text) {
+					observation.signals[entry.header] = text
+				}
+			}
+		}
 	}
 	if allowed := firstGJSON(rate, "allowed"); allowed.Type == ojson.False {
 		observation.available = false

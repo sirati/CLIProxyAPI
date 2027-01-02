@@ -34,6 +34,7 @@ import (
 	internalutil "github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+	log "github.com/sirupsen/logrus"
 )
 
 var quotaCooldownDisabled atomic.Bool
@@ -2757,6 +2758,8 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	sharedResetLimit := false
 	subscriptionLapseChanged := false
 	releasedCredentialQuota := false
+	creditGateHeld := false
+	creditGateLog := ""
 	appliedVerification := false
 	adoptedCredentials := false
 	wasTOSSkippedBefore := false
@@ -2816,6 +2819,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		}
 		wasTOSSkippedBefore = m.shouldSkipAntigravityTOSRefresh(auth)
 		policy := CredentialResultPolicy{DisableCooling: m.cooldownDisabledForAuth(auth), DevinModelLevelCooling: m.devinModelLevelCoolingEnabled(), TransientErrorCooldownSeconds: int(transientErrorCooldownSeconds.Load())}
+		previousQuotaSignals := auth.Quota.Signals
 		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
 		if effect.stale {
 			m.mu.Unlock()
@@ -2828,6 +2832,15 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		}
 		if !result.stateOnly {
 			recordAuthRequestMetric(auth, result, now)
+		}
+		if auth.Provider == "codex" && !result.SkipQuotaObservation && len(responseHeaders) > 0 && !auth.Disabled {
+			// Stop the next request from spending credits as soon as a response
+			// shows a used-up window or a falling credit balance.
+			view := codexCreditViewOf(collectQuotaSignals("codex", responseHeaders), now)
+			if reason := m.codexCreditGateReason(auth, previousQuotaSignals, view, now); reason != "" && applyCodexCreditGate(auth, view, reason, now) {
+				creditGateHeld = true
+				creditGateLog = fmt.Sprintf("credit gate: holding %s until %s: %s", auth.ID, auth.Quota.NextRecoverAt.Format(time.RFC3339), reason)
+			}
 		}
 		scheduleUnauthorizedRefresh, terminalAntigravityGrant = effect.scheduleUnauthorizedRefresh, effect.terminalAntigravityGrant
 		releasedCredentialQuota, appliedVerification = effect.releasedCredentialQuota, effect.appliedVerification
@@ -2860,6 +2873,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	if authSnapshot != nil && !result.stateOnly && result.Success {
 		recordRemoteUpstreamSuccess(ctx, authSnapshot, result.Provider, result.startedAt, now)
 	}
+	if creditGateHeld {
+		log.Info(creditGateLog)
+	}
 	if codexUsageResetObserved {
 		m.wakeCodexUsagePeers(result.AuthID)
 	}
@@ -2869,7 +2885,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		clearAntigravityPassthroughQuotaExhausted(result.AuthID, antigravityExhaustedModel)
 	}
 	if m.scheduler != nil && authSnapshot != nil {
-		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || subscriptionLapseChanged || releasedCredentialQuota || terminalAntigravityGrant || adoptedCredentials
+		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || subscriptionLapseChanged || releasedCredentialQuota || terminalAntigravityGrant || adoptedCredentials || creditGateHeld
 		var targetModels []string
 		if !credentialScopedResult && modelKey != "" {
 			targetModels = append(targetModels, modelKey)
