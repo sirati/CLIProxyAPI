@@ -138,7 +138,7 @@ func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth
 		selector = &coreauth.RoundRobinSelector{}
 	}
 	if state.claudeWeeklyResetFirst {
-		selector = coreauth.NewClaudeWeeklyResetFirstSelector(selector)
+		selector = coreauth.NewClaudeWeeklyResetFirstSelectorWithExisting(selector, existing)
 	}
 	if state.sessionAffinity {
 		subagents := state.sessionAffinitySubagents
