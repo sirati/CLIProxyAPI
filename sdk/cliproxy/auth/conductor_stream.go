@@ -1213,6 +1213,8 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			onUpstreamAttempt(auth)
 		}
 		var preRefreshStreamErr error
+		retriedReset := false
+	dispatchStream:
 		attemptCtx := startAttempt(execCtx)
 		startStream := time.Now()
 		attemptStart := startStream
@@ -1296,6 +1298,12 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
 		if errStream != nil {
 			abandonAttempt(streamResult)
+			if !retriedReset && !ephemeralResult && errIntercept == nil && m.retryAfterReset(execCtx, auth, errStream, startStream) {
+				retriedReset = true
+				execCtx = m.newUpstreamAttemptContext(execCtx)
+				executionSeq = m.nextExecutionSeq()
+				goto dispatchStream
+			}
 			recordAntigravityAttemptedModelFromAttempt(ctx, execCtx, provider, auth.ID, resultModel, errStream)
 			rerr := resultErrorFromError(errStream)
 			action, okAction := matchRequestScopedErrorAction(auth, errStream, m.requestScopedErrorConfig(execCtx))
@@ -1361,6 +1369,12 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		}
 		if bootstrapErr != nil {
 			abandonAttempt(streamResult)
+			if !retriedReset && !ephemeralResult && m.retryAfterReset(execCtx, auth, bootstrapErr, startStream) {
+				retriedReset = true
+				execCtx = m.newUpstreamAttemptContext(execCtx)
+				executionSeq = m.nextExecutionSeq()
+				goto dispatchStream
+			}
 			lockAntigravityRequestAfterUnauthorized(execCtx, provider, bootstrapErr)
 			if allowRetry && !ephemeralResult {
 				alreadyTried := didRefreshOnUnauthorized

@@ -347,6 +347,7 @@ type Manager struct {
 
 	// usageGuard polls Claude usage for credentials with use_once or min_remaining set.
 	usageGuard      *usageGuard
+	weeklyHarness   WeeklyHarness
 	recoveryTickets map[string]recoveryTicket // protected by mu; bounded and process-local
 
 	// refreshLocks serializes credential refresh and request-auth preparation

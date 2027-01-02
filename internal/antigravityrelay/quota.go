@@ -133,6 +133,7 @@ var (
 	quotaEntries          = map[string]*quotaEntry{}
 	exhaustedEntries      = map[string]*exhaustedEntry{}
 	quotaRecoveryCallback func(authID string, models []string)
+	summaryCallback       func(string)
 	quotaNow              = time.Now
 )
 
@@ -204,6 +205,12 @@ func SetQuotaRecoveryCallback(cb func(authID string, models []string)) {
 	quotaMu.Unlock()
 }
 
+func SetSummaryCallback(cb func(string)) {
+	quotaMu.Lock()
+	defer quotaMu.Unlock()
+	summaryCallback = cb
+}
+
 func quotaKVKey(authID string) string { return quotaKVPrefix + kvstore.HashKeyPart(authID) }
 
 // entryLocked returns the entry of authID, reading the persisted snapshot the
@@ -245,12 +252,14 @@ func CaptureQuota(authID, method string, body []byte) bool {
 	}
 	queriedAt := quotaNow().UTC().Format(time.RFC3339)
 	var apply func(*QuotaSnapshot)
+	freshSummary := false
 	switch method {
 	case MethodFetchAvailableModels:
 		items := parseModelQuota(root.Get("models"))
 		apply = func(s *QuotaSnapshot) { s.Models = ModelsQuota{QueriedAt: &queriedAt, Items: items} }
 	case MethodRetrieveUserQuotaSummary:
 		groups := parseQuotaSummary(root)
+		freshSummary = len(groups) > 0
 		apply = func(s *QuotaSnapshot) { s.Summary = SummaryQuota{QueriedAt: &queriedAt, Groups: groups} }
 	case MethodLoadCodeAssist:
 		credits := parseCredits(root)
@@ -265,6 +274,7 @@ func CaptureQuota(authID, method string, body []byte) bool {
 		apply = func(s *QuotaSnapshot) { s.Credits = credits }
 	case MethodFetchQuotaStatus:
 		groups := parseQuotaSummary(root)
+		freshSummary = len(groups) > 0
 		items := parseModelQuota(root.Get("models"))
 		if len(groups) == 0 && len(items) == 0 {
 			return false
@@ -292,9 +302,13 @@ func CaptureQuota(authID, method string, body []byte) bool {
 		recovered = reconcileExhaustedQuotaLocked(authID, method, entry.snapshot, now)
 		cb = quotaRecoveryCallback
 	}
+	notify := summaryCallback
 	quotaMu.Unlock()
 	if len(recovered) > 0 && cb != nil {
 		cb(authID, recovered)
+	}
+	if freshSummary && notify != nil {
+		notify(authID)
 	}
 	return true
 }
@@ -306,6 +320,7 @@ func ResetQuotaForTest() {
 	exhaustedEntries = map[string]*exhaustedEntry{}
 	projectEntries = map[string]*projectEntry{}
 	quotaRecoveryCallback = nil
+	summaryCallback = nil
 	quotaMu.Unlock()
 	ResetIsolationForTest()
 }
@@ -624,11 +639,13 @@ func sameQuotaBucket(failed, candidate ModelQuota) bool {
 	return failed.RemainingFraction == nil && candidate.RemainingFraction == nil
 }
 
+var effortTierSuffixes = []string{"-low", "-medium", "-high", "-xhigh"}
+
 func effortSiblingModels(modelKey string) []string {
 	out := []string{modelKey}
-	for _, suffix := range []string{"-low", "-medium", "-high", "-xhigh"} {
+	for _, suffix := range effortTierSuffixes {
 		if stem, ok := strings.CutSuffix(modelKey, suffix); ok && stem != "" {
-			for _, siblingSuffix := range []string{"-low", "-medium", "-high", "-xhigh"} {
+			for _, siblingSuffix := range effortTierSuffixes {
 				cand := stem + siblingSuffix
 				if !slices.Contains(out, cand) {
 					out = append(out, cand)
@@ -638,6 +655,53 @@ func effortSiblingModels(modelKey string) []string {
 		}
 	}
 	return out
+}
+
+// SupportsModel reports whether the last observed fetchAvailableModels catalog
+// for authID exposes model (or an effort sibling / stem when appropriate).
+// When no catalog has been captured yet, known is false and supported is true.
+func SupportsModel(authID, model string) (supported bool, known bool) {
+	authID = strings.TrimSpace(authID)
+	modelKey := strings.ToLower(strings.TrimSpace(model))
+	if authID == "" || modelKey == "" {
+		return true, false
+	}
+	quotaMu.Lock()
+	snap := entryLocked(authID).snapshot
+	items := slices.Clone(snap.Models.Items)
+	quotaMu.Unlock()
+	if len(items) == 0 {
+		return true, false
+	}
+	hasExplicitEffort := false
+	stem := modelKey
+	for _, suffix := range effortTierSuffixes {
+		if cut, ok := strings.CutSuffix(modelKey, suffix); ok && cut != "" {
+			hasExplicitEffort = true
+			stem = cut
+			break
+		}
+	}
+	siblings := effortSiblingModels(modelKey)
+	for _, item := range items {
+		itemKey := strings.ToLower(strings.TrimSpace(item.Model))
+		if itemKey == "" {
+			continue
+		}
+		if itemKey == modelKey {
+			return true, true
+		}
+		if hasExplicitEffort {
+			if itemKey == stem {
+				return true, true
+			}
+			continue
+		}
+		if slices.Contains(siblings, itemKey) {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 func matchingSummaryBucket(summary SummaryQuota, resetAt time.Time, failedItem *ModelQuota) (string, *float64) {
