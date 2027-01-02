@@ -41,6 +41,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// serverIdleTimeout bounds how long inbound client HTTP keep-alive connections
+// remain open between requests so idle sockets, buffers, and goroutines are
+// reclaimed promptly without affecting active or streaming requests.
+const serverIdleTimeout = 2 * time.Minute
+
 // Server represents the main API server.
 // It encapsulates the Gin engine, HTTP server, handlers, and configuration.
 type Server struct {
@@ -335,6 +340,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 		Addr:              fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
 		Handler:           wrapUnconsumedRequestBodyHandler(engine),
 		ReadHeaderTimeout: muxSniffDeadline,
+		IdleTimeout:       serverIdleTimeout,
 	}
 	s.configureHandoff()
 	s.initTailscalePairing()

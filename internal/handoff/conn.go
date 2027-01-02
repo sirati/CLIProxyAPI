@@ -109,6 +109,9 @@ func (c *Conn) SetHTTPIdle(idle bool) {
 	c.httpIdle = idle
 	if idle {
 		c.written = 0
+		if c.http.atBoundary() {
+			c.request = nil
+		}
 	}
 	c.mu.Unlock()
 }
@@ -139,6 +142,9 @@ func (c *Conn) Read(p []byte) (int, error) {
 				copy(p, c.pending[:n])
 				c.consumeLocked(p[:n])
 				c.pending = c.pending[n:]
+				if len(c.pending) == 0 {
+					c.pending = nil
+				}
 				return n, nil
 			}
 		}
@@ -204,7 +210,7 @@ func (c *Conn) consumeLocked(b []byte) {
 	switch c.mode {
 	case ModeHTTPServer:
 		if c.http.atBoundary() {
-			c.request = c.request[:0]
+			c.request = nil
 		}
 		c.request = append(c.request, b...)
 		c.http.feed(b)
@@ -366,6 +372,8 @@ func (c *Conn) Extract() (*os.File, []byte, error) {
 	if c.rerun {
 		carry = append(append([]byte(nil), c.request...), carry...)
 	}
+	c.pending = nil
+	c.request = nil
 	c.mu.Unlock()
 	_ = c.raw.SetReadDeadline(time.Time{})
 	file, errFile := fileOf(c.raw)
@@ -406,6 +414,12 @@ func (c *Conn) Write(p []byte) (int, error) {
 			// The upgrade request has been read in full, so every later byte
 			// is websocket framing.
 			c.mode = ModeWSServer
+			c.request = nil
+		} else if len(p) > 0 && c.http.atBoundary() {
+			// Once any response byte is written, TryDetachForRerun can no
+			// longer succeed for this request. Checking atBoundary preserves
+			// any byte of a pipelined next request already buffered by net/http.
+			c.request = nil
 		}
 	case ModeWSClientHandshake:
 		if len(c.handshakeRequest) == 0 {
@@ -431,6 +445,10 @@ func (c *Conn) Close() error {
 	c.closed = true
 	close(c.closeCh)
 	detached := c.detached || c.detachReq
+	if !detached {
+		c.pending = nil
+		c.request = nil
+	}
 	if c.detachReq {
 		// The reader gave up before seeing the wake-up; the socket is ours.
 		c.finishDetachLocked()

@@ -302,6 +302,7 @@ func (s *Server) reconcileRemoteOAuthListener() {
 				Addr:              desiredAddr,
 				Handler:           s.mgmt.RemoteOAuthPublicHandler(),
 				ReadHeaderTimeout: muxSniffDeadline,
+				IdleTimeout:       serverIdleTimeout,
 			}
 			m.mu.Lock()
 			if m.stopped {

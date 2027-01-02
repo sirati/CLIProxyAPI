@@ -246,6 +246,7 @@ func (s *Server) reconcilePeerListeners() {
 			Addr:              addr,
 			Handler:           handler,
 			ReadHeaderTimeout: muxSniffDeadline,
+			IdleTimeout:       serverIdleTimeout,
 		}
 		item := &activePeerListener{
 			addr:     addr,
