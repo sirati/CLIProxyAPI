@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	log "github.com/sirupsen/logrus"
@@ -453,14 +453,17 @@ func (m *Manager) mutateAuthAvailability(ctx context.Context, authID string, mut
 	}
 	auth.Generation++
 	auth.UpdatedAt = now
+	adopted, adoptedCooldown, errPersist := m.persistLockedWithAdoption(WithCodexDiskOuterProtection(ctx), auth)
 	snapshot := auth.Clone()
-	cooldownStateChanged := false
-	if trackCooldownState {
+	cooldownStateChanged := adoptedCooldown
+	if trackCooldownState && !cooldownStateChanged {
 		cooldownStateChanged = !cooldownStateRecordsEqual(cooldownRecordsBefore, m.cooldownStateRecordsForAuthLocked(auth, now))
 	}
-	errPersist := m.persistLocked(ctx, auth)
 	m.mu.Unlock()
 	releaseMutation()
+	if adopted {
+		m.queueRefreshReschedule(authID)
+	}
 
 	if cooldownStateChanged {
 		m.persistCooldownStates(context.Background())
