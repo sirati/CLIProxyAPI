@@ -100,6 +100,8 @@ type routeCandidate struct {
 }
 
 type peerLinkState struct {
+	syncMu              sync.Mutex
+	syncedOnce          bool
 	cfg                 config.PeerOutboundConfig
 	cancel              context.CancelFunc
 	healthy             bool
@@ -144,6 +146,7 @@ type Manager struct {
 	httpClient *http.Client
 
 	mu            sync.RWMutex
+	recomputeMu   sync.Mutex
 	upsertMu      sync.Mutex
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -248,6 +251,8 @@ func (m *Manager) Stop() {
 	if m == nil {
 		return
 	}
+	m.recomputeMu.Lock()
+	defer m.recomputeMu.Unlock()
 	m.mu.Lock()
 	for id, sub := range m.subscribers {
 		delete(m.subscribers, id)
@@ -407,8 +412,9 @@ func (m *Manager) SyncAllNow(ctx context.Context) {
 }
 
 func (m *Manager) runPeerWorker(ctx context.Context, link *peerLinkState) {
-	// Immediate initial sync so linked accounts appear right away.
-	m.syncLinkOnce(ctx, link)
+	// Immediate initial sync so linked accounts appear right away unless
+	// SyncAllNow already synchronized this link.
+	m.syncLinkInitial(ctx, link)
 
 	var sseCancel context.CancelFunc
 	stopSSE := func() {
@@ -502,10 +508,29 @@ func (m *Manager) httpClientForLink(out config.PeerOutboundConfig) (*http.Client
 //  1. GET /peer/v1/state (side-channel with full quota/backoff/multi-hop/session coordination)
 //  2. If side-channel is unavailable or incompatible: automatic native fallback via GET /v1/models
 //     (or GET /v1beta/models / configured fallback-models), with periodic side-channel re-probing.
+func (m *Manager) syncLinkInitial(ctx context.Context, link *peerLinkState) {
+	if m == nil || link == nil {
+		return
+	}
+	link.syncMu.Lock()
+	defer link.syncMu.Unlock()
+	if link.syncedOnce {
+		return
+	}
+	m.syncLinkOnceLocked(ctx, link)
+}
+
 func (m *Manager) syncLinkOnce(ctx context.Context, link *peerLinkState) {
 	if m == nil || link == nil {
 		return
 	}
+	link.syncMu.Lock()
+	defer link.syncMu.Unlock()
+	m.syncLinkOnceLocked(ctx, link)
+}
+
+func (m *Manager) syncLinkOnceLocked(ctx context.Context, link *peerLinkState) {
+	defer func() { link.syncedOnce = true }()
 	outCfg := link.cfg
 	now := m.now()
 
@@ -995,6 +1020,8 @@ func (m *Manager) recomputeRoutes() {
 	if m == nil {
 		return
 	}
+	m.recomputeMu.Lock()
+	defer m.recomputeMu.Unlock()
 	now := m.now()
 
 	m.mu.Lock()

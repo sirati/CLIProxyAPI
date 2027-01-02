@@ -25,6 +25,7 @@ var (
 	localWaiting bool
 	// localGen ends a background retry once the store is reconfigured.
 	localGen          uint64
+	localRetryDones   []chan struct{}
 	openBoltStoreFunc = func(path string, opts ...BoltStoreOption) (*BoltStore, error) {
 		return openBoltStore(path, localOpenTimeout, opts...)
 	}
@@ -48,12 +49,12 @@ func RegisterHomeProvider(fn func() (KVClient, bool, error)) func() (KVClient, b
 
 // ConfigureLocal enables, reconfigures, or disables the local bbolt-backed KV store.
 func ConfigureLocal(enabled bool, rawPath string, opts ...BoltStoreOption) error {
+	if !enabled {
+		return ShutdownLocal()
+	}
+
 	controllerMu.Lock()
 	defer controllerMu.Unlock()
-
-	if !enabled {
-		return shutdownLocalLocked()
-	}
 
 	desiredConfig := resolveBoltStoreConfig(opts...)
 
@@ -106,8 +107,11 @@ func ConfigureLocal(enabled bool, rawPath string, opts ...BoltStoreOption) error
 		localConfig = desiredConfig
 		localOpts = copiedOpts
 		localWaiting = true
+		done := make(chan struct{})
+		compactLocalRetryDonesLocked()
+		localRetryDones = append(localRetryDones, done)
 		log.Warnf("local kv store %s is locked by another process; using in-memory storage until it is released", resolvedPath)
-		go retryLocal(localGen, resolvedPath, localRetryTimeout, copiedOpts)
+		go retryLocal(localGen, resolvedPath, localRetryTimeout, copiedOpts, done)
 		return nil
 	}
 	if errOpen != nil {
@@ -146,15 +150,36 @@ func ConfigureLocal(enabled bool, rawPath string, opts ...BoltStoreOption) error
 // ShutdownLocal closes any open local BoltStore and resets local KV state to disabled.
 func ShutdownLocal() error {
 	controllerMu.Lock()
-	defer controllerMu.Unlock()
-	return shutdownLocalLocked()
+	dones, errClose := shutdownLocalLocked()
+	controllerMu.Unlock()
+	for _, done := range dones {
+		<-done
+	}
+	return errClose
 }
 
-func shutdownLocalLocked() error {
+func compactLocalRetryDonesLocked() {
+	if len(localRetryDones) == 0 {
+		return
+	}
+	kept := localRetryDones[:0]
+	for _, done := range localRetryDones {
+		select {
+		case <-done:
+		default:
+			kept = append(kept, done)
+		}
+	}
+	localRetryDones = kept
+}
+
+func shutdownLocalLocked() ([]chan struct{}, error) {
 	var errClose error
 	if localStore != nil {
 		errClose = localStore.Close()
 	}
+	dones := localRetryDones
+	localRetryDones = nil
 	localEnabled = false
 	localStore = nil
 	localPath = ""
@@ -163,12 +188,13 @@ func shutdownLocalLocked() error {
 	localErr = nil
 	localWaiting = false
 	localGen++
-	return errClose
+	return dones, errClose
 }
 
 // retryLocal opens a database file held by another process as soon as that
 // process releases it, unless the store was reconfigured in the meantime.
-func retryLocal(gen uint64, path string, lockTimeout time.Duration, opts []BoltStoreOption) {
+func retryLocal(gen uint64, path string, lockTimeout time.Duration, opts []BoltStoreOption, done chan struct{}) {
+	defer close(done)
 	for {
 		store, errOpen := openBoltStore(path, lockTimeout, opts...)
 		controllerMu.Lock()
