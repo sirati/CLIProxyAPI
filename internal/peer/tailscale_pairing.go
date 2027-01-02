@@ -213,9 +213,11 @@ type TailscalePairingOptions struct {
 
 // TailscalePairingManager manages Tailscale device discovery and mutual 6-digit SAS pairing.
 type TailscalePairingManager struct {
-	mu       sync.Mutex
-	opts     TailscalePairingOptions
-	sessions map[string]*tailscalePairSession
+	mu           sync.Mutex
+	opts         TailscalePairingOptions
+	sessions     map[string]*tailscalePairSession
+	cachedSocket string
+	cachedClient *LocalTailscaleClient
 }
 
 // NewTailscalePairingManager constructs a pairing manager.
@@ -239,7 +241,33 @@ func (m *TailscalePairingManager) clientForConfig(cfg *config.Config) TailscaleC
 	if cfg == nil {
 		return nil
 	}
-	return NewLocalTailscaleClient(cfg.Peers.Tailscale.EffectiveSocket())
+	socketPath := strings.TrimSpace(cfg.Peers.Tailscale.EffectiveSocket())
+	m.mu.Lock()
+	if m.cachedClient != nil && m.cachedSocket == socketPath {
+		client := m.cachedClient
+		m.mu.Unlock()
+		return client
+	}
+	old := m.cachedClient
+	created := NewLocalTailscaleClient(socketPath)
+	m.cachedSocket = socketPath
+	m.cachedClient = created
+	m.mu.Unlock()
+	old.Close()
+	return created
+}
+
+// Close releases any cached Tailscale LocalAPI client connections.
+func (m *TailscalePairingManager) Close() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	client := m.cachedClient
+	m.cachedClient = nil
+	m.cachedSocket = ""
+	m.mu.Unlock()
+	client.Close()
 }
 
 func (m *TailscalePairingManager) peerPort(cfg *config.Config) int {

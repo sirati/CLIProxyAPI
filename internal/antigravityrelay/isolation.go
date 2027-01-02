@@ -603,15 +603,17 @@ func LookupSessionBinding(sessionKey string) string {
 	return ""
 }
 
-// RecordConversationBinding persists the active credential for the
-// conversation IDs in body so a restarted agy process resuming a thread lands
-// back on the same healthy account.
-func RecordConversationBinding(body []byte, authID string) {
+// RecordConversationBindingIDs persists the active credential for pre-extracted
+// conversation IDs so callers that already dropped the request body can still
+// keep resumed threads bound to the same healthy account.
+func RecordConversationBindingIDs(cascadeID, rootCascadeID, sessionID, authID string) {
 	authID = strings.TrimSpace(authID)
-	if authID == "" || len(body) == 0 {
+	if authID == "" {
 		return
 	}
-	cascadeID, rootCascadeID, sessionID := ExtractConversationIDs(body)
+	cascadeID = strings.TrimSpace(cascadeID)
+	rootCascadeID = strings.TrimSpace(rootCascadeID)
+	sessionID = strings.TrimSpace(sessionID)
 	for _, key := range conversationBindingKeys(cascadeID, rootCascadeID, sessionID) {
 		isolationMu.Lock()
 		existing, ok := convBindings.Get(key)
@@ -623,6 +625,17 @@ func RecordConversationBinding(body []byte, authID string) {
 			isolationMu.Unlock()
 		}
 	}
+}
+
+// RecordConversationBinding persists the active credential for the
+// conversation IDs in body so a restarted agy process resuming a thread lands
+// back on the same healthy account.
+func RecordConversationBinding(body []byte, authID string) {
+	if strings.TrimSpace(authID) == "" || len(body) == 0 {
+		return
+	}
+	cascadeID, rootCascadeID, sessionID := ExtractConversationIDs(body)
+	RecordConversationBindingIDs(cascadeID, rootCascadeID, sessionID, authID)
 }
 
 // LookupConversationBinding returns the persisted active credential for the
@@ -679,21 +692,34 @@ func conversationBindingKeys(cascadeID, rootCascadeID, sessionID string) []strin
 	return keys
 }
 
-// RecordSuspendedSession writes durable tombstones linking sessionKey and the
-// request's conversation IDs to a terminally suspended credential so neither a
-// proxy restart nor a new agy process resuming the conversation can move it to
-// a healthy account.
-func RecordSuspendedSession(sessionKey string, body []byte, authID string) {
+// RecordSuspendedSessionIDs writes durable tombstones linking sessionKey and
+// pre-extracted conversation IDs to a terminally suspended credential.
+func RecordSuspendedSessionIDs(sessionKey, cascadeID, rootCascadeID, sessionID, authID string) {
 	authID = strings.TrimSpace(authID)
 	if authID == "" {
 		return
 	}
-	for _, key := range suspendedTombstoneKeys(sessionKey, body) {
+	for _, key := range suspendedTombstoneKeysFromIDs(sessionKey, cascadeID, rootCascadeID, sessionID) {
 		isolationMu.Lock()
 		lruSet(suspendedBindings, key, authID)
 		isolationMu.Unlock()
 		kvstore.KVSetJSONBestEffort(context.Background(), suspendedSessionKVPrefix+kvstore.HashKeyPart(key), persistedStringValue{Value: authID}, relayIsolationTTL)
 	}
+}
+
+// RecordSuspendedSession writes durable tombstones linking sessionKey and the
+// request's conversation IDs to a terminally suspended credential so neither a
+// proxy restart nor a new agy process resuming the conversation can move it to
+// a healthy account.
+func RecordSuspendedSession(sessionKey string, body []byte, authID string) {
+	if strings.TrimSpace(authID) == "" {
+		return
+	}
+	var cascadeID, rootCascadeID, sessionID string
+	if len(body) > 0 {
+		cascadeID, rootCascadeID, sessionID = ExtractConversationIDs(body)
+	}
+	RecordSuspendedSessionIDs(sessionKey, cascadeID, rootCascadeID, sessionID, authID)
 }
 
 // LookupSuspendedAuths returns the distinct credential IDs that have a ban
@@ -777,24 +803,32 @@ func LookupSuspendedAuthIDsBySessionOrID(sessionKey, rawID string) []string {
 	return out
 }
 
-func suspendedTombstoneKeys(sessionKey string, body []byte) []string {
+func suspendedTombstoneKeysFromIDs(sessionKey, cascadeID, rootCascadeID, sessionID string) []string {
 	keys := make([]string, 0, 4)
 	if sk := strings.TrimSpace(sessionKey); sk != "" {
 		keys = append(keys, "session_key:"+sk)
 	}
-	if len(body) > 0 {
-		cascadeID, rootCascadeID, sessionID := ExtractConversationIDs(body)
-		if cascadeID != "" {
-			keys = append(keys, "cascade:"+cascadeID)
-		}
-		if rootCascadeID != "" && rootCascadeID != cascadeID {
-			keys = append(keys, "root:"+rootCascadeID)
-		}
-		if sessionID != "" {
-			keys = append(keys, "session:"+sessionID)
-		}
+	cascadeID = strings.TrimSpace(cascadeID)
+	rootCascadeID = strings.TrimSpace(rootCascadeID)
+	sessionID = strings.TrimSpace(sessionID)
+	if cascadeID != "" {
+		keys = append(keys, "cascade:"+cascadeID)
+	}
+	if rootCascadeID != "" && rootCascadeID != cascadeID {
+		keys = append(keys, "root:"+rootCascadeID)
+	}
+	if sessionID != "" {
+		keys = append(keys, "session:"+sessionID)
 	}
 	return keys
+}
+
+func suspendedTombstoneKeys(sessionKey string, body []byte) []string {
+	var cascadeID, rootCascadeID, sessionID string
+	if len(body) > 0 {
+		cascadeID, rootCascadeID, sessionID = ExtractConversationIDs(body)
+	}
+	return suspendedTombstoneKeysFromIDs(sessionKey, cascadeID, rootCascadeID, sessionID)
 }
 
 type persistedSwitchoverGate struct {
@@ -818,20 +852,27 @@ func CeilTimeToSecond(t time.Time) time.Time {
 	return truncated
 }
 
-func switchoverGateKeys(sessionKey string, body []byte) []string {
+func switchoverGateKeysFromIDs(sessionKey, cascadeID, sessionID string) []string {
 	keys := make([]string, 0, 3)
 	if sk := strings.TrimSpace(sessionKey); sk != "" {
 		keys = append(keys, "session_key:"+sk)
 	}
-	if len(body) > 0 {
-		cascadeID, _, sessionID := ExtractConversationIDs(body)
-		if cascadeID != "" {
-			keys = append(keys, "cascade:"+cascadeID)
-		} else if len(keys) == 0 && sessionID != "" {
-			keys = append(keys, "session:"+sessionID)
-		}
+	cascadeID = strings.TrimSpace(cascadeID)
+	sessionID = strings.TrimSpace(sessionID)
+	if cascadeID != "" {
+		keys = append(keys, "cascade:"+cascadeID)
+	} else if len(keys) == 0 && sessionID != "" {
+		keys = append(keys, "session:"+sessionID)
 	}
 	return keys
+}
+
+func switchoverGateKeys(sessionKey string, body []byte) []string {
+	var cascadeID, sessionID string
+	if len(body) > 0 {
+		cascadeID, _, sessionID = ExtractConversationIDs(body)
+	}
+	return switchoverGateKeysFromIDs(sessionKey, cascadeID, sessionID)
 }
 
 // LookupSwitchoverGate returns the stored switchover deadline for (sessionKey,
@@ -982,10 +1023,10 @@ func EnsureSwitchoverGate(sessionKey string, body []byte, fromAuthID string, now
 	return readyAt
 }
 
-// ClearSwitchoverGate removes any active or elapsed switchover gate for
-// (sessionKey, body), for example after a session succeeds on a credential.
-func ClearSwitchoverGate(sessionKey string, body []byte) {
-	keys := switchoverGateKeys(sessionKey, body)
+// ClearSwitchoverGateIDs removes any active or elapsed switchover gate for
+// pre-extracted (sessionKey, cascadeID, sessionID).
+func ClearSwitchoverGateIDs(sessionKey, cascadeID, sessionID string) {
+	keys := switchoverGateKeysFromIDs(sessionKey, cascadeID, sessionID)
 	if len(keys) == 0 {
 		return
 	}
@@ -1007,6 +1048,16 @@ func ClearSwitchoverGate(sessionKey string, body []byte) {
 	if deletedMem || (kvMode && deletedKV > 0) {
 		notifyAvailabilityChange()
 	}
+}
+
+// ClearSwitchoverGate removes any active or elapsed switchover gate for
+// (sessionKey, body), for example after a session succeeds on a credential.
+func ClearSwitchoverGate(sessionKey string, body []byte) {
+	var cascadeID, sessionID string
+	if len(body) > 0 {
+		cascadeID, _, sessionID = ExtractConversationIDs(body)
+	}
+	ClearSwitchoverGateIDs(sessionKey, cascadeID, sessionID)
 }
 
 type persistedGenerateBinding struct {
@@ -1032,37 +1083,43 @@ func decodeGenerateBinding(raw string) (persistedGenerateBinding, bool) {
 	return persistedGenerateBinding{Value: raw}, true
 }
 
-func generateBindingKeys(sessionKey string, body []byte, includeRoot bool) []string {
+func generateBindingKeysFromIDs(sessionKey, cascadeID, rootCascadeID, sessionID string, includeRoot bool) []string {
 	keys := make([]string, 0, 4)
 	if sk := strings.TrimSpace(sessionKey); sk != "" {
 		keys = append(keys, "session_key:"+sk)
 	}
-	if len(body) > 0 {
-		cascadeID, rootCascadeID, sessionID := ExtractConversationIDs(body)
-		if cascadeID != "" {
-			keys = append(keys, "cascade:"+cascadeID)
-		}
-		if includeRoot && rootCascadeID != "" && rootCascadeID != cascadeID {
-			keys = append(keys, "cascade:"+rootCascadeID)
-		}
-		if cascadeID == "" && sessionID != "" {
-			keys = append(keys, "session:"+sessionID)
-		}
+	cascadeID = strings.TrimSpace(cascadeID)
+	rootCascadeID = strings.TrimSpace(rootCascadeID)
+	sessionID = strings.TrimSpace(sessionID)
+	if cascadeID != "" {
+		keys = append(keys, "cascade:"+cascadeID)
+	}
+	if includeRoot && rootCascadeID != "" && rootCascadeID != cascadeID {
+		keys = append(keys, "cascade:"+rootCascadeID)
+	}
+	if cascadeID == "" && sessionID != "" {
+		keys = append(keys, "session:"+sessionID)
 	}
 	return keys
 }
 
-// RecordGenerateBinding records that (sessionKey, body) completed a generate
-// call on authID at time at. Switchover cooldown only pauses sessions that
-// generated on the exhausted account within the cooldown window; brand-new
-// sessions and threads already idle longer than the cooldown fail over
-// immediately.
-func RecordGenerateBinding(sessionKey string, body []byte, authID string, at time.Time) {
+func generateBindingKeys(sessionKey string, body []byte, includeRoot bool) []string {
+	var cascadeID, rootCascadeID, sessionID string
+	if len(body) > 0 {
+		cascadeID, rootCascadeID, sessionID = ExtractConversationIDs(body)
+	}
+	return generateBindingKeysFromIDs(sessionKey, cascadeID, rootCascadeID, sessionID, includeRoot)
+}
+
+// RecordGenerateBindingIDs records that a generate call identified by
+// pre-extracted (sessionKey, cascadeID, rootCascadeID, sessionID) completed on
+// authID at time at.
+func RecordGenerateBindingIDs(sessionKey, cascadeID, rootCascadeID, sessionID, authID string, at time.Time) {
 	authID = strings.TrimSpace(authID)
 	if authID == "" {
 		return
 	}
-	keys := generateBindingKeys(sessionKey, body, false)
+	keys := generateBindingKeysFromIDs(sessionKey, cascadeID, rootCascadeID, sessionID, false)
 	if len(keys) == 0 {
 		return
 	}
@@ -1099,6 +1156,22 @@ func RecordGenerateBinding(sessionKey string, body []byte, authID string, at tim
 			kvstore.KVSetJSONBestEffort(ctx, generateBindingKVPrefix+kvstore.HashKeyPart(key), record, relayIsolationTTL)
 		}
 	}
+}
+
+// RecordGenerateBinding records that (sessionKey, body) completed a generate
+// call on authID at time at. Switchover cooldown only pauses sessions that
+// generated on the exhausted account within the cooldown window; brand-new
+// sessions and threads already idle longer than the cooldown fail over
+// immediately.
+func RecordGenerateBinding(sessionKey string, body []byte, authID string, at time.Time) {
+	if strings.TrimSpace(authID) == "" {
+		return
+	}
+	var cascadeID, rootCascadeID, sessionID string
+	if len(body) > 0 {
+		cascadeID, rootCascadeID, sessionID = ExtractConversationIDs(body)
+	}
+	RecordGenerateBindingIDs(sessionKey, cascadeID, rootCascadeID, sessionID, authID, at)
 }
 
 // LookupGenerateBinding reports whether (sessionKey, body) previously completed

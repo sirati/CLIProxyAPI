@@ -2565,3 +2565,154 @@ func TestAntigravityRelay_ModelHintPreventsAuxiliaryFlashLiteFreeTierPingPong(t 
 		t.Fatalf("upstream tokens = %v, want all three calls on token-paid", got)
 	}
 }
+
+type relayResultBodyCheckHook struct {
+	auth.NoopHook
+	mu         sync.Mutex
+	results    []auth.Result
+	recordedCh chan auth.Result
+}
+
+func (h *relayResultBodyCheckHook) OnResult(_ context.Context, res auth.Result) {
+	h.mu.Lock()
+	h.results = append(h.results, res)
+	h.mu.Unlock()
+	select {
+	case h.recordedCh <- res:
+	default:
+	}
+}
+
+func TestAntigravityRelayStreamReleasesRequestBodyAfter200WhilePreservingBindingsAndRetries(t *testing.T) {
+	antigravityrelay.ResetIsolationForTest()
+	t.Cleanup(antigravityrelay.ResetIsolationForTest)
+
+	const (
+		cascadeID     = "11111111-2222-4333-8444-555555555555"
+		rootCascadeID = "22222222-3333-4444-8555-666666666666"
+		sessionID     = "sess-release-test-123"
+	)
+	largePrompt := strings.Repeat("Z", 128<<10)
+	reqBody := `{"model":"` + relayModel + `","request":{"contents":[{"role":"user","parts":[{"text":"` + largePrompt + `"}]}],"sessionId":"` + sessionID + `","labels":{"cascade_id":"` + cascadeID + `","root_cascade_id":"` + rootCascadeID + `"}}}`
+
+	chunk1Sent := make(chan struct{})
+	finishStream := make(chan struct{})
+	var auth2Body atomic.Value
+
+	upstream := newFakeCloudCode(t, func(w http.ResponseWriter, call upstreamCall) {
+		if call.Token == "token-1" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"error":{"code":500,"status":"INTERNAL","message":"transient upstream 500"}}`)
+			return
+		}
+		auth2Body.Store(call.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"part1\"}]}}]}}\n\n")
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		close(chunk1Sent)
+		<-finishStream
+		_, _ = io.WriteString(w, "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"part2\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":10,\"totalTokenCount\":30}}}\n\n")
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	})
+
+	rt := newRelayFixture(t, upstream, relayFixtureOptions{
+		credentials: []*auth.Auth{
+			relayCredential("ag-1", "a1@example.com", "token-1"),
+			relayCredential("ag-2", "a2@example.com", "token-2"),
+		},
+	})
+
+	hook := &relayResultBodyCheckHook{recordedCh: make(chan auth.Result, 4)}
+	unhook := rt.manager.AddHook(hook)
+	t.Cleanup(unhook)
+
+	req, errReq := http.NewRequest(http.MethodPost, rt.proxy.URL+"/agy/inst-body-release/v1internal:streamGenerateContent?alt=sse", strings.NewReader(reqBody))
+	if errReq != nil {
+		t.Fatal(errReq)
+	}
+	req.Header.Set("Authorization", "Bearer "+relayToken)
+	req.Header.Set("User-Agent", relayUA165)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, errDo := http.DefaultClient.Do(req)
+	if errDo != nil {
+		t.Fatalf("stream request failed: %v", errDo)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		rawErr, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, want 200; body=%s", resp.StatusCode, string(rawErr))
+	}
+
+	// Wait until chunk 1 has been sent by Auth 2 and read by the client.
+	select {
+	case <-chunk1Sent:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Auth 2 chunk 1")
+	}
+	reader := bufio.NewReader(resp.Body)
+	firstLine, errRead := reader.ReadString('\n')
+	if errRead != nil || !strings.Contains(firstLine, "part1") {
+		t.Fatalf("first streamed line = %q err=%v, want part1", firstLine, errRead)
+	}
+
+	// Verify Auth 2 received the full original request body after Auth 1 failed with 500.
+	gotAuth2Body, _ := auth2Body.Load().(string)
+	if !strings.Contains(gotAuth2Body, largePrompt) {
+		t.Fatalf("Auth 2 retry did not receive full request body (len=%d)", len(gotAuth2Body))
+	}
+
+	// Release stream EOF and drain to completion.
+	close(finishStream)
+	rest, errRest := io.ReadAll(reader)
+	if errRest != nil {
+		t.Fatalf("drain stream remainder: %v", errRest)
+	}
+	if !strings.Contains(string(rest), "part2") {
+		t.Fatalf("missing part2 in stream remainder: %q", string(rest))
+	}
+
+	// Wait for the successful streaming Result hook for ag-2 and verify that
+	// opts.Passthrough.Body was already nil while cached IDs were preserved.
+	var successRes *auth.Result
+	deadline := time.After(3 * time.Second)
+	for successRes == nil {
+		select {
+		case res := <-hook.recordedCh:
+			if res.AuthID == "ag-2" && res.Success {
+				r := res
+				successRes = &r
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for ag-2 success OnResult hook")
+		}
+	}
+	if successRes.Options.Passthrough == nil {
+		t.Fatal("expected non-nil Passthrough metadata on streaming Result")
+	}
+	if len(successRes.Options.Passthrough.Body) != 0 {
+		t.Fatalf("expected streaming Result Passthrough.Body to be released, got %d bytes", len(successRes.Options.Passthrough.Body))
+	}
+	if successRes.Options.Passthrough.CascadeID != cascadeID ||
+		successRes.Options.Passthrough.RootCascadeID != rootCascadeID ||
+		successRes.Options.Passthrough.SessionID != sessionID {
+		t.Fatalf("unexpected cached IDs on Passthrough: cascade=%q root=%q session=%q",
+			successRes.Options.Passthrough.CascadeID,
+			successRes.Options.Passthrough.RootCascadeID,
+			successRes.Options.Passthrough.SessionID)
+	}
+
+	// Verify conversation and generate bindings were still recorded accurately for ag-2!
+	if gotBound := antigravityrelay.LookupConversationBindingByID(cascadeID); gotBound != "ag-2" {
+		t.Fatalf("LookupConversationBindingByID(%s) = %q, want ag-2", cascadeID, gotBound)
+	}
+	if gotAuth, _, okGen := antigravityrelay.LookupLatestGenerateBinding("", []byte(reqBody)); !okGen || gotAuth != "ag-2" {
+		t.Fatalf("LookupLatestGenerateBinding = (%q, %v), want (ag-2, true)", gotAuth, okGen)
+	}
+}

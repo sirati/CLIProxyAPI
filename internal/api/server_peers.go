@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/peer"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
@@ -331,6 +332,13 @@ func (s *Server) handlePeerEvents(c *gin.Context) {
 		return
 	}
 
+	frozenCh := handoff.FrozenCh()
+	if handoff.Frozen() {
+		_ = handoff.NoteFrozen(c.Request.Context())
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "proxy is restarting"})
+		return
+	}
+
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Header("Connection", "keep-alive")
@@ -389,6 +397,8 @@ func (s *Server) handlePeerEvents(c *gin.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-frozenCh:
 			return
 		case <-ticker.C:
 			if _, errWrite := c.Writer.Write([]byte(": keep-alive\n\n")); errWrite != nil {

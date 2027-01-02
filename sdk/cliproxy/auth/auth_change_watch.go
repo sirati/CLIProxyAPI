@@ -83,6 +83,20 @@ func (m *Manager) NotifyAvailabilityChanged() {
 	m.mu.RUnlock()
 }
 
+// CloseAvailabilityWatchers closes and removes all active availability watch
+// subscribers (used on handoff freeze so SSE watch handlers unwind cleanly).
+func (m *Manager) CloseAvailabilityWatchers() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	for ch := range m.availabilityWatchers {
+		delete(m.availabilityWatchers, ch)
+		close(ch)
+	}
+	m.mu.Unlock()
+}
+
 // Caller holds m.mu (read or write). Never blocks.
 func (m *Manager) notifyAvailabilityChangeLocked() {
 	for changes := range m.availabilityWatchers {

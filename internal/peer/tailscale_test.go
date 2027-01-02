@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -273,5 +275,145 @@ func TestTailscaleMutualSASPairingFlow(t *testing.T) {
 	}
 	if d := mgrB.Discover(ctx); d.Peers[0].PairSession != nil {
 		t.Fatalf("expected B session cleared after cancel, got %+v", d.Peers[0].PairSession)
+	}
+}
+
+func startUnixStatusServer(t *testing.T, name string) (sockPath string, opened *atomic.Int32, closedCh chan struct{}) {
+	t.Helper()
+	sockPath = filepath.Join(t.TempDir(), name)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix %s: %v", sockPath, err)
+	}
+	opened = &atomic.Int32{}
+	closedCh = make(chan struct{}, 8)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"BackendState": "Running",
+			"Self": {"ID":"node-self","HostName":"papa","DNSName":"papa.tail.ts.net.","TailscaleIPs":["100.64.0.1"],"OS":"linux","Online":true},
+			"Peer": {}
+		}`))
+	}))
+	srv.Listener = ln
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			opened.Add(1)
+		case http.StateClosed:
+			select {
+			case closedCh <- struct{}{}:
+			default:
+			}
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return sockPath, opened, closedCh
+}
+
+func TestLocalTailscaleClientTransportSettingsAndClose(t *testing.T) {
+	sockPath, opened, closedCh := startUnixStatusServer(t, "tailscaled.sock")
+
+	client := NewLocalTailscaleClient(sockPath)
+	defer client.Close()
+
+	if client.transport == nil {
+		t.Fatal("expected non-nil transport on LocalTailscaleClient")
+	}
+	if client.transport.IdleConnTimeout != 30*time.Second {
+		t.Fatalf("IdleConnTimeout = %v, want 30s", client.transport.IdleConnTimeout)
+	}
+	if client.transport.MaxIdleConns != 2 || client.transport.MaxIdleConnsPerHost != 2 {
+		t.Fatalf("MaxIdleConns=%d MaxIdleConnsPerHost=%d, want 2/2", client.transport.MaxIdleConns, client.transport.MaxIdleConnsPerHost)
+	}
+
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		if _, err := client.Status(ctx); err != nil {
+			t.Fatalf("Status call %d failed: %v", i+1, err)
+		}
+	}
+	if got := opened.Load(); got != 1 {
+		t.Fatalf("opened Unix connections = %d, want 1 (keep-alive reuse)", got)
+	}
+
+	client.Close()
+	select {
+	case <-closedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for idle Unix connection to close after client.Close()")
+	}
+}
+
+func TestTailscalePairingManagerCachesAndClosesClient(t *testing.T) {
+	sockA, openedA, closedA := startUnixStatusServer(t, "tailscaled-a.sock")
+	sockB, openedB, closedB := startUnixStatusServer(t, "tailscaled-b.sock")
+
+	var cfgMu sync.RWMutex
+	activeCfg := &config.Config{
+		Peers: config.PeersConfig{
+			Tailscale: config.PeersTailscaleConfig{
+				Enabled:  true,
+				Socket:   sockA,
+				PeerPort: 8318,
+			},
+		},
+	}
+
+	mgr := NewTailscalePairingManager(TailscalePairingOptions{
+		ServerID: func() string { return "srv-cache-test" },
+		Config: func() *config.Config {
+			cfgMu.RLock()
+			defer cfgMu.RUnlock()
+			return activeCfg
+		},
+	})
+	defer mgr.Close()
+
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		info, err := mgr.LocalInfo(ctx)
+		if err != nil {
+			t.Fatalf("LocalInfo call %d on sockA failed: %v", i+1, err)
+		}
+		if info.NodeID != "node-self" {
+			t.Fatalf("NodeID = %q, want node-self", info.NodeID)
+		}
+	}
+	if got := openedA.Load(); got != 1 {
+		t.Fatalf("sockA opened connections = %d, want 1", got)
+	}
+
+	cfgMu.Lock()
+	activeCfg = &config.Config{
+		Peers: config.PeersConfig{
+			Tailscale: config.PeersTailscaleConfig{
+				Enabled:  true,
+				Socket:   sockB,
+				PeerPort: 8318,
+			},
+		},
+	}
+	cfgMu.Unlock()
+
+	if _, err := mgr.LocalInfo(ctx); err != nil {
+		t.Fatalf("LocalInfo on sockB failed: %v", err)
+	}
+	select {
+	case <-closedA:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for sockA connection to close on socket switch")
+	}
+	if got := openedB.Load(); got != 1 {
+		t.Fatalf("sockB opened connections = %d, want 1", got)
+	}
+
+	mgr.Close()
+	select {
+	case <-closedB:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for sockB connection to close on mgr.Close()")
 	}
 }

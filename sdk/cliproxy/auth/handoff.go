@@ -45,6 +45,7 @@ func (m *Manager) FreezeForHandoff() (thaw func(ctx context.Context, refreshInte
 	m.mu.RUnlock()
 	m.StopAutoRefresh()
 	m.StopUsageGuard()
+	m.CloseAvailabilityWatchers()
 	m.SetStore(nil)
 	m.SetCooldownStateStore(nil)
 	return func(ctx context.Context, refreshInterval time.Duration) {

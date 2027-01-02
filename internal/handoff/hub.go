@@ -24,10 +24,22 @@ type Sink interface {
 }
 
 var (
-	frozen atomic.Bool
-	sinkMu sync.RWMutex
-	sink   Sink
+	frozen     atomic.Bool
+	frozenChMu sync.Mutex
+	frozenCh   = make(chan struct{})
+	sinkMu     sync.RWMutex
+	sink       Sink
 )
+
+// FrozenCh returns a channel that is closed when this process freezes for
+// handoff. If the process is already frozen, the returned channel is already
+// closed. Callers need no unregister callback and allocate nothing per wait.
+func FrozenCh() <-chan struct{} {
+	frozenChMu.Lock()
+	ch := frozenCh
+	frozenChMu.Unlock()
+	return ch
+}
 
 // Freeze makes this process dead to decisions: from now on Frozen is true and
 // everything transferable goes to s.
@@ -35,13 +47,21 @@ func Freeze(s Sink) {
 	sinkMu.Lock()
 	sink = s
 	sinkMu.Unlock()
-	frozen.Store(true)
+	frozenChMu.Lock()
+	if !frozen.Swap(true) {
+		close(frozenCh)
+	}
+	frozenChMu.Unlock()
 	notifyFrozen()
 }
 
 // Unfreeze undoes Freeze when the new process failed before taking over.
 func Unfreeze() {
-	frozen.Store(false)
+	frozenChMu.Lock()
+	if frozen.Swap(false) {
+		frozenCh = make(chan struct{})
+	}
+	frozenChMu.Unlock()
 	sinkMu.Lock()
 	sink = nil
 	sinkMu.Unlock()

@@ -15,6 +15,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/localmodels"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
@@ -633,5 +634,104 @@ func TestLocalModelsProviderCatalogsAndClaudeCodeExecution(t *testing.T) {
 	}
 	if !sawChunk {
 		t.Fatal("expected local-gateway-ok in /v1/messages SSE response")
+	}
+}
+
+func TestLocalModelsWatchExitsOnHandoffFreezeAndManagerStop(t *testing.T) {
+	handoff.Unfreeze()
+	t.Cleanup(handoff.Unfreeze)
+
+	openWatch := func(t *testing.T, f *localModelsTestFixture) (*http.Response, *bufio.Reader) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		t.Cleanup(cancel)
+		req, errReq := http.NewRequestWithContext(ctx, http.MethodGet, f.httpServer.URL+"/v8/management/local/models?watch=true", nil)
+		if errReq != nil {
+			t.Fatal(errReq)
+		}
+		req.Header.Set("Authorization", "Bearer "+f.managementSecret)
+		resp, errDo := http.DefaultClient.Do(req)
+		if errDo != nil {
+			t.Fatalf("GET /v8/management/local/models?watch=true: %v", errDo)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("watch status = %d, want 200", resp.StatusCode)
+		}
+		reader := bufio.NewReader(resp.Body)
+		var sawSnapshot bool
+		for {
+			line, errRead := reader.ReadString('\n')
+			if errRead != nil {
+				t.Fatalf("read initial snapshot: %v", errRead)
+			}
+			if strings.HasPrefix(line, "event: snapshot") {
+				sawSnapshot = true
+			}
+			if strings.TrimSpace(line) == "" && sawSnapshot {
+				break
+			}
+		}
+		return resp, reader
+	}
+
+	// Sub-case 1: handoff.Freeze(nil) closes active SSE watch cleanly and rejects new watches with 503 + HitFrozen.
+	f1 := newLocalModelsTestFixture(t)
+	_, reader1 := openWatch(t, f1)
+	eofCh1 := make(chan error, 1)
+	go func() {
+		for {
+			_, errRead := reader1.ReadString('\n')
+			if errRead != nil {
+				eofCh1 <- errRead
+				return
+			}
+		}
+	}()
+	handoff.Freeze(nil)
+	select {
+	case errEOF := <-eofCh1:
+		if errEOF == nil {
+			t.Fatal("expected EOF after handoff.Freeze")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("local models SSE stream did not exit promptly after handoff.Freeze")
+	}
+
+	frozenCtx, marker := handoff.WithRequestMarker(context.Background())
+	rec := httptest.NewRecorder()
+	frozenReq := httptest.NewRequest(http.MethodGet, "/v8/management/local/models?watch=true", nil).WithContext(frozenCtx)
+	frozenReq.RemoteAddr = "127.0.0.1:12345"
+	frozenReq.Header.Set("Authorization", "Bearer "+f1.managementSecret)
+	f1.server.Handler().ServeHTTP(rec, frozenReq)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("frozen local models watch status = %d, want 503", rec.Code)
+	}
+	if !marker.HitFrozen() {
+		t.Fatal("expected frozen local models watch to mark RequestMarker.HitFrozen()")
+	}
+
+	// Sub-case 2: localModels.Stop() closes m.watchers and terminates active SSE cleanly even without Freeze.
+	handoff.Unfreeze()
+	f2 := newLocalModelsTestFixture(t)
+	_, reader2 := openWatch(t, f2)
+	eofCh2 := make(chan error, 1)
+	go func() {
+		for {
+			_, errRead := reader2.ReadString('\n')
+			if errRead != nil {
+				eofCh2 <- errRead
+				return
+			}
+		}
+	}()
+	f2.localMgr.Stop()
+	select {
+	case errEOF := <-eofCh2:
+		if errEOF == nil {
+			t.Fatal("expected EOF after localModels.Stop")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("local models SSE stream did not exit promptly after localModels.Stop")
 	}
 }

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/peer"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
@@ -524,5 +526,136 @@ func TestManagementV8PeersCRUD(t *testing.T) {
 	resp, raw = doMgmt(http.MethodDelete, "/v8/management/peers/inbound/laptop", nil)
 	if resp.StatusCode != http.StatusOK || strings.Contains(string(raw), "My Laptop") {
 		t.Fatalf("DELETE inbound peer unexpected (%d): %s", resp.StatusCode, string(raw))
+	}
+}
+
+func TestPeerEventsSSEExitsOnHandoffFreezeAndManagerStop(t *testing.T) {
+	handoff.Unfreeze()
+	t.Cleanup(handoff.Unfreeze)
+
+	openEvents := func(t *testing.T, node *testPeerNode, token string) *bufio.Reader {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		t.Cleanup(cancel)
+		req, errReq := http.NewRequestWithContext(ctx, http.MethodGet, node.httpSrv.URL+"/peer/v1/events", nil)
+		if errReq != nil {
+			t.Fatal(errReq)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, errDo := http.DefaultClient.Do(req)
+		if errDo != nil {
+			t.Fatalf("GET /peer/v1/events: %v", errDo)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("peer events status = %d, want 200", resp.StatusCode)
+		}
+		reader := bufio.NewReader(resp.Body)
+		var sawState bool
+		for {
+			line, errRead := reader.ReadString('\n')
+			if errRead != nil {
+				t.Fatalf("read initial peer state event: %v", errRead)
+			}
+			if strings.HasPrefix(line, "event: state") {
+				sawState = true
+			}
+			if strings.TrimSpace(line) == "" && sawState {
+				break
+			}
+		}
+		return reader
+	}
+
+	makeNode := func(t *testing.T) *testPeerNode {
+		t.Helper()
+		cfg := &config.Config{
+			ServerID: "peer-events-freeze-node",
+			Peers: config.PeersConfig{
+				Inbound: []config.PeerInboundConfig{
+					{ID: "peer-client", Token: "cpapeer_test_events_token"},
+				},
+			},
+		}
+		return newTestPeerNode(t, cfg, nil)
+	}
+
+	// Sub-case 1: handoff.Freeze(nil) ends active /peer/v1/events SSE cleanly and rejects new ones with 503 + HitFrozen.
+	node1 := makeNode(t)
+	reader1 := openEvents(t, node1, "cpapeer_test_events_token")
+	eofCh1 := make(chan error, 1)
+	go func() {
+		for {
+			_, errRead := reader1.ReadString('\n')
+			if errRead != nil {
+				eofCh1 <- errRead
+				return
+			}
+		}
+	}()
+	handoff.Freeze(nil)
+	select {
+	case errEOF := <-eofCh1:
+		if errEOF == nil {
+			t.Fatal("expected EOF after handoff.Freeze")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("peer events SSE stream did not exit promptly after handoff.Freeze")
+	}
+
+	frozenCtx, marker := handoff.WithRequestMarker(context.Background())
+	rec := httptest.NewRecorder()
+	frozenReq := httptest.NewRequest(http.MethodGet, "/peer/v1/events", nil).WithContext(frozenCtx)
+	frozenReq.Header.Set("Authorization", "Bearer cpapeer_test_events_token")
+	node1.srv.Handler().ServeHTTP(rec, frozenReq)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("frozen peer events status = %d, want 503", rec.Code)
+	}
+	if !marker.HitFrozen() {
+		t.Fatal("expected frozen peer events request to mark RequestMarker.HitFrozen()")
+	}
+
+	// Sub-case 2: peerManager.Stop() closes subscribers cleanly even during concurrent NotifyStateChanged broadcasts.
+	handoff.Unfreeze()
+	node2 := makeNode(t)
+	reader2 := openEvents(t, node2, "cpapeer_test_events_token")
+	eofCh2 := make(chan error, 1)
+	go func() {
+		for {
+			_, errRead := reader2.ReadString('\n')
+			if errRead != nil {
+				eofCh2 <- errRead
+				return
+			}
+		}
+	}()
+
+	stopBroadcast := make(chan struct{})
+	var broadcastWG sync.WaitGroup
+	broadcastWG.Add(1)
+	go func() {
+		defer broadcastWG.Done()
+		cfgCopy := node2.srv.getConfig()
+		for {
+			select {
+			case <-stopBroadcast:
+				return
+			default:
+				node2.peerMgr.ApplyConfig(cfgCopy)
+			}
+		}
+	}()
+
+	node2.peerMgr.Stop()
+	close(stopBroadcast)
+	broadcastWG.Wait()
+
+	select {
+	case errEOF := <-eofCh2:
+		if errEOF == nil {
+			t.Fatal("expected EOF after peerManager.Stop")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("peer events SSE stream did not exit promptly after peerManager.Stop")
 	}
 }

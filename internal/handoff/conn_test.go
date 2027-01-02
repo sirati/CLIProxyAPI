@@ -484,3 +484,256 @@ func TestUpstreamWebsocketRelaysAndChains(t *testing.T) {
 		t.Fatalf("upstream saw %d connections", nextID.Load())
 	}
 }
+
+func newLocalTCPPair(t *testing.T) (client, server net.Conn) {
+	t.Helper()
+	ln, errListen := net.Listen("tcp", "127.0.0.1:0")
+	if errListen != nil {
+		t.Fatalf("listen tcp: %v", errListen)
+	}
+	defer func() { _ = ln.Close() }()
+
+	type acceptRes struct {
+		conn net.Conn
+		err  error
+	}
+	accCh := make(chan acceptRes, 1)
+	go func() {
+		c, err := ln.Accept()
+		accCh <- acceptRes{conn: c, err: err}
+	}()
+	client, errDial := net.Dial("tcp", ln.Addr().String())
+	if errDial != nil {
+		t.Fatalf("dial tcp: %v", errDial)
+	}
+	res := <-accCh
+	if res.err != nil {
+		_ = client.Close()
+		t.Fatalf("accept tcp: %v", res.err)
+	}
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = res.conn.Close()
+	})
+	return client, res.conn
+}
+
+func TestConnReleasesRequestBufferOnFirstWriteAndIdle(t *testing.T) {
+	base, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := &wrapListener{Listener: base, conns: make(chan *Conn, 1)}
+	idleCh := make(chan *Conn, 4)
+
+	var (
+		lenBeforeWrite int
+		reqNilAfter    bool
+		capAfter       int
+	)
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			c := ConnFromContext(r.Context())
+			c.mu.Lock()
+			lenBeforeWrite = len(c.request)
+			c.mu.Unlock()
+
+			_, _ = w.Write([]byte("ok"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+
+			c.mu.Lock()
+			reqNilAfter = c.request == nil
+			capAfter = cap(c.request)
+			c.mu.Unlock()
+		}),
+		ConnContext: ConnContext,
+		ConnState: func(conn net.Conn, state http.ConnState) {
+			if c, ok := conn.(*Conn); ok {
+				c.SetHTTPIdle(state == http.StateNew || state == http.StateIdle)
+				if state == http.StateIdle {
+					select {
+					case idleCh <- c:
+					default:
+					}
+				}
+			}
+		},
+	}
+	go func() { _ = server.Serve(wrapped) }()
+	t.Cleanup(func() { _ = server.Close() })
+
+	payload := strings.Repeat("a", 256<<10)
+	client := &http.Client{Transport: &http.Transport{MaxConnsPerHost: 1}}
+	defer client.CloseIdleConnections()
+	resp, errPost := client.Post("http://"+base.Addr().String()+"/big", "text/plain", strings.NewReader(payload))
+	if errPost != nil {
+		t.Fatalf("POST /big: %v", errPost)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if lenBeforeWrite <= 256<<10 {
+		t.Fatalf("len(conn.request) before Write = %d, want > %d", lenBeforeWrite, 256<<10)
+	}
+	if !reqNilAfter || capAfter != 0 {
+		t.Fatalf("conn.request not released on first Write: nil=%v cap=%d", reqNilAfter, capAfter)
+	}
+
+	var conn *Conn
+	select {
+	case conn = <-idleCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for http.StateIdle")
+	}
+
+	conn.mu.Lock()
+	idleReqNil := conn.request == nil
+	idlePendingNil := conn.pending == nil
+	conn.mu.Unlock()
+	if !idleReqNil || !idlePendingNil {
+		t.Fatalf("expected request and pending nil on idle, got reqNil=%v pendingNil=%v", idleReqNil, idlePendingNil)
+	}
+	if !conn.TryDetach() {
+		t.Fatal("TryDetach failed on idle conn after request release")
+	}
+}
+
+func TestConnReleasesRequestOnFirstWritePreservesPipelinedSecondRequest(t *testing.T) {
+	clientRaw, serverRaw := newLocalTCPPair(t)
+	conn := NewConn(serverRaw, ModeHTTPServer, nil)
+
+	req1 := "POST /one HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\none"
+	req2 := "POST /two HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\ntwo"
+	if _, err := clientRaw.Write([]byte(req1 + req2)); err != nil {
+		t.Fatalf("client write pipelined requests: %v", err)
+	}
+
+	buf1 := make([]byte, len(req1))
+	if _, err := io.ReadFull(conn, buf1); err != nil {
+		t.Fatalf("read req1: %v", err)
+	}
+	if string(buf1) != req1 {
+		t.Fatalf("req1 = %q, want %q", string(buf1), req1)
+	}
+
+	// Simulate net/http's 1-byte background read consuming byte 0 of pipelined req2
+	// while Handler 1 is still writing Response 1.
+	firstByteReq2 := make([]byte, 1)
+	if _, err := io.ReadFull(conn, firstByteReq2); err != nil {
+		t.Fatalf("read byte 0 of req2: %v", err)
+	}
+
+	resp1 := "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+	readRespCh := make(chan error, 1)
+	go func() {
+		got := make([]byte, len(resp1))
+		_, err := io.ReadFull(clientRaw, got)
+		readRespCh <- err
+	}()
+	if _, err := conn.Write([]byte(resp1)); err != nil {
+		t.Fatalf("write resp1: %v", err)
+	}
+	if err := <-readRespCh; err != nil {
+		t.Fatalf("client read resp1: %v", err)
+	}
+	conn.SetHTTPIdle(true)
+
+	// Byte 0 of req2 MUST still be preserved in conn.request.
+	conn.mu.Lock()
+	gotPrefix := string(conn.request)
+	conn.mu.Unlock()
+	if gotPrefix != req2[:1] {
+		t.Fatalf("conn.request after resp1 write + SetHTTPIdle = %q, want %q", gotPrefix, req2[:1])
+	}
+
+	// Read remaining bytes of req2 and rerun req2 via TryDetachForRerun + Extract.
+	conn.SetHTTPIdle(false)
+	restReq2 := make([]byte, len(req2)-1)
+	if _, err := io.ReadFull(conn, restReq2); err != nil {
+		t.Fatalf("read remainder of req2: %v", err)
+	}
+	if !conn.TryDetachForRerun() {
+		t.Fatal("TryDetachForRerun refused for pipelined req2")
+	}
+	<-conn.Detached()
+	file, carry, errExtract := conn.Extract()
+	if errExtract != nil {
+		t.Fatalf("Extract pipelined req2: %v", errExtract)
+	}
+	defer func() { _ = file.Close() }()
+	if string(carry) != req2 {
+		t.Fatalf("extracted carry = %q, want full req2 %q", string(carry), req2)
+	}
+	conn.mu.Lock()
+	postReqNil := conn.request == nil
+	postPendingNil := conn.pending == nil
+	conn.mu.Unlock()
+	if !postReqNil || !postPendingNil {
+		t.Fatalf("Extract did not clear buffers: reqNil=%v pendingNil=%v", postReqNil, postPendingNil)
+	}
+}
+
+func TestConnReleasesRequestOnWebSocket101Upgrade(t *testing.T) {
+	clientRaw, serverRaw := newLocalTCPPair(t)
+	conn := NewConn(serverRaw, ModeHTTPServer, nil)
+
+	upgradeReq := "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+	if _, err := clientRaw.Write([]byte(upgradeReq)); err != nil {
+		t.Fatalf("client write upgrade req: %v", err)
+	}
+	buf := make([]byte, len(upgradeReq))
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatalf("read upgrade req: %v", err)
+	}
+	conn.mu.Lock()
+	if len(conn.request) != len(upgradeReq) {
+		conn.mu.Unlock()
+		t.Fatalf("len(conn.request) before 101 = %d, want %d", len(conn.request), len(upgradeReq))
+	}
+	conn.mu.Unlock()
+
+	resp101 := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+	readCh := make(chan error, 1)
+	go func() {
+		got := make([]byte, len(resp101))
+		_, err := io.ReadFull(clientRaw, got)
+		readCh <- err
+	}()
+	if _, err := conn.Write([]byte(resp101)); err != nil {
+		t.Fatalf("write 101: %v", err)
+	}
+	if err := <-readCh; err != nil {
+		t.Fatalf("client read 101: %v", err)
+	}
+
+	if conn.Mode() != ModeWSServer {
+		t.Fatalf("mode after 101 = %v, want ModeWSServer", conn.Mode())
+	}
+	conn.mu.Lock()
+	reqNil := conn.request == nil
+	reqCap := cap(conn.request)
+	conn.mu.Unlock()
+	if !reqNil || reqCap != 0 {
+		t.Fatalf("conn.request not released on 101 upgrade: nil=%v cap=%d", reqNil, reqCap)
+	}
+}
+
+func TestHTTPFramerReleasesOversizedBuffers(t *testing.T) {
+	var f httpFramer
+	bigHeaderVal := strings.Repeat("h", maxRetainedHTTPHeaderCap+4096)
+	req := "POST /chunked HTTP/1.1\r\nHost: x\r\nX-Big: " + bigHeaderVal + "\r\nTransfer-Encoding: chunked\r\n\r\n" +
+		"1;" + strings.Repeat("e", maxRetainedHTTPChunkLineCap+2048) + "\r\na\r\n0\r\n\r\n"
+	f.feed([]byte(req))
+	if !f.atBoundary() || f.requests != 1 {
+		t.Fatalf("framer state after oversized chunked request: atBoundary=%v requests=%d", f.atBoundary(), f.requests)
+	}
+	if cap(f.header) > maxRetainedHTTPHeaderCap {
+		t.Fatalf("header buffer retained oversized cap=%d (> %d)", cap(f.header), maxRetainedHTTPHeaderCap)
+	}
+	if cap(f.chunkLine) > maxRetainedHTTPChunkLineCap {
+		t.Fatalf("chunkLine buffer retained oversized cap=%d (> %d)", cap(f.chunkLine), maxRetainedHTTPChunkLineCap)
+	}
+}

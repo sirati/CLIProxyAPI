@@ -4366,3 +4366,17 @@ func TestHomePiModelsOpenAIGrammarToolsDistinctFromBridgedApplyPatch(t *testing.
 		}
 	}
 }
+
+func TestServerIdleTimeoutConfigured(t *testing.T) {
+	cfg := &proxyconfig.Config{
+		Host: "127.0.0.1",
+		Port: 0,
+	}
+	srv := NewServer(cfg, nil, nil, "")
+	if srv.server == nil {
+		t.Fatal("expected initialized http.Server")
+	}
+	if srv.server.IdleTimeout != serverIdleTimeout {
+		t.Fatalf("s.server.IdleTimeout = %v, want %v", srv.server.IdleTimeout, serverIdleTimeout)
+	}
+}

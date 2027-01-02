@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/localmodels"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -147,6 +148,13 @@ func (h *Handler) GetRouteAvailability(c *gin.Context) {
 		return
 	}
 
+	frozenCh := handoff.FrozenCh()
+	if handoff.Frozen() {
+		_ = handoff.NoteFrozen(c.Request.Context())
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "proxy is restarting"})
+		return
+	}
+
 	changes, unwatch := h.authManager.WatchAvailabilityChanges()
 	defer unwatch()
 	var localChanges <-chan struct{}
@@ -227,6 +235,8 @@ func (h *Handler) GetRouteAvailability(c *gin.Context) {
 	for {
 		select {
 		case <-c.Request.Context().Done():
+			return
+		case <-frozenCh:
 			return
 		case _, open := <-changes:
 			if !open {

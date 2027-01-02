@@ -246,6 +246,7 @@ func (s *Server) reconcilePeerListeners() {
 			Addr:              addr,
 			Handler:           handler,
 			ReadHeaderTimeout: muxSniffDeadline,
+			IdleTimeout:       serverIdleTimeout,
 		}
 		item := &activePeerListener{
 			addr:     addr,
@@ -282,7 +283,13 @@ func (s *Server) StopPeerListeners(ctx context.Context) {
 }
 
 func (s *Server) stopPeerListeners(ctx context.Context) {
-	if s == nil || s.peerListeners == nil {
+	if s == nil {
+		return
+	}
+	if s.tailscalePairing != nil {
+		s.tailscalePairing.Close()
+	}
+	if s.peerListeners == nil {
 		return
 	}
 	g := s.peerListeners

@@ -31,7 +31,11 @@ const (
 	httpTrailer
 )
 
-const maxHeaderBytes = 1 << 20
+const (
+	maxHeaderBytes              = 1 << 20
+	maxRetainedHTTPHeaderCap    = 8 << 10
+	maxRetainedHTTPChunkLineCap = 4 << 10
+)
 
 func (f *httpFramer) atBoundary() bool { return f.state == httpIdle && !f.opaque }
 
@@ -82,7 +86,11 @@ func (f *httpFramer) feed(b []byte) {
 			f.chunkLine = append(f.chunkLine, b[:idx+1]...)
 			b = b[idx+1:]
 			line := strings.TrimRight(string(f.chunkLine), "\r\n")
-			f.chunkLine = f.chunkLine[:0]
+			if cap(f.chunkLine) > maxRetainedHTTPChunkLineCap {
+				f.chunkLine = nil
+			} else {
+				f.chunkLine = f.chunkLine[:0]
+			}
 			f.lineDone(line)
 		}
 	}
@@ -92,6 +100,11 @@ func (f *httpFramer) headerDone() {
 	contentLength := int64(0)
 	chunked := false
 	lines := strings.Split(string(f.header), "\n")
+	if cap(f.header) > maxRetainedHTTPHeaderCap {
+		f.header = nil
+	} else {
+		f.header = f.header[:0]
+	}
 	for _, line := range lines[1:] {
 		name, value, ok := strings.Cut(strings.TrimRight(line, "\r"), ":")
 		if !ok {
@@ -161,4 +174,14 @@ func (f *httpFramer) lineDone(line string) {
 func (f *httpFramer) endRequest() {
 	f.requests++
 	f.state = httpIdle
+	if cap(f.header) > maxRetainedHTTPHeaderCap {
+		f.header = nil
+	} else {
+		f.header = f.header[:0]
+	}
+	if cap(f.chunkLine) > maxRetainedHTTPChunkLineCap {
+		f.chunkLine = nil
+	} else {
+		f.chunkLine = f.chunkLine[:0]
+	}
 }

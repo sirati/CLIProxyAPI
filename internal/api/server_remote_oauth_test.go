@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,23 +18,48 @@ import (
 )
 
 type fakeTailscaleFunnelClient struct {
-	mu          sync.Mutex
-	status      *peer.TailscaleStatus
-	serveCfg    *peer.TailscaleServeConfig
-	etag        string
-	setCalls    int
-	certCalls   int
-	certHost    string
-	certBlockCh chan struct{}
-	certDoneCh  chan string
+	mu             sync.Mutex
+	status         *peer.TailscaleStatus
+	serveCfg       *peer.TailscaleServeConfig
+	etag           string
+	setCalls       int
+	certCalls      int
+	certHost       string
+	certBlockCh    chan struct{}
+	certStartedCh  chan struct{}
+	certCanceledCh chan struct{}
+	certDoneCh     chan string
+	closeCount     atomic.Int32
 }
 
-func (f *fakeTailscaleFunnelClient) EnsureCert(_ context.Context, domain string) error {
+func (f *fakeTailscaleFunnelClient) Close() {
+	f.closeCount.Add(1)
+}
+
+func (f *fakeTailscaleFunnelClient) EnsureCert(ctx context.Context, domain string) error {
 	f.mu.Lock()
 	blockCh := f.certBlockCh
+	startedCh := f.certStartedCh
+	canceledCh := f.certCanceledCh
 	f.mu.Unlock()
+	if startedCh != nil {
+		select {
+		case startedCh <- struct{}{}:
+		default:
+		}
+	}
 	if blockCh != nil {
-		<-blockCh
+		select {
+		case <-blockCh:
+		case <-ctx.Done():
+			if canceledCh != nil {
+				select {
+				case canceledCh <- struct{}{}:
+				default:
+				}
+			}
+			return ctx.Err()
+		}
 	}
 	f.mu.Lock()
 	f.certCalls++
@@ -298,5 +324,168 @@ func TestServerRemoteOAuthWaitsForCapabilitiesBeforeEnablingFunnel(t *testing.T)
 			t.Fatalf("expected Funnel active + cert ready immediately after fast EnsureCert: status=%+v", stReady)
 		}
 		runtime.Gosched()
+	}
+}
+
+func TestServerRemoteOAuthCachesAndClosesFunnelClient(t *testing.T) {
+	cfg := &config.Config{
+		Host:    "127.0.0.1",
+		Port:    8317,
+		AuthDir: t.TempDir(),
+		RemoteOAuth: config.RemoteOAuthConfig{
+			Enabled:             true,
+			Listen:              "127.0.0.1:0",
+			TailscaleFunnel:     true,
+			TailscaleFunnelPort: 443,
+			TailscaleSocket:     "/tmp/ts-sock-1.sock",
+		},
+	}
+
+	srv := NewServer(cfg, nil, nil, "")
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		srv.StopRemoteOAuthListener(ctx)
+	}()
+
+	var created atomic.Int32
+	var clientsMu sync.Mutex
+	var clients []*fakeTailscaleFunnelClient
+
+	makeClient := func(blockCh, startedCh, canceledCh chan struct{}) *fakeTailscaleFunnelClient {
+		return &fakeTailscaleFunnelClient{
+			status: &peer.TailscaleStatus{
+				BackendState: "Running",
+				CertDomains:  []string{"cliproxyapi.tail.ts.net"},
+				Capabilities: []string{"https", "funnel"},
+				Self: &peer.TailscaleDevice{
+					DNSName: "cliproxyapi.tail.ts.net",
+					Online:  true,
+				},
+			},
+			etag:           `"v1"`,
+			certBlockCh:    blockCh,
+			certStartedCh:  startedCh,
+			certCanceledCh: canceledCh,
+			certDoneCh:     make(chan string, 2),
+		}
+	}
+
+	var currentBlockCh chan struct{}
+	var currentStartedCh chan struct{}
+	var currentCanceledCh chan struct{}
+	var factoryMu sync.Mutex
+
+	srv.SetRemoteOAuthFunnelClientFactory(func(socketPath string) peer.TailscaleFunnelClient {
+		created.Add(1)
+		factoryMu.Lock()
+		bCh, sCh, cCh := currentBlockCh, currentStartedCh, currentCanceledCh
+		factoryMu.Unlock()
+		c := makeClient(bCh, sCh, cCh)
+		clientsMu.Lock()
+		clients = append(clients, c)
+		clientsMu.Unlock()
+		return c
+	})
+
+	// 1. Reconcile 5 times with the same socket -> only 1 client created, 0 closed.
+	for i := 0; i < 5; i++ {
+		srv.ReconcileRemoteOAuthListenerNow()
+	}
+	if got := created.Load(); got != 1 {
+		t.Fatalf("factory calls for 5 reconciles on same socket = %d, want 1", got)
+	}
+	clientsMu.Lock()
+	c1 := clients[0]
+	clientsMu.Unlock()
+	if got := c1.closeCount.Load(); got != 0 {
+		t.Fatalf("client 1 closeCount = %d, want 0 while cached", got)
+	}
+
+	// 2. Switch socket path -> new client created, old cached client closed,
+	// and temporary old-socket route cleanup client also closed.
+	cfg2 := cfg.CloneForRuntime()
+	cfg2.RemoteOAuth.TailscaleSocket = "/tmp/ts-sock-2.sock"
+	srv.cfgMu.Lock()
+	srv.cfg = cfg2
+	srv.cfgMu.Unlock()
+	srv.ReconcileRemoteOAuthListenerNow()
+
+	if got := c1.closeCount.Load(); got != 1 {
+		t.Fatalf("client 1 closeCount after socket switch = %d, want 1", got)
+	}
+	clientsMu.Lock()
+	if len(clients) < 2 {
+		clientsMu.Unlock()
+		t.Fatalf("expected at least 2 clients created after socket switch, got %d", len(clients))
+	}
+	c2 := clients[1]
+	extraCleanupClients := append([]*fakeTailscaleFunnelClient(nil), clients[2:]...)
+	clientsMu.Unlock()
+	if got := c2.closeCount.Load(); got != 0 {
+		t.Fatalf("active client 2 closeCount = %d, want 0", got)
+	}
+	for idx, tmp := range extraCleanupClients {
+		if got := tmp.closeCount.Load(); got != 1 {
+			t.Fatalf("temporary cleanup client %d closeCount = %d, want 1", idx, got)
+		}
+	}
+
+	// 3. Disable RemoteOAuth -> cached client 2 is closed and evicted.
+	cfgDisabled := cfg2.CloneForRuntime()
+	cfgDisabled.RemoteOAuth.Enabled = false
+	srv.cfgMu.Lock()
+	srv.cfg = cfgDisabled
+	srv.cfgMu.Unlock()
+	srv.ReconcileRemoteOAuthListenerNow()
+
+	if got := c2.closeCount.Load(); got != 1 {
+		t.Fatalf("client 2 closeCount after disable = %d, want 1", got)
+	}
+
+	// 4. Re-enable with a blocking EnsureCert, then StopRemoteOAuthListener ->
+	// cached client is closed and in-flight EnsureCert context is canceled.
+	blockCh := make(chan struct{})
+	startedCh := make(chan struct{}, 1)
+	canceledCh := make(chan struct{}, 1)
+	factoryMu.Lock()
+	currentBlockCh = blockCh
+	currentStartedCh = startedCh
+	currentCanceledCh = canceledCh
+	factoryMu.Unlock()
+
+	srv.remoteOAuthListener.mu.Lock()
+	srv.remoteOAuthListener.certVerifiedDomain = ""
+	srv.remoteOAuthListener.certAttemptedAt = time.Time{}
+	srv.remoteOAuthListener.mu.Unlock()
+
+	cfgReenabled := cfg2.CloneForRuntime()
+	cfgReenabled.RemoteOAuth.Enabled = true
+	srv.cfgMu.Lock()
+	srv.cfg = cfgReenabled
+	srv.cfgMu.Unlock()
+	srv.ReconcileRemoteOAuthListenerNow()
+
+	select {
+	case <-startedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async EnsureCert to start")
+	}
+
+	clientsMu.Lock()
+	cLast := clients[len(clients)-1]
+	clientsMu.Unlock()
+
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelStop()
+	srv.StopRemoteOAuthListener(stopCtx)
+
+	if got := cLast.closeCount.Load(); got != 1 {
+		t.Fatalf("cached client closeCount after StopRemoteOAuthListener = %d, want 1", got)
+	}
+	select {
+	case <-canceledCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight EnsureCert context cancellation on stop")
 	}
 }

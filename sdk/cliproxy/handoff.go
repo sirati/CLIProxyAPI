@@ -35,6 +35,7 @@ const (
 	handoffReadyTimeout = 2 * time.Minute
 	handoffSweepEvery   = 50 * time.Millisecond
 	handoffRefreshEvery = 15 * time.Minute
+	handoffDrainTimeout = 10 * time.Minute
 )
 
 // HandoffConfig enables seamless upgrades for a service.
@@ -48,6 +49,10 @@ type HandoffConfig struct {
 	// Status receives "ok" or an error once a takeover finished; it is the
 	// pipe the -upgrade command waits on.
 	Status *os.File
+	// DrainTimeout optionally bounds how long the old process waits for
+	// connections and sessions to go idle after handoff before forcing exit.
+	// Zero or negative defaults to handoffDrainTimeout (10 minutes).
+	DrainTimeout time.Duration
 }
 
 type earlyHandoffItem struct {
@@ -531,6 +536,9 @@ func (s *Service) stopBackgroundForHandoff() {
 	if s.peerManager != nil {
 		s.peerManager.Stop()
 	}
+	if s.localModels != nil {
+		s.localModels.Stop()
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if s.server != nil {
@@ -541,20 +549,63 @@ func (s *Service) stopBackgroundForHandoff() {
 	_ = s.shutdownDiscovery()
 }
 
+func (s *Service) effectiveHandoffDrainTimeout() time.Duration {
+	if s != nil && s.handoff.cfg.DrainTimeout > 0 {
+		return s.handoff.cfg.DrainTimeout
+	}
+	return handoffDrainTimeout
+}
+
 // drainAfterHandoff moves every connection over as it goes idle, then waits
-// for the relays and ends this process.
+// for the relays and ends this process. A bounded drain timeout ensures a
+// wedged client can never keep the old process alive indefinitely.
 func (s *Service) drainAfterHandoff(conn *sdkhandoff.Conn) {
+	drainTimeout := s.effectiveHandoffDrainTimeout()
+	ticker := time.NewTicker(handoffSweepEvery)
+	defer ticker.Stop()
+	timer := time.NewTimer(drainTimeout)
+	defer timer.Stop()
+	s.drainAfterHandoffWith(conn, ticker.C, timer.C, drainTimeout, handoff.WaitRelays)
+}
+
+func (s *Service) drainAfterHandoffWith(
+	conn *sdkhandoff.Conn,
+	sweepCh <-chan time.Time,
+	timeoutCh <-chan time.Time,
+	drainTimeout time.Duration,
+	waitRelays func(),
+) (timedOut bool) {
+	checkRemaining := func() (httpRemaining, sessionRemaining int) {
+		if s.server != nil {
+			httpRemaining = s.server.HandoffIdleConns()
+		}
+		sessionRemaining = handoff.HandoffSessions()
+		return httpRemaining, sessionRemaining
+	}
 	for {
-		remaining := s.server.HandoffIdleConns() + handoff.HandoffSessions()
-		if remaining == 0 {
+		httpRem, sessRem := checkRemaining()
+		if httpRem+sessRem == 0 {
 			break
 		}
-		time.Sleep(handoffSweepEvery)
+		select {
+		case <-timeoutCh:
+			timedOut = true
+			log.Warnf("handoff: drain timeout (%s) reached with %d HTTP connection(s) and %d session(s) remaining; forcing exit", drainTimeout, httpRem, sessRem)
+		case <-sweepCh:
+			continue
+		}
+		break
 	}
-	_ = conn.Send(sdkhandoff.Message{Type: sdkhandoff.TypeDone})
-	_ = conn.Close()
-	log.Info("handoff: every connection moved; waiting for upstream relays to end")
-	handoff.WaitRelays()
+	if conn != nil {
+		_ = conn.Send(sdkhandoff.Message{Type: sdkhandoff.TypeDone})
+		_ = conn.Close()
+	}
+	if !timedOut {
+		log.Info("handoff: every connection moved; waiting for upstream relays to end")
+		if waitRelays != nil {
+			waitRelays()
+		}
+	}
 	log.Info("handoff: done, exiting")
 	s.homeMu.Lock()
 	cancel := s.runCancel
@@ -562,6 +613,7 @@ func (s *Service) drainAfterHandoff(conn *sdkhandoff.Conn) {
 	if cancel != nil {
 		cancel()
 	}
+	return timedOut
 }
 
 func dupFile(file *os.File) (*os.File, error) {

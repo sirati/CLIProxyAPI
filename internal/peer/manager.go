@@ -249,6 +249,12 @@ func (m *Manager) Stop() {
 		return
 	}
 	m.mu.Lock()
+	for id, sub := range m.subscribers {
+		delete(m.subscribers, id)
+		if sub != nil && sub.notify != nil {
+			close(sub.notify)
+		}
+	}
 	if !m.started {
 		m.mu.Unlock()
 		return
@@ -1604,18 +1610,16 @@ func (m *Manager) scheduleSubscriberBroadcast() {
 
 func (m *Manager) broadcastSubscribersNow() {
 	m.mu.RLock()
-	subs := make([]*sseSubscriber, 0, len(m.subscribers))
 	for _, s := range m.subscribers {
-		subs = append(subs, s)
-	}
-	m.mu.RUnlock()
-
-	for _, s := range subs {
+		if s == nil || s.notify == nil {
+			continue
+		}
 		select {
 		case s.notify <- struct{}{}:
 		default:
 		}
 	}
+	m.mu.RUnlock()
 }
 
 // Status returns a live snapshot of outbound peer links and active shortest-path routes.

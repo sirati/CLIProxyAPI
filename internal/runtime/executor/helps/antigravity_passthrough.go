@@ -24,7 +24,268 @@ var ErrAntigravityRelayUnverifiedSignature = errors.New("Antigravity thought sig
 
 // relayCopyLimit bounds the copy of a relayed response kept for parsing; a
 // larger response is passed through without being parsed.
-const relayCopyLimit = 16 << 20
+const (
+	relayCopyLimit             = 16 << 20
+	relayStreamMaxEventBytes   = 4 << 20  // 4 MiB cap per individual SSE line or multiline JSON event
+	relayStreamRetainLineCap   = 64 << 10 // release line buffer backing array after any >64 KiB line
+	relayStreamDecodeChunkSize = 32 << 10 // 32 KiB streaming decompression chunk
+)
+
+// RelaySSEObservation summarizes everything extracted incrementally from a
+// streamed Antigravity generate response without retaining the response body.
+type RelaySSEObservation struct {
+	Usage        usage.Detail
+	HasUsage     bool
+	ErrorFrame   []byte
+	RawBytes     int64
+	DecodedBytes int64
+	DecodeOK     bool
+	Complete     bool
+}
+
+// RelaySSEObserverOptions configures incremental SSE stream observation.
+type RelaySSEObserverOptions struct {
+	ContentEncoding string
+	SignatureCtx    context.Context
+	SignatureScope  string
+}
+
+// ObserveRelaySSEStream wraps body, returning every byte unchanged to its
+// reader while incrementally decompressing (if Content-Encoding is declared)
+// and parsing SSE frames for token usage, thought signatures, and the first
+// in-band error frame. When the stream reaches io.EOF or Close, done runs
+// synchronously before Read or Close returns.
+func ObserveRelaySSEStream(body io.ReadCloser, opts RelaySSEObserverOptions, done func(RelaySSEObservation)) io.ReadCloser {
+	if body == nil || done == nil {
+		return body
+	}
+	trimmedEnc := strings.TrimSpace(opts.ContentEncoding)
+	compressed := trimmedEnc != "" && !strings.EqualFold(trimmedEnc, "identity")
+	sigCtx := opts.SignatureCtx
+	if sigCtx == nil {
+		sigCtx = context.Background()
+	}
+	return &relayObservedSSEBody{
+		body:       body,
+		encoding:   trimmedEnc,
+		compressed: compressed,
+		done:       done,
+		parser: relaySSEStreamParser{
+			asm:      NewSSEJSONAssembler(relayStreamMaxEventBytes),
+			sigCtx:   sigCtx,
+			sigScope: strings.TrimSpace(opts.SignatureScope),
+		},
+	}
+}
+
+type relaySSEStreamParser struct {
+	asm        *SSEJSONAssembler
+	lineBuf    []byte
+	skipLine   bool
+	sigCtx     context.Context
+	sigScope   string
+	seenSigs   map[string]struct{}
+	usage      usage.Detail
+	hasUsage   bool
+	errorFrame []byte
+}
+
+func (p *relaySSEStreamParser) Write(chunk []byte) {
+	for len(chunk) > 0 {
+		idx := bytes.IndexByte(chunk, '\n')
+		if p.skipLine {
+			if idx < 0 {
+				return
+			}
+			p.skipLine = false
+			chunk = chunk[idx+1:]
+			continue
+		}
+		if len(p.lineBuf) == 0 && idx >= 0 {
+			line := chunk[:idx]
+			chunk = chunk[idx+1:]
+			if len(line) <= relayStreamMaxEventBytes {
+				p.processLine(line)
+			}
+			continue
+		}
+		part := chunk
+		hasNewline := false
+		if idx >= 0 {
+			part = chunk[:idx]
+			chunk = chunk[idx+1:]
+			hasNewline = true
+		} else {
+			chunk = nil
+		}
+		if len(p.lineBuf)+len(part) > relayStreamMaxEventBytes {
+			p.lineBuf = nil
+			if !hasNewline {
+				p.skipLine = true
+			}
+			continue
+		}
+		p.lineBuf = append(p.lineBuf, part...)
+		if hasNewline {
+			p.processLine(p.lineBuf)
+			if cap(p.lineBuf) > relayStreamRetainLineCap {
+				p.lineBuf = nil
+			} else {
+				p.lineBuf = p.lineBuf[:0]
+			}
+		}
+	}
+}
+
+func (p *relaySSEStreamParser) processLine(line []byte) {
+	line = bytes.TrimSuffix(line, []byte{'\r'})
+	trimmed := bytes.TrimSpace(line)
+	if bytes.HasPrefix(trimmed, []byte("data:")) {
+		if detail, ok := ParseAntigravityStreamUsage(trimmed); ok {
+			p.usage = detail
+			p.hasUsage = true
+		}
+	}
+	frames := p.asm.PushFrames(line)
+	p.processFrames(frames)
+}
+
+func (p *relaySSEStreamParser) processFrames(frames [][]byte) {
+	for _, frame := range frames {
+		if len(frame) == 0 {
+			continue
+		}
+		if p.sigScope != "" {
+			if p.seenSigs == nil {
+				p.seenSigs = make(map[string]struct{})
+			}
+			recordAntigravityResponseThoughtSignaturesForScopeSeen(p.sigCtx, p.sigScope, frame, p.seenSigs)
+		}
+		if detail, ok := ParseAntigravityStreamUsage(frame); ok {
+			p.usage = detail
+			p.hasUsage = true
+		}
+		if p.errorFrame == nil {
+			if errFrame := extractRelayErrorFrame(frame); errFrame != nil {
+				p.errorFrame = errFrame
+			}
+		}
+	}
+}
+
+func (p *relaySSEStreamParser) Finish() {
+	if !p.skipLine && len(p.lineBuf) > 0 {
+		p.processLine(p.lineBuf)
+	}
+	p.lineBuf = nil
+	p.processFrames(p.asm.Drain())
+	p.asm.Reset()
+}
+
+type relayObservedSSEBody struct {
+	body         io.ReadCloser
+	encoding     string
+	compressed   bool
+	done         func(RelaySSEObservation)
+	once         sync.Once
+	parser       relaySSEStreamParser
+	rawBytes     int64
+	decodedBytes int64
+	decodeErr    error
+	pw           *io.PipeWriter
+	doneCh       chan struct{}
+	pipeFailed   bool
+}
+
+func (b *relayObservedSSEBody) startDecoderLocked() {
+	pr, pw := io.Pipe()
+	doneCh := make(chan struct{})
+	b.pw = pw
+	b.doneCh = doneCh
+	enc := b.encoding
+	go func() {
+		defer close(doneCh)
+		defer func() { _ = pr.Close() }()
+		normalized := normalizeRelayContentEncoding(enc)
+		decReader, errOpen := DecodeResponseBody(pr, http.Header{"Content-Encoding": {normalized}})
+		if errOpen != nil {
+			b.decodeErr = errOpen
+			return
+		}
+		defer func() {
+			if errClose := decReader.Close(); errClose != nil && !errors.Is(errClose, io.EOF) && !errors.Is(errClose, io.ErrUnexpectedEOF) {
+				log.Debugf("antigravity relay: close stream body decoder: %v", errClose)
+			}
+		}()
+		buf := make([]byte, relayStreamDecodeChunkSize)
+		for {
+			dn, errDec := decReader.Read(buf)
+			if dn > 0 {
+				b.decodedBytes += int64(dn)
+				b.parser.Write(buf[:dn])
+			}
+			if errDec != nil {
+				if !errors.Is(errDec, io.EOF) {
+					b.decodeErr = errDec
+				}
+				return
+			}
+		}
+	}()
+}
+
+func (b *relayObservedSSEBody) Read(p []byte) (int, error) {
+	n, err := b.body.Read(p)
+	if n > 0 {
+		b.rawBytes += int64(n)
+		if !b.compressed {
+			b.decodedBytes += int64(n)
+			b.parser.Write(p[:n])
+		} else {
+			if b.pw == nil {
+				b.startDecoderLocked()
+			}
+			if !b.pipeFailed {
+				if _, errW := b.pw.Write(p[:n]); errW != nil {
+					b.pipeFailed = true
+				}
+			}
+		}
+	}
+	if err == io.EOF {
+		b.finish(true)
+	}
+	return n, err
+}
+
+func (b *relayObservedSSEBody) Close() error {
+	errClose := b.body.Close()
+	b.finish(false)
+	return errClose
+}
+
+func (b *relayObservedSSEBody) finish(complete bool) {
+	b.once.Do(func() {
+		if b.pw != nil {
+			_ = b.pw.Close()
+			<-b.doneCh
+		}
+		b.parser.Finish()
+		decodeOK := true
+		if b.compressed {
+			decodeOK = b.rawBytes == 0 || b.decodeErr == nil || b.decodedBytes > 0
+		}
+		b.done(RelaySSEObservation{
+			Usage:        b.parser.usage,
+			HasUsage:     b.parser.hasUsage,
+			ErrorFrame:   b.parser.errorFrame,
+			RawBytes:     b.rawBytes,
+			DecodedBytes: b.decodedBytes,
+			DecodeOK:     decodeOK,
+			Complete:     complete,
+		})
+	})
+}
 
 // ObserveRelayBody returns body unchanged to its reader while keeping a copy.
 // When the body ends (EOF or Close) done gets the copy on the goroutine that

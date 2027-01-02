@@ -14,6 +14,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityrelay"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/handoff"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -440,6 +441,14 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 			ctx = context.WithValue(ctx, streamResultSnapshotKey{}, snapshot)
 			opts.OriginalRequest = nil
 		}
+	}
+	if opts.Passthrough != nil && len(opts.Passthrough.Body) > 0 {
+		trimmed := *opts.Passthrough
+		if trimmed.CascadeID == "" && trimmed.RootCascadeID == "" && trimmed.SessionID == "" {
+			trimmed.CascadeID, trimmed.RootCascadeID, trimmed.SessionID = antigravityrelay.ExtractConversationIDs(trimmed.Body)
+		}
+		trimmed.Body = nil
+		opts.Passthrough = &trimmed
 	}
 	// Codex client detection is already snapshotted onto ctx above so the stream
 	// goroutine never reads reused request headers or gin.Context.

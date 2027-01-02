@@ -419,6 +419,10 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 		}
 
 		model := antigravityrelay.ExtractRequestModel(api, body)
+		var cascadeID, rootCascadeID, sessionID string
+		if len(body) > 0 && api != antigravityrelay.APIUserinfo {
+			cascadeID, rootCascadeID, sessionID = antigravityrelay.ExtractConversationIDs(body)
+		}
 		if hintModel != "" {
 			metadata[cliproxyexecutor.AntigravityStartupModelHintMetadataKey] = hintModel
 		}
@@ -442,18 +446,22 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 		reqHeader := c.Request.Header.Clone()
 		handlers.StripAccountPreferenceHeaders(reqHeader)
 		pt := &cliproxyexecutor.PassthroughRequest{
-			Method:   c.Request.Method,
-			API:      api,
-			Call:     call,
-			RawQuery: antigravityrelay.ForwardQuery(c.Request.URL.RawQuery),
-			Header:   reqHeader,
-			Body:     body,
+			Method:        c.Request.Method,
+			API:           api,
+			Call:          call,
+			RawQuery:      antigravityrelay.ForwardQuery(c.Request.URL.RawQuery),
+			Header:        reqHeader,
+			Body:          body,
+			CascadeID:     cascadeID,
+			RootCascadeID: rootCascadeID,
+			SessionID:     sessionID,
 			Response: func(status int, _ http.Header) {
 				answerMu.Lock()
 				answerStatus = status
 				answerMu.Unlock()
 			},
 		}
+		body = nil
 		opts := cliproxyexecutor.Options{
 			Stream:       stream,
 			SourceFormat: sdktranslator.FromString("antigravity"),
@@ -502,7 +510,13 @@ func (s *Server) handleAntigravityRelay(api string) gin.HandlerFunc {
 			writeAntigravityRelayFailure(c, manager, errExec, model)
 			return
 		}
-		writeAntigravityRelayHeaders(c, result.Headers, status())
+		pt.Body = nil
+		opts.Passthrough = nil
+		respStatus := status()
+		writeAntigravityRelayHeaders(c, result.Headers, respStatus)
+		if respStatus >= http.StatusOK && respStatus < http.StatusBadRequest {
+			middleware.ReleaseDeferredRequestBody(c)
+		}
 		flusher, _ := c.Writer.(http.Flusher)
 		if flusher != nil {
 			flusher.Flush()
