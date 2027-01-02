@@ -248,13 +248,6 @@ type usageGuard struct {
 	planResets sync.Map
 }
 
-func (u *usageGuard) now() time.Time {
-	if u != nil && u.fiveHourNow != nil {
-		return u.fiveHourNow()
-	}
-	return time.Now()
-}
-
 type usageDeadline struct {
 	last, next time.Time
 	interval   time.Duration
