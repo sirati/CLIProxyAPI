@@ -1,12 +1,12 @@
 package claude
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
@@ -32,6 +32,18 @@ type claudeLimitErrorDetail struct {
 func (h *ClaudeCodeAPIHandler) writeLimitResponse(c *gin.Context, msg *interfaces.ErrorMessage) bool {
 	// The pool-wide resume response requires a manager that owns that pool.
 	if h == nil || h.BaseAPIHandler == nil || h.AuthManager == nil {
+		return false
+	}
+	rawStatus := http.StatusInternalServerError
+	var errCause error
+	if msg != nil {
+		if msg.StatusCode > 0 {
+			rawStatus = msg.StatusCode
+		}
+		errCause = msg.Error
+	}
+	// Honor an explicit routing.cooldown.status-code override (e.g. 529 overloaded_error).
+	if _, statusOverridden := h.ResolveCooldownStatusCode(rawStatus, errCause); statusOverridden {
 		return false
 	}
 	reset, answer := h.LimitReset(msg, "claude")

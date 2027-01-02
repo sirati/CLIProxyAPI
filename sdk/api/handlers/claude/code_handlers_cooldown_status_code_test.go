@@ -220,11 +220,11 @@ func TestClaudeCooldownStatusCode_PoolExhaustionAndSubsequentCooldownRoute(t *te
 				t.Fatalf("upstream calls after cooled retry = %d, want 1 (no upstream probe during cooldown)", calls)
 			}
 
-			// Hot-reloading back to 0 restores the default 429 + rate_limit_error behavior immediately.
+			// Hot-reloading back to 0 restores the default pool-wide 503 + rate_limit_error limit response immediately.
 			base.UpdateClients(&sdkconfig.SDKConfig{CooldownStatusCode: 0})
 			third := send()
-			if third.Code != http.StatusTooManyRequests {
-				t.Fatalf("third request after reload to 0 status = %d, want 429; body=%s", third.Code, third.Body.String())
+			if third.Code != http.StatusServiceUnavailable {
+				t.Fatalf("third request after reload to 0 status = %d, want 503; body=%s", third.Code, third.Body.String())
 			}
 			if gotType := ojson.GetBytesNoCopy(third.Body.Bytes(), "error.type").String(); gotType != "rate_limit_error" {
 				t.Fatalf("third request after reload to 0 error.type = %q, want rate_limit_error; body=%s", gotType, third.Body.String())

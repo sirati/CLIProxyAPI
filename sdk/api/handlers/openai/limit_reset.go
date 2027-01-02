@@ -1,13 +1,15 @@
 package openai
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
@@ -90,6 +92,106 @@ func (h *OpenAIResponsesAPIHandler) codexRetry(msg *interfaces.ErrorMessage) (ma
 	return detail, headers, true
 }
 
+// mergeCodexLimitBody preserves upstream fields (such as plan_type) when msg
+// already carries a usage_limit_reached JSON envelope, while updating its reset
+// fields to the reconciled pool deadline.
+func mergeCodexLimitBody(msg *interfaces.ErrorMessage, detail codexLimitDetail) []byte {
+	var candidates [][]byte
+	if msg != nil {
+		if len(msg.Body) > 0 {
+			candidates = append(candidates, msg.Body)
+		}
+		if msg.Error != nil {
+			if raw := strings.TrimSpace(msg.Error.Error()); raw != "" {
+				candidates = append(candidates, []byte(raw))
+			}
+		}
+	}
+	for _, raw := range candidates {
+		if !ojson.ValidBytes(raw) {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(ojson.GetBytes(raw, "error.type").String()), "usage_limit_reached") {
+			continue
+		}
+		doc := ojson.NewDoc(raw)
+		if errSet := doc.Set("error.resets_at", detail.ResetsAt); errSet != nil {
+			continue
+		}
+		if errSet := doc.Set("error.resets_in_seconds", detail.ResetsInSeconds); errSet != nil {
+			continue
+		}
+		return doc.Bytes()
+	}
+	body, _ := json.Marshal(codexLimitBody{Error: detail})
+	return body
+}
+
+// mergeCodexLimitWebsocketPayload normalizes an upstream usage_limit_reached
+// WebSocket frame (keeping upstream headers, plan_type, and sequence shifts)
+// and applies the reconciled pool reset fields and Codex rate-limit headers.
+func mergeCodexLimitWebsocketPayload(
+	payload []byte,
+	errMsg *interfaces.ErrorMessage,
+	droppedSeq int64,
+	limit codexLimitDetail,
+	headers http.Header,
+) ([]byte, bool) {
+	if len(payload) == 0 || !ojson.ValidBytes(payload) {
+		return nil, false
+	}
+	errType := strings.TrimSpace(ojson.GetBytes(payload, "error.type").String())
+	if errType == "" {
+		errType = strings.TrimSpace(ojson.GetBytes(payload, "response.error.type").String())
+	}
+	if !strings.EqualFold(errType, "usage_limit_reached") {
+		return nil, false
+	}
+	normalized, errNorm := normalizeResponsesWebsocketTerminalErrorPayloadWithSeqShift(payload, errMsg, droppedSeq)
+	if errNorm != nil || len(normalized) == 0 || !ojson.ValidBytes(normalized) {
+		return nil, false
+	}
+	doc := ojson.NewDoc(normalized)
+	if doc.Get("error").IsObject() {
+		if errSet := doc.Set("error.resets_at", limit.ResetsAt); errSet != nil {
+			return nil, false
+		}
+		if errSet := doc.Set("error.resets_in_seconds", limit.ResetsInSeconds); errSet != nil {
+			return nil, false
+		}
+	}
+	if doc.Get("body.error").IsObject() {
+		if doc.Get("body.error.resets_at").Exists() {
+			_ = doc.Set("body.error.resets_at", limit.ResetsAt)
+		}
+		if doc.Get("body.error.resets_in_seconds").Exists() {
+			_ = doc.Set("body.error.resets_in_seconds", limit.ResetsInSeconds)
+		}
+	}
+	for _, key := range []string{
+		"Retry-After",
+		"X-Codex-Primary-Used-Percent",
+		"X-Codex-Primary-Window-Minutes",
+		"X-Codex-Primary-Reset-At",
+	} {
+		if val := headers.Get(key); val != "" {
+			_ = doc.Set("headers."+key, val)
+		}
+	}
+	if retryAfter := headers.Get("Retry-After"); retryAfter != "" {
+		if doc.Get("error.headers.retry-after").Exists() {
+			_ = doc.Set("error.headers.retry-after", retryAfter)
+		}
+		if doc.Get("body.headers.retry-after").Exists() {
+			_ = doc.Set("body.headers.retry-after", retryAfter)
+		}
+		if doc.Get("body.error.headers.retry-after").Exists() {
+			_ = doc.Set("body.error.headers.retry-after", retryAfter)
+		}
+	}
+	return doc.Bytes(), true
+}
+
 // WriteErrorResponse answers a paced request with its turn, exhausted
 // credentials with a Codex usage limit, and every other error as the base
 // handler does.
@@ -98,7 +200,7 @@ func (h *OpenAIResponsesAPIHandler) WriteErrorResponse(c *gin.Context, msg *inte
 		body, _ := json.Marshal(map[string]any{"error": detail})
 		msg = &interfaces.ErrorMessage{StatusCode: http.StatusTooManyRequests, DirectResponse: true, Body: body, Headers: headers}
 	} else if detail, headers, ok := h.codexLimit(msg); ok {
-		body, _ := json.Marshal(codexLimitBody{Error: detail})
+		body := mergeCodexLimitBody(msg, detail)
 		msg = &interfaces.ErrorMessage{StatusCode: http.StatusTooManyRequests, DirectResponse: true, Body: body, Headers: headers}
 	}
 	h.BaseAPIHandler.WriteErrorResponse(c, msg)
@@ -129,6 +231,16 @@ func (h *OpenAIResponsesAPIHandler) writeResponsesWebsocketTerminalErrorWithSeqS
 	if ok {
 		detail = retry
 	} else if limit, limitHeaders, isLimit := h.codexLimit(errMsg); isLimit {
+		if merged, okMerged := mergeCodexLimitWebsocketPayload(payload, errMsg, droppedSeq, limit, limitHeaders); okMerged {
+			wrote, errClose := writer.closeWithPayload(merged)
+			if wrote && wsTimelineLog != nil {
+				wsTimelineLog.Append("response", merged, time.Now())
+			}
+			if errClose != nil {
+				return merged, wrote, errClose
+			}
+			return merged, wrote, websocket.ErrCloseSent
+		}
 		detail, headers = limit, limitHeaders
 	} else {
 		return writeResponsesWebsocketTerminalErrorWithSeqShift(writer, wsTimelineLog, errMsg, payload, droppedSeq)
