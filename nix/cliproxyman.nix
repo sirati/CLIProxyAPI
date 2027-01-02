@@ -474,8 +474,13 @@ EOF
 === Antigravity CLI (agy) Configuration Guide ===
 1. Write the Antigravity relay token to ~/.config/cliproxyapi/agy-relay-token (mode 0600):
    <ANTIGRAVITY_RELAY_TOKEN>
-2. Ensure the agy wrapper uses relayUrl = "$BASE_URL" (or set CLOUD_CODE_URL /
-   AICODE_ENDPOINT_URL / BAICODE_ENDPOINT_URL / USER_INFO_OVERRIDE_URL to $BASE_URL/agy/<uuid>).
+2. Ensure the agy wrapper uses relayUrl = "$BASE_URL".
+3. agy must run sandboxed. Setting CLOUD_CODE_URL / AICODE_ENDPOINT_URL /
+   BAICODE_ENDPOINT_URL / USER_INFO_OVERRIDE_URL to $BASE_URL/agy/<uuid> redirects
+   its Cloud Code, AICode and userinfo calls, but agy still sends telemetry to
+   play.googleapis.com directly. Enable programs.agy from this flake's
+   nixosModules.agy: it installs the agy wrapper and agy-namespace, which hides
+   the direct Google hosts in a private mount namespace.
 EOF
             ;;
         esac

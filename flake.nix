@@ -80,6 +80,9 @@
       nixosModules = {
         default = import ./nix/nixos-module.nix { inherit self; };
         container = import ./nix/nixos-module.nix { inherit self; };
+        # programs.agy: sandboxed Antigravity CLI launcher (agy-namespace) and
+        # optional `agy` wrapper for the Antigravity relay.
+        agy = import ./nix/agy-module.nix;
       };
 
       checks.x86_64-linux.seamless-upgrade = import ./nix/seamless-upgrade-test.nix {
