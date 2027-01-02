@@ -506,7 +506,7 @@ func (m *Manager) recordRetriedFailure(auth *Auth, opts cliproxyexecutor.Options
 	if live, ok := m.auths[auth.ID]; ok && live != nil {
 		staleEpoch := auth.RegistrationEpoch > 0 && auth.RegistrationEpoch < live.RegistrationEpoch
 		if !staleEpoch {
-			live.recordRecentRequest(now, false)
+			live.recordRecentRequest(now, false, recentQuotaBucketForResult(live, Result{Model: model, RouteModel: model, Options: opts}))
 			live.Failed++
 			authSnapshot = live.Clone()
 		}

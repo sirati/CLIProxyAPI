@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -46,6 +47,44 @@ func TestWeeklyRelayPin(t *testing.T) {
 	}
 	if send("generateContent", relayModel) != 409 || len(upstream.tokens()) != 1 {
 		t.Fatal("disabled pin failed over")
+	}
+}
+
+// A weekly starter turn is CLIProxy's own call, so it counts in the general
+// recent-request bucket even though its model belongs to gemini-weekly. A
+// client turn on the same model counts against gemini-weekly.
+func TestWeeklyRelayTurnCountsAsGeneral(t *testing.T) {
+	upstream := newFakeCloudCode(t, nil)
+	f := newRelayFixture(t, upstream, relayFixtureOptions{credentials: []*auth.Auth{relayCredential("one", "a@example.com", "one")}})
+	a := f.credential(t, "one")
+	var answered atomic.Int32
+	h := f.server.weeklyHandler(a, relayModel, "fixture", &answered)
+	r := httptest.NewRequest("POST", "/agy/unit/v1internal:generateContent", strings.NewReader(`{"model":"`+relayModel+`","request":{}}`))
+	r.Header.Set("Authorization", "Bearer fixture")
+	r.Header.Set("User-Agent", relayUA1529)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("weekly generateContent = %d, want 200", w.Code)
+	}
+	if resp, _ := f.agy(t, relayRequest{path: "/agy/client/v1internal:generateContent", body: `{"model":"` + relayModel + `","request":{}}`}); resp.StatusCode != 200 {
+		t.Fatalf("client generateContent = %d, want 200", resp.StatusCode)
+	}
+
+	got, ok := f.manager.GetByID("one")
+	if !ok || got == nil {
+		t.Fatal("credential one missing")
+	}
+	var general, gemini int64
+	for _, bucket := range got.RecentRequestsSnapshot(time.Now()) {
+		if bucket.QuotaBuckets == nil {
+			t.Fatalf("bucket %q has no quota_buckets", bucket.Time)
+		}
+		general += bucket.QuotaBuckets.General.Success
+		gemini += bucket.QuotaBuckets.Gemini.Success
+	}
+	if general != 1 || gemini != 1 {
+		t.Fatalf("recent successes (general=%d, gemini=%d), want (1, 1)", general, gemini)
 	}
 }
 

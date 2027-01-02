@@ -105,6 +105,9 @@ const (
 	SessionAffinityProviderMetadataKey = "session_affinity_provider"
 	// SessionAffinityModelMetadataKey carries the model used during session affinity selection.
 	SessionAffinityModelMetadataKey = "session_affinity_model"
+	// InternalRequestMetadataKey marks a request CLIProxy issues itself (for
+	// example a usage poll or weekly starter run) rather than a client request.
+	InternalRequestMetadataKey = "cliproxy_internal_request"
 	// CrossAccountFailoverMetadataKey indicates that the current execution attempt failed over
 	// to a different credential than the session's previously bound or attempted auth.
 	CrossAccountFailoverMetadataKey = "cross_account_failover"
